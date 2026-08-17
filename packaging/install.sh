@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+#
+# Build Teffy and assemble/install the .ofx.bundle on macOS or Linux.
+#
+# OFX hosts scan for directories named *.ofx.bundle and load
+# Contents/<Arch>/<Name>.ofx from inside them. The .ofx file is an ordinary
+# shared object (.dylib / .so) with a different extension.
+#
+#   macOS   Contents/MacOS/Teffy.ofx            (+ Contents/Info.plist, required)
+#   Linux   Contents/Linux-x86-64/Teffy.ofx
+#
+# Usage:
+#   ./packaging/install.sh                  # system-wide (may need sudo)
+#   ./packaging/install.sh ~/OFX            # per-user; then set OFX_PLUGIN_PATH
+#   SKIP_BUILD=1 ./packaging/install.sh     # reuse an existing target/release build
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BUNDLE="Teffy.ofx.bundle"
+
+case "$(uname -s)" in
+  Darwin)
+    ARCH_DIR="MacOS"
+    LIB="libteffy.dylib"
+    DEFAULT_DEST="/Library/OFX/Plugins"
+    NEEDS_PLIST=1
+    ;;
+  Linux)
+    case "$(uname -m)" in
+      x86_64)          ARCH_DIR="Linux-x86-64" ;;
+      aarch64|arm64)   ARCH_DIR="Linux-arm-64" ;;
+      *) echo "Unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
+    esac
+    LIB="libteffy.so"
+    DEFAULT_DEST="/usr/OFX/Plugins"
+    NEEDS_PLIST=0
+    ;;
+  *)
+    echo "Unsupported platform: $(uname -s). Use packaging/install.ps1 on Windows." >&2
+    exit 1
+    ;;
+esac
+
+DEST="${1:-$DEFAULT_DEST}"
+
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+  echo "==> Building release cdylib"
+  cd "$ROOT"
+  if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+    # A universal binary keeps one bundle working on both Apple Silicon and
+    # Intel hosts. Drop the x86_64 half if you only ship to your own machine.
+    rustup target add x86_64-apple-darwin aarch64-apple-darwin >/dev/null 2>&1 || true
+    cargo build --release --target aarch64-apple-darwin
+    cargo build --release --target x86_64-apple-darwin
+    BUILT="$ROOT/target/universal-$LIB"
+    lipo -create -output "$BUILT" \
+      "$ROOT/target/aarch64-apple-darwin/release/$LIB" \
+      "$ROOT/target/x86_64-apple-darwin/release/$LIB"
+  else
+    # x86-64-v2 (SSE4.2) is a safe floor for any machine running Resolve and
+    # lets LLVM widen the bilinear kernels. Use target-cpu=native for a
+    # machine-local build.
+    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v2}" cargo build --release
+    BUILT="$ROOT/target/release/$LIB"
+  fi
+else
+  BUILT="$ROOT/target/release/$LIB"
+fi
+
+[[ -f "$BUILT" ]] || { echo "Not found: $BUILT" >&2; exit 1; }
+
+# --- Assemble -----------------------------------------------------------------
+STAGE="$ROOT/target/bundle/$BUNDLE"
+rm -rf "$STAGE"
+mkdir -p "$STAGE/Contents/$ARCH_DIR"
+cp "$BUILT" "$STAGE/Contents/$ARCH_DIR/Teffy.ofx"
+if [[ "$NEEDS_PLIST" == "1" ]]; then
+  cp "$ROOT/packaging/Info.plist" "$STAGE/Contents/Info.plist"
+fi
+echo "==> Staged $STAGE"
+
+# --- Install ------------------------------------------------------------------
+if ! mkdir -p "$DEST" 2>/dev/null || [[ ! -w "$DEST" ]]; then
+  cat >&2 <<EOF
+
+Cannot write to $DEST.
+
+Either re-run with sudo:
+    sudo ./packaging/install.sh
+or install per-user and point the host at it:
+    ./packaging/install.sh "\$HOME/OFX"
+    export OFX_PLUGIN_PATH="\$HOME/OFX"
+EOF
+  exit 1
+fi
+
+rm -rf "${DEST:?}/$BUNDLE"
+cp -R "$STAGE" "$DEST/$BUNDLE"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  # Resolve refuses to load an unsigned bundle that carries a stale signature or
+  # a quarantine flag from a download.
+  xattr -dr com.apple.quarantine "$DEST/$BUNDLE" 2>/dev/null || true
+  codesign --force --deep --sign - "$DEST/$BUNDLE" 2>/dev/null \
+    || echo "note: ad-hoc codesign skipped (codesign unavailable)"
+fi
+
+echo
+echo "==> Installed to $DEST/$BUNDLE"
+echo "Restart DaVinci Resolve; the effect appears in the OpenFX library under 'Teffy'."

@@ -1,0 +1,45 @@
+[package]
+name = "teffy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "OpenFX plugin that fills rotation/stabilisation borders by back-projecting temporally adjacent frames"
+license = "MIT OR Apache-2.0"
+
+[lib]
+# `cdylib` produces the flat shared object the OFX host dlopen()s.
+# `rlib` is kept so the pure-Rust core (math/warp/stitch) is unit-testable.
+name = "teffy"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rayon = "1.10"
+
+# Optional interop only. The hot math is a hand-rolled 3x3 f64 `Mat3` (see
+# `src/math.rs`): the warp needs an exact projective inverse and `#[inline]`
+# scalar ops with zero generic plumbing, and pinning a linear-algebra crate's
+# API across versions buys nothing here. Enable this feature if you want to
+# hand our matrices to a `glam`-based pipeline.
+[dependencies.glam]
+version = "0.29"
+optional = true
+default-features = false
+features = ["std"]
+
+# `libc` is deliberately absent: everything the C ABI needs lives in
+# `std::os::raw`, so the plugin has exactly one runtime dependency (rayon).
+
+[features]
+default = []
+glam-interop = ["dep:glam"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# NOTE: `panic = "abort"` is intentionally NOT set. Unwinding across the C ABI
+# is UB, so every extern "C" entry point wraps its body in `catch_unwind`
+# (see `src/plugin.rs::guard`) and converts a panic into kOfxStatFailed.
+# Aborting would take the whole host process down with us.
+panic = "unwind"
+debug = 1
