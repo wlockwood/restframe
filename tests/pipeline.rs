@@ -148,13 +148,12 @@ fn temporal_fill_reproduces_the_historical_frame_exactly() {
     assert!(n > 0);
 
     let mut off = vec![[0i16; 2]; w * h];
-    distance_transform(&mask, w, h, &mut off);
+    assert!(distance_transform(&mask, w, h, &mut off));
     let mut row_start = Vec::new();
     build_row_index(&holes, w, h, &mut row_start);
     assert_eq!(row_start[h] as usize, n, "row index must cover every hole");
 
     let mut accum = vec![Accum::EMPTY; n];
-    let prior = vec![f32::NAN; n]; // ghost gate disabled for a deterministic check
 
     // Identity: this historical frame is already in canvas space.
     let filled = accumulate_frame(
@@ -163,7 +162,6 @@ fn temporal_fill_reproduces_the_historical_frame_exactly() {
         canvas,
         &holes,
         &mut accum,
-        &prior,
         0.0, // no feather -> uniform weight, exact reproduction
         1.0,
         1.0, // accept everything
@@ -236,11 +234,10 @@ fn seam_feather_blends_instead_of_stepping() {
     build_hole_list(&mask, &mut holes);
     let n = holes.len();
     let mut off = vec![[0i16; 2]; w * h];
-    distance_transform(&mask, w, h, &mut off);
+    assert!(distance_transform(&mask, w, h, &mut off));
     let mut row_start = Vec::new();
     build_row_index(&holes, w, h, &mut row_start);
     let mut accum = vec![Accum::EMPTY; n];
-    let prior = vec![f32::NAN; n];
 
     accumulate_frame(
         &hist.view(),
@@ -248,7 +245,6 @@ fn seam_feather_blends_instead_of_stepping() {
         canvas,
         &holes,
         &mut accum,
-        &prior,
         0.0,
         1.0,
         1.0,
@@ -395,6 +391,50 @@ fn analytic_seed_beats_identity_on_a_large_baseline() {
 }
 
 #[test]
+fn lk_accuracy_at_high_res_decimations() {
+    let b = rect(0, 0, 1920, 1080);
+    let (w, h) = (1920usize, 1080usize);
+    let mut td = vec![0.0f32; w * h * 4];
+    let mut pd = vec![0.0f32; w * h * 4];
+    for j in 0..h {
+        for i in 0..w {
+            let x = i as f64 + 0.5;
+            let y = j as f64 + 0.5;
+            let vt = (0.5 + 0.25 * (x * 0.015).sin() * (y * 0.012).cos() + 0.20 * ((x + y) * 0.01).sin()) as f32;
+            let vp = (0.5 + 0.25 * ((x - 12.0) * 0.015).sin() * ((y + 8.0) * 0.012).cos() + 0.20 * (((x - 12.0) + (y + 8.0)) * 0.01).sin()) as f32;
+            let o = (j * w + i) * 4;
+            td[o] = vt;
+            td[o + 1] = vt * 0.8;
+            td[o + 2] = 1.0 - vt;
+            td[o + 3] = 1.0;
+            pd[o] = vp;
+            pd[o + 1] = vp * 0.8;
+            pd[o + 2] = 1.0 - vp;
+            pd[o + 3] = 1.0;
+        }
+    }
+    let rb = w as isize * 4 * 4;
+    let tv = unsafe { ImageView::<f32>::new(td.as_ptr(), rb, b) }.unwrap();
+    let pv = unsafe { ImageView::<f32>::new(pd.as_ptr(), rb, b) }.unwrap();
+
+    for base in [480, 320, 240] {
+        let mut tp = Pyramid::new();
+        let mut pp = Pyramid::new();
+        assert!(tp.build(&tv, b, base, 4));
+        tp.prepare_template();
+        assert!(pp.build(&pv, b, base, 4));
+
+        let est = estimate_affine(&tp, &pp, Mat3::IDENTITY);
+        assert!(est.inlier_ratio > 0.80, "base {base} failed inlier check: {}", est.inlier_ratio);
+        let q = est.warp.transform_point(v2(960.0, 540.0));
+        assert!(
+            (q.x - (960.0 + 12.0)).abs() < 0.25 && (q.y - (540.0 - 8.0)).abs() < 0.25,
+            "base {base} estimated {q:?}, expected (972, 532)"
+        );
+    }
+}
+
+#[test]
 fn component_conversions_round_trip() {
     for v in [0u8, 1, 127, 128, 254, 255] {
         assert_eq!(u8::from_f32(v.to_f32()), v);
@@ -484,12 +524,11 @@ fn temporal_fill_works_on_u8_buffers() {
     assert!(n > 0);
 
     let mut off = vec![[0i16; 2]; w * h];
-    distance_transform(&mask, w, h, &mut off);
+    assert!(distance_transform(&mask, w, h, &mut off));
     let mut row_start = Vec::new();
     build_row_index(&holes, w, h, &mut row_start);
 
     let mut accum = vec![Accum::EMPTY; n];
-    let prior = vec![f32::NAN; n];
 
     let filled = accumulate_frame(
         &hist.view(),
@@ -497,7 +536,6 @@ fn temporal_fill_works_on_u8_buffers() {
         canvas,
         &holes,
         &mut accum,
-        &prior,
         0.0,
         1.0,
         1.0,

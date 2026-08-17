@@ -27,8 +27,6 @@ pub struct Scratch {
     pub holes: Vec<u32>,
     /// Parallel to `holes`.
     pub accum: Vec<Accum>,
-    /// Parallel to `holes`: seam-adjacent native luma, or NaN.
-    pub prior: Vec<f32>,
     /// `holes` slice boundaries per scanline, length `h + 1`.
     pub row_start: Vec<u32>,
     /// Flood-fill worklist.
@@ -39,6 +37,8 @@ pub struct Scratch {
     pub template: Pyramid,
     /// Luma pyramid of whichever historical frame is being aligned.
     pub probe: Pyramid,
+    /// Distance transform pre-allocated scratch.
+    pub dt: crate::stitch::DtScratch,
 }
 
 impl Scratch {
@@ -49,11 +49,11 @@ impl Scratch {
             off: Vec::new(),
             holes: Vec::new(),
             accum: Vec::new(),
-            prior: Vec::new(),
             row_start: Vec::new(),
             stack: Vec::new(),
             template: Pyramid::new(),
             probe: Pyramid::new(),
+            dt: crate::stitch::DtScratch::default(),
         }
     }
 
@@ -65,15 +65,13 @@ impl Scratch {
         self.candidate.resize(n, 0);
         self.off.resize(n, [0, 0]);
         self.row_start.resize(h + 1, 0);
+        self.dt.ensure(w, h);
     }
 
     /// Size the hole-indexed buffers and reset the accumulators.
     pub fn ensure_holes(&mut self, n: usize) {
         if self.accum.len() < n {
             self.accum.resize(n, Accum::EMPTY);
-        }
-        if self.prior.len() < n {
-            self.prior.resize(n, f32::NAN);
         }
         self.accum[..n].fill(Accum::EMPTY);
     }

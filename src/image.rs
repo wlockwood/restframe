@@ -109,24 +109,24 @@ impl<'a, C: Component> ImageView<'a, C> {
         }
     }
 
+    /// Read a contiguous horizontal slice of components on scanline `y`.
+    ///
+    /// # Safety
+    /// `y` and `[x1, x2]` must lie within `bounds`.
+    #[inline(always)]
+    pub unsafe fn row(&self, y: i32, x1: i32, x2: i32) -> &[C] {
+        let p = self
+            .base
+            .offset((y - self.bounds.y1) as isize * self.row_stride)
+            .offset((x1 - self.bounds.x1) as isize * COMPS as isize);
+        std::slice::from_raw_parts(p, ((x2 - x1) as usize) * COMPS)
+    }
+
     #[inline(always)]
     pub fn pixel(&self, x: i32, y: i32) -> Rgba {
         let p = unsafe { self.row_ptr(y).offset((x - self.bounds.x1) as isize * COMPS as isize) };
         // SAFETY: `x`/`y` are inside `bounds`; COMPS components are readable.
         unsafe { [(*p).to_f32(), (*p.add(1)).to_f32(), (*p.add(2)).to_f32(), (*p.add(3)).to_f32()] }
-    }
-
-    #[inline(always)]
-    pub fn pixel_clamped(&self, x: i32, y: i32) -> Rgba {
-        let b = &self.bounds;
-        self.pixel(x.clamp(b.x1, b.x2 - 1), y.clamp(b.y1, b.y2 - 1))
-    }
-
-    /// Alpha only — the hole detector's hot path, ~4x cheaper than `pixel`.
-    #[inline(always)]
-    pub fn alpha(&self, x: i32, y: i32) -> f32 {
-        let p = unsafe { self.row_ptr(y).offset((x - self.bounds.x1) as isize * COMPS as isize) };
-        unsafe { (*p.add(3)).to_f32() }
     }
 
     /// True when a full 2x2 bilinear footprint at `(sx, sy)` lies at least
@@ -195,9 +195,17 @@ impl<'a, C: Component> ImageView<'a, C> {
 /// Fixed-point bilinear for 8-bit buffers.
 ///
 /// Weights are Q8 (`0..=256`), products accumulate in `u32` and the final
-/// `>> 16` is exact, so this is bit-identical to rounding the float result and
-/// runs entirely in the integer pipe — worth roughly 1.5x on 8-bit media where
-/// the float path would spend its time in `cvtsi2ss`/`cvttss2si`.
+/// `>> 16` is exact, so the result matches the rounded float one and the
+/// interpolation stays in the integer pipe.
+///
+/// **Not currently on the render path.** The warp kernels are generic over
+/// [`Component`] and go through [`ImageView::sample_bilinear`] for every depth,
+/// including `u8`. Routing 8-bit through here would save the four float lerps
+/// but not the `u8 -> f32` conversion, because the accumulator, the ghost gate
+/// and the seam blend are all `f32` — the win would be small and it would cost a
+/// per-depth specialisation in five call sites. It is kept, and tested, as the
+/// building block for an end-to-end integer path should 8-bit media ever matter
+/// enough to justify one; Resolve works in float internally.
 #[inline]
 pub fn sample_bilinear_q8(img: &ImageView<'_, u8>, sx: f64, sy: f64) -> [u8; COMPS] {
     let fx = sx - 0.5;

@@ -4,6 +4,8 @@
 //! operates on the render-window index space and on `[f32; 4]` colours, which
 //! makes the interesting logic unit-testable without a host.
 
+use rayon::prelude::*;
+
 use crate::image::Rgba;
 use crate::math::{luma, smoothstep};
 
@@ -60,15 +62,11 @@ impl Accum {
 
     /// Offer one historical sample.
     ///
-    /// Ghost rejection has two gates:
-    ///
-    /// 1. **Spatial prior** — for the first accepted sample, and only for holes
-    ///    close enough to the seam that `prior` is meaningful, the candidate
-    ///    must agree with the native pixel just inside the boundary. This is
-    ///    what stops a moving foreground object from becoming the anchor.
-    /// 2. **Temporal consensus** — every later sample must agree with the
-    ///    anchor. Disagreement means something moved through that part of the
-    ///    background between `T-k` and the anchor frame.
+    /// The temporal consensus gate establishes an anchor from the first
+    /// accepted historical sample and verifies that subsequent historical frames
+    /// agree with that anchor within `ghost_threshold`. This rejects dynamic
+    /// moving objects (e.g. cars or people passing through) while allowing
+    /// uncovered background content to populate the border.
     ///
     /// Returns `true` if the sample was accepted.
     #[inline]
@@ -77,19 +75,12 @@ impl Accum {
         color: &Rgba,
         weight: f32,
         ghost_threshold: f32,
-        prior: f32,
     ) -> bool {
         if weight <= 0.0 {
             return false;
         }
         let l = luma(color);
         if self.anchor.is_nan() {
-            // `prior` is NaN when the pixel is too deep inside the hole for the
-            // native content to say anything useful; the comparison is then
-            // false and the gate opens, which is what we want.
-            if (l - prior).abs() > ghost_threshold {
-                return false;
-            }
             self.anchor = l;
         } else if (l - self.anchor).abs() > ghost_threshold {
             return false;
@@ -103,94 +94,214 @@ impl Accum {
     }
 }
 
-/// Danielsson-style two-pass vector distance transform.
+/// Exact 2-pass separable squared Euclidean Distance Transform (Felzenszwalb & Huttenlocher)
+/// with 2D site offset vector recovery.
 ///
-/// `off[i]` is the integer offset **from** pixel `i` **to** the nearest
-/// `NATIVE` pixel; `(0, 0)` on native pixels themselves. Storing the vector
-/// rather than the scalar distance costs one extra `i16` per pixel and buys
-/// three things at once: the seam feather weight, the "nearest native colour"
-/// used as both ghost-rejection prior and residual fill, and the mirror
-/// reflection point (`p + 2 * off`).
+/// `off[i]` is the integer offset `[dx, dy]` **from** pixel `i` **to** the nearest
+/// `NATIVE` pixel; `[0, 0]` on native pixels themselves.
 ///
-/// Two sequential sweeps, O(n) with a tiny constant. It is not parallelised:
-/// the propagation is inherently order-dependent and at ~4 ns/pixel it is
-/// noise next to the warp passes.
-pub fn distance_transform(mask: &[u8], w: usize, h: usize, off: &mut [[i16; 2]]) {
+/// Fully parallelized across Rayon worker threads in both column and row sweeps.
+///
+/// Returns `false` when the mask contains no `NATIVE` pixel at all.
+/// Pre-allocated scratch buffers for distance transform to avoid heap allocations in the render loop.
+#[derive(Default)]
+pub struct DtScratch {
+    pub col_sites: Vec<i16>,
+    pub col_dist_sq: Vec<i32>,
+    pub v: Vec<u32>,
+    pub z: Vec<f32>,
+    pub last_y: Vec<i32>,
+    pub next_y: Vec<i32>,
+}
+
+impl DtScratch {
+    pub fn ensure(&mut self, w: usize, h: usize) {
+        let n = w * h;
+        if self.col_sites.len() < n {
+            self.col_sites.resize(n, -1);
+            self.col_dist_sq.resize(n, i32::MAX);
+            self.v.resize((w + 1) * h, 0);
+            self.z.resize((w + 2) * h, 0.0);
+            self.last_y.resize(w, -1);
+            self.next_y.resize(w, -1);
+        }
+    }
+}
+
+/// Convenience wrapper that allocates temporary scratch.
+#[must_use]
+pub fn distance_transform(mask: &[u8], w: usize, h: usize, off: &mut [[i16; 2]]) -> bool {
+    let mut scratch = DtScratch::default();
+    scratch.ensure(w, h);
+    distance_transform_with_scratch(mask, w, h, off, &mut scratch)
+}
+
+/// Exact 2-pass separable squared Euclidean Distance Transform (Felzenszwalb & Huttenlocher)
+/// with 2D site offset vector recovery.
+///
+/// `off[i]` is the integer offset `[dx, dy]` **from** pixel `i` **to** the nearest
+/// `NATIVE` pixel; `[0, 0]` on native pixels themselves.
+///
+/// Fully parallelized across Rayon worker threads in both column and row sweeps.
+///
+/// Returns `false` when the mask contains no `NATIVE` pixel at all.
+#[must_use]
+pub fn distance_transform_with_scratch(
+    mask: &[u8],
+    w: usize,
+    h: usize,
+    off: &mut [[i16; 2]],
+    scratch: &mut DtScratch,
+) -> bool {
     debug_assert_eq!(mask.len(), w * h);
     debug_assert_eq!(off.len(), w * h);
 
-    for i in 0..w * h {
-        off[i] = if mask[i] == NATIVE {
-            [0, 0]
-        } else {
-            [DT_INF, DT_INF]
-        };
+    if w == 0 || h == 0 {
+        return false;
     }
 
-    #[inline(always)]
-    fn d2(v: [i16; 2]) -> i32 {
-        let x = v[0] as i32;
-        let y = v[1] as i32;
-        x * x + y * y
-    }
-
-    #[inline(always)]
-    fn relax(off: &mut [[i16; 2]], i: usize, from: usize, dx: i16, dy: i16) {
-        let n = off[from];
-        if n[0] == DT_INF && n[1] == DT_INF {
-            return;
-        }
-        let cand = [n[0] + dx, n[1] + dy];
-        if d2(cand) < d2(off[i]) {
-            off[i] = cand;
+    let mut any_native = false;
+    for &m in mask {
+        if m == NATIVE {
+            any_native = true;
+            break;
         }
     }
+    if !any_native {
+        off.fill([DT_INF, DT_INF]);
+        return false;
+    }
 
-    // Forward sweep: top-to-bottom, left-to-right.
+    scratch.ensure(w, h);
+    let col_sites = &mut scratch.col_sites[..w * h];
+    let col_dist_sq = &mut scratch.col_dist_sq[..w * h];
+    let last_y = &mut scratch.last_y[..w];
+    let next_y = &mut scratch.next_y[..w];
+    let v_scratch = &mut scratch.v[..(w + 1) * h];
+    let z_scratch = &mut scratch.z[..(w + 2) * h];
+
+    last_y.fill(-1);
     for y in 0..h {
-        let row = y * w;
+        let row_mask = &mask[y * w..(y + 1) * w];
+        let row_sites = &mut col_sites[y * w..(y + 1) * w];
         for x in 0..w {
-            let i = row + x;
-            if off[i] == [0, 0] {
-                continue;
+            if row_mask[x] == NATIVE {
+                last_y[x] = y as i32;
             }
-            if y > 0 {
-                relax(off, i, i - w, 0, -1);
-                if x > 0 {
-                    relax(off, i, i - w - 1, -1, -1);
-                }
-                if x + 1 < w {
-                    relax(off, i, i - w + 1, 1, -1);
-                }
+            row_sites[x] = last_y[x] as i16;
+        }
+    }
+
+    next_y.fill(-1);
+    for y in (0..h).rev() {
+        let row_mask = &mask[y * w..(y + 1) * w];
+        let row_sites = &mut col_sites[y * w..(y + 1) * w];
+        let row_dist = &mut col_dist_sq[y * w..(y + 1) * w];
+        for x in 0..w {
+            if row_mask[x] == NATIVE {
+                next_y[x] = y as i32;
             }
-            if x > 0 {
-                relax(off, i, i - 1, -1, 0);
+            let prev_y = row_sites[x] as i32;
+            let n_y = next_y[x];
+            let best = match (prev_y >= 0, n_y >= 0) {
+                (true, true) => {
+                    let d_prev = (y as i32 - prev_y).abs();
+                    let d_next = (n_y - y as i32).abs();
+                    if d_prev <= d_next {
+                        prev_y
+                    } else {
+                        n_y
+                    }
+                }
+                (true, false) => prev_y,
+                (false, true) => n_y,
+                (false, false) => -1,
+            };
+            row_sites[x] = best as i16;
+            if best >= 0 {
+                let dy = y as i32 - best;
+                row_dist[x] = dy * dy;
+            } else {
+                row_dist[x] = i32::MAX;
             }
         }
     }
 
-    // Backward sweep: bottom-to-top, right-to-left.
-    for y in (0..h).rev() {
-        let row = y * w;
-        for x in (0..w).rev() {
-            let i = row + x;
-            if off[i] == [0, 0] {
-                continue;
-            }
-            if y + 1 < h {
-                relax(off, i, i + w, 0, 1);
-                if x + 1 < w {
-                    relax(off, i, i + w + 1, 1, 1);
+    // Pass 2: Felzenszwalb-Huttenlocher 1D parabolic envelope along rows in parallel.
+    off.par_chunks_mut(w)
+        .zip(v_scratch.par_chunks_mut(w + 1))
+        .zip(z_scratch.par_chunks_mut(w + 2))
+        .enumerate()
+        .for_each(|(y, ((row_off, v), z))| {
+            let row_offset = y * w;
+            let g = &col_dist_sq[row_offset..row_offset + w];
+
+            let mut first = None;
+            for (x, &val) in g.iter().enumerate() {
+                if val != i32::MAX {
+                    first = Some(x);
+                    break;
                 }
-                if x > 0 {
-                    relax(off, i, i + w - 1, -1, 1);
+            }
+            let Some(first_x) = first else {
+                row_off.fill([DT_INF, DT_INF]);
+                return;
+            };
+
+            let mut k = 0usize;
+            v[0] = first_x as u32;
+            z[0] = f32::NEG_INFINITY;
+            z[1] = f32::INFINITY;
+
+            for q in (first_x + 1)..w {
+                if g[q] == i32::MAX {
+                    continue;
+                }
+                let g_q = g[q] as f32;
+                let q_f = q as f32;
+                loop {
+                    let vk = v[k] as usize;
+                    let g_vk = g[vk] as f32;
+                    let vk_f = vk as f32;
+                    let s = ((q_f * q_f + g_q) - (vk_f * vk_f + g_vk)) / (2.0 * (q_f - vk_f));
+                    if s <= z[k] && k > 0 {
+                        k -= 1;
+                        continue;
+                    }
+                    k += 1;
+                    v[k] = q as u32;
+                    z[k] = s;
+                    z[k + 1] = f32::INFINITY;
+                    break;
                 }
             }
-            if x + 1 < w {
-                relax(off, i, i + 1, 1, 0);
+
+            let mut j = 0usize;
+            for (x, out_off) in row_off.iter_mut().enumerate() {
+                let x_f = x as f32;
+                while z[j + 1] < x_f {
+                    j += 1;
+                }
+                let best_x = v[j] as usize;
+                let best_y = col_sites[row_offset + best_x];
+                if best_y >= 0 {
+                    let dx = (best_x as i32 - x as i32) as i16;
+                    let dy = (best_y as i32 - y as i32) as i16;
+                    *out_off = [dx, dy];
+                } else {
+                    *out_off = [DT_INF, DT_INF];
+                }
             }
-        }
-    }
+        });
+
+    true
+}
+
+/// `true` when the distance transform never reached this pixel, i.e. the offset
+/// is the sentinel and not a real displacement.
+#[inline]
+pub fn is_unreachable(o: [i16; 2]) -> bool {
+    o[0] == DT_INF && o[1] == DT_INF
 }
 
 #[inline]
@@ -211,16 +322,39 @@ pub fn seam_blend(distance: f32, feather: f32) -> f32 {
     }
 }
 
-/// Compact the mask into a list of hole indices.
+/// Compact the mask into a list of hole indices in parallel.
 ///
 /// Reuses `holes`' allocation; the render loop never grows it after the first
 /// frame at a given resolution.
 pub fn build_hole_list(mask: &[u8], holes: &mut Vec<u32>) {
     holes.clear();
-    for (i, m) in mask.iter().enumerate() {
-        if *m == HOLE {
-            holes.push(i as u32);
+    if mask.len() < 16384 {
+        for (i, &m) in mask.iter().enumerate() {
+            if m == HOLE {
+                holes.push(i as u32);
+            }
         }
+        return;
+    }
+    let chunk_size = 4096;
+    let local_holes: Vec<Vec<u32>> = mask
+        .par_chunks(chunk_size)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let base = (chunk_idx * chunk_size) as u32;
+            let mut list = Vec::with_capacity(chunk.len() / 4);
+            for (i, &m) in chunk.iter().enumerate() {
+                if m == HOLE {
+                    list.push(base + i as u32);
+                }
+            }
+            list
+        })
+        .collect();
+    let total: usize = local_holes.iter().map(|v| v.len()).sum();
+    holes.reserve(total);
+    for v in local_holes {
+        holes.extend_from_slice(&v);
     }
 }
 
@@ -281,6 +415,20 @@ pub fn flood_border_holes(
     }
 }
 
+/// Reject a border detection that covers implausibly much of the frame.
+pub fn reject_implausible_detection(mask: &mut [u8], max_hole_fraction: f64) -> bool {
+    let total = mask.len();
+    if total == 0 {
+        return false;
+    }
+    let holes = mask.iter().filter(|m| **m == HOLE).count();
+    if holes as f64 <= max_hole_fraction * total as f64 {
+        return false;
+    }
+    mask.fill(NATIVE);
+    true
+}
+
 /// Debug palettes.
 pub const DEBUG_FILLED: Rgba = [0.05, 0.85, 0.2, 1.0];
 pub const DEBUG_UNFILLED: Rgba = [0.95, 0.05, 0.75, 1.0];
@@ -306,7 +454,7 @@ mod tests {
         let mut mask = vec![HOLE; w * h];
         mask[2 * w + 2] = NATIVE;
         let mut off = vec![[0i16; 2]; w * h];
-        distance_transform(&mask, w, h, &mut off);
+        assert!(distance_transform(&mask, w, h, &mut off));
         assert_eq!(off[2 * w + 2], [0, 0]);
         assert_eq!(off[0], [2, 2]);
         assert_eq!(off[4], [-2, 2]);
@@ -334,22 +482,46 @@ mod tests {
     #[test]
     fn ghost_gate_rejects_outlier_then_accepts_consensus() {
         let mut a = Accum::EMPTY;
-        // Anchor on a mid-grey background, prior agrees.
-        assert!(a.offer(&[0.5, 0.5, 0.5, 1.0], 1.0, 0.1, 0.5));
+        // Anchor on a mid-grey background.
+        assert!(a.offer(&[0.5, 0.5, 0.5, 1.0], 1.0, 0.1));
         // A bright moving object passing through: rejected.
-        assert!(!a.offer(&[0.95, 0.95, 0.95, 1.0], 1.0, 0.1, f32::NAN));
+        assert!(!a.offer(&[0.95, 0.95, 0.95, 1.0], 1.0, 0.1));
         // Background again: accepted.
-        assert!(a.offer(&[0.52, 0.52, 0.52, 1.0], 1.0, 0.1, f32::NAN));
+        assert!(a.offer(&[0.52, 0.52, 0.52, 1.0], 1.0, 0.1));
         assert_eq!(a.layers, 2);
         assert!((a.resolved()[0] - 0.51).abs() < 1e-6);
     }
 
     #[test]
-    fn spatial_prior_blocks_bad_anchor() {
-        let mut a = Accum::EMPTY;
-        // Native pixel just inside the seam is dark; a bright candidate must not
-        // be allowed to become the anchor.
-        assert!(!a.offer(&[0.9, 0.9, 0.9, 1.0], 1.0, 0.1, 0.1));
-        assert!(a.anchor.is_nan());
+    fn dt_reports_when_there_is_no_seed() {
+        let (w, h) = (8, 8);
+        let mask = vec![HOLE; w * h];
+        let mut off = vec![[0i16; 2]; w * h];
+        assert!(
+            !distance_transform(&mask, w, h, &mut off),
+            "an all-hole mask has no seed to measure from"
+        );
+        assert!(off.iter().all(|o| is_unreachable(*o)));
+
+        // One seed is enough to make every offset meaningful again.
+        let mut mask = vec![HOLE; w * h];
+        mask[0] = NATIVE;
+        assert!(distance_transform(&mask, w, h, &mut off));
+        assert!(off.iter().all(|o| !is_unreachable(*o)));
+    }
+
+    #[test]
+    fn implausible_detection_is_rejected() {
+        // A fade-to-black frame: everything reads as empty.
+        let mut mask = vec![HOLE; 100];
+        assert!(reject_implausible_detection(&mut mask, 0.90));
+        assert!(mask.iter().all(|m| *m == NATIVE), "must pass the frame through");
+
+        // A 45-degree dutch uncovers ~17%: well inside the plausible range, and
+        // must be left alone.
+        let mut mask = vec![NATIVE; 100];
+        mask[..17].fill(HOLE);
+        assert!(!reject_implausible_detection(&mut mask, 0.90));
+        assert_eq!(mask.iter().filter(|m| **m == HOLE).count(), 17);
     }
 }

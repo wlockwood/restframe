@@ -43,10 +43,12 @@ use crate::ofx::host::effect_suite;
 use crate::ofx::types::*;
 use crate::ofx::Props;
 use crate::params::{MotionMode, ParamValues, TransformMode};
-use crate::stitch::{build_hole_list, distance_transform, flood_border_holes};
+use crate::stitch::{
+    build_hole_list, distance_transform_with_scratch, flood_border_holes,
+    reject_implausible_detection,
+};
 use crate::warp::{
-    accumulate_frame, build_prior, build_row_index, detect_empty, mark_coverage, resolve,
-    ResolveParams,
+    accumulate_frame, build_row_index, detect_empty, mark_coverage, resolve, ResolveParams,
 };
 
 /// Luma/alpha below this counts as "no content" when detecting pre-transformed
@@ -63,9 +65,11 @@ const ALIGN_LEVELS: usize = 4;
 /// we fall back to the analytic prediction.
 const MIN_INLIER_RATIO: f32 = 0.10;
 
-/// How far into a hole the native footage still constrains the reconstruction,
-/// as a multiple of the seam feather.
-const PRIOR_RADIUS_SCALE: f32 = 2.5;
+/// Above this detected hole fraction, `PreTransformed` border detection is
+/// treated as a misfire and the frame passes through untouched. A 45-degree
+/// dutch uncovers ~17% of the frame, so anything approaching the whole frame is
+/// a black/near-black frame, not a border.
+const MAX_DETECTED_HOLE_FRACTION: f64 = 0.90;
 
 pub fn render(effect: OfxImageEffectHandle, in_args: Props) -> OfxStatus {
     let Some(inst) = instance_from(effect) else {
@@ -232,6 +236,9 @@ fn render_typed<C: Component>(
                 ..
             } = &mut *scratch;
             flood_border_holes(candidate, w, h, mask, stack);
+            // A fade-to-black frame detects as 100% border; filling it would
+            // replace correct footage with the previous shot.
+            reject_implausible_detection(mask, MAX_DETECTED_HOLE_FRACTION);
         }
     }
 
@@ -243,8 +250,11 @@ fn render_typed<C: Component>(
     scratch.ensure_holes(n_holes);
 
     {
-        let Scratch { mask, off, .. } = &mut *scratch;
-        distance_transform(mask, w, h, off);
+        let Scratch { mask, off, dt, .. } = &mut *scratch;
+        // A `false` return means no native pixel exists to extend from; `off` is
+        // then all sentinel and `resolve` falls back to transparent rather than
+        // treating it as a real offset.
+        let _reachable = distance_transform_with_scratch(mask, w, h, off, dt);
     }
     {
         let Scratch {
@@ -259,25 +269,12 @@ fn render_typed<C: Component>(
         let Scratch {
             holes,
             accum,
-            prior,
-            off,
             template,
             probe,
             ..
         } = &mut *scratch;
         let holes: &[u32] = &holes[..n_holes];
         let accum = &mut accum[..n_holes];
-        let prior = &mut prior[..n_holes];
-
-        build_prior(
-            &src,
-            canvas_to_src_now,
-            win,
-            holes,
-            off,
-            prior,
-            (feather * PRIOR_RADIUS_SCALE).max(2.0),
-        );
 
         let estimating = p.motion_mode != MotionMode::Analytic;
         let template_ready = if estimating {
@@ -354,7 +351,6 @@ fn render_typed<C: Component>(
                     win,
                     holes,
                     accum,
-                    prior,
                     feather,
                     frame_weight,
                     p.ghost_threshold,
@@ -425,6 +421,30 @@ pub fn instance_from<'a>(effect: OfxImageEffectHandle) -> Option<&'a Instance> {
     // `kOfxActionDestroyInstance`, which the host will not interleave with a
     // render on the same instance.
     Some(unsafe { &*(raw as *const Instance) })
+}
+
+/// True when the effect provably cannot change a pixel, so the host can drop it
+/// from the graph entirely.
+///
+/// Worth answering: an effect sitting at its defaults is the normal state while
+/// a colourist is still deciding, and without this the host pays for a full
+/// temporal render — up to 60 clip fetches and as many alignments — to hand back
+/// a copy of its input.
+///
+/// Only the `ApplyHere` path can claim this. `PreTransformed` looks at the image
+/// to decide where the borders are, and "there are no borders" is not knowable
+/// without doing the work.
+pub fn is_pass_through(inst: &Instance, time: OfxTime) -> bool {
+    let p = inst.params.snapshot(time);
+    p.debug == crate::params::DebugView::Off
+        && p.transform_mode == TransformMode::ApplyHere
+        // Sub-thousandth-of-a-degree rotation and sub-hundredth-pixel pan cannot
+        // uncover a pixel, but keep the tolerances tight: claiming identity when
+        // we are not is a silent wrong-output bug with no way to see it.
+        && p.rotation.abs() < 1e-9
+        && (p.scale - 1.0).abs() < 1e-9
+        && p.pan.0.abs() < 1e-6
+        && p.pan.1.abs() < 1e-6
 }
 
 /// Number of neighbouring frames the effect may ask for at `time`. Used by

@@ -58,6 +58,7 @@ pub unsafe extern "C" fn main_entry(
         ACTION_GET_FRAMES_NEEDED => get_frames_needed(effect, in_args, out_args),
         ACTION_GET_REGIONS_OF_INTEREST => get_regions_of_interest(effect, in_args, out_args),
         ACTION_GET_CLIP_PREFERENCES => get_clip_preferences(out_args),
+        ACTION_IS_IDENTITY => is_identity(effect, in_args, out_args),
         ACTION_RENDER => render::render(effect, in_args),
         // Everything else (begin/end sequence render, instance changed,
         // is-identity, ...) takes the host's default behaviour.
@@ -249,6 +250,25 @@ fn get_regions_of_interest(
         return OFX_STAT_REPLY_DEFAULT;
     };
     out_args.set_doubles(CLIP_PROP_ROI_SOURCE, &[rod.x1, rod.y1, rod.x2, rod.y2]);
+    OFX_STAT_OK
+}
+
+/// Tell the host it can bypass us when the parameters cannot change a pixel.
+///
+/// Returning `kOfxStatOK` with the clip name and time means "render that clip
+/// instead"; `kOfxStatReplyDefault` means "actually render me".
+fn is_identity(effect: OfxImageEffectHandle, in_args: Props, out_args: Props) -> OfxStatus {
+    let (Some(inst), Some(time)) = (
+        render::instance_from(effect),
+        in_args.get_double(PROP_TIME, 0),
+    ) else {
+        return OFX_STAT_REPLY_DEFAULT;
+    };
+    if !render::is_pass_through(inst, time) {
+        return OFX_STAT_REPLY_DEFAULT;
+    }
+    out_args.set_string(PROP_NAME, 0, CLIP_SOURCE);
+    out_args.set_double(PROP_TIME, 0, time);
     OFX_STAT_OK
 }
 

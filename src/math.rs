@@ -69,13 +69,21 @@ impl Mat3 {
     #[inline]
     pub fn transform_point(&self, p: Vec2) -> Vec2 {
         let m = &self.m;
+        let x = m[0][0] * p.x + m[0][1] * p.y + m[0][2];
+        let y = m[1][0] * p.x + m[1][1] * p.y + m[1][2];
         let w = m[2][0] * p.x + m[2][1] * p.y + m[2][2];
-        // A pure affine matrix has w == 1; the reciprocal costs ~4 cycles and
-        // keeps the homography path free.
+        // Every transform this plugin builds today is affine (similarity
+        // compositions and a 6-DOF Lucas-Kanade solve), so `w` is exactly 1.0
+        // and this branch predicts perfectly. Paying it beats an unconditional
+        // divide in the per-pixel warp, and it keeps the projective path
+        // available for a future homography model.
+        if w == 1.0 {
+            return Vec2 { x, y };
+        }
         let inv_w = if w != 0.0 { 1.0 / w } else { 0.0 };
         Vec2 {
-            x: (m[0][0] * p.x + m[0][1] * p.y + m[0][2]) * inv_w,
-            y: (m[1][0] * p.x + m[1][1] * p.y + m[1][2]) * inv_w,
+            x: x * inv_w,
+            y: y * inv_w,
         }
     }
 

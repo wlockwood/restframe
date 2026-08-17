@@ -416,7 +416,12 @@ fn accumulate(t: &Level, i: &Level, wl: &Mat3) -> ([f64; 6], usize, f32) {
             if !i.inside(p.x, p.y) {
                 continue;
             }
-            let err = i.sample(p.x, p.y) - t.img[base + x];
+            let samp = i.sample(p.x, p.y);
+            let t_val = t.img[base + x];
+            if samp <= 0.004 && t_val <= 0.004 {
+                continue;
+            }
+            let err = samp - t_val;
             if err.abs() > OUTLIER_REJECT {
                 continue;
             }

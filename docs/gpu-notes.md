@@ -5,14 +5,17 @@ rewrite. This note records where the seams are.
 
 ## What is already vectorised
 
-Three kernels dominate the profile, and all three are shaped for the vector unit
+Two kernels dominate the profile, and both are shaped for the vector unit
 already:
 
 | Kernel | File | Shape |
 |---|---|---|
 | `sample_bilinear` | `src/image.rs` | four `[f32; 4]` fetches, two lerps over a fixed 4-lane loop → one `mulps`/`addps` pair per lerp |
-| `sample_bilinear_q8` | `src/image.rs` | Q8 fixed point, `u32` accumulate, exact `>> 16` — stays in the integer pipe for 8-bit media |
 | `accumulate_frame` | `src/warp.rs` | one 3×3 transform + one tap + one weighted add per hole pixel, no cross-pixel dependencies |
+
+(`sample_bilinear_q8` exists and is tested but is **not** on the render path —
+see its doc comment for why an integer sampler feeding an `f32` accumulator does
+not pay for itself.)
 
 Build with `-C target-cpu=x86-64-v2` (the floor the install scripts use) or
 `native` for a machine-local build. The channel loops are deliberately indexed
@@ -36,10 +39,13 @@ also what makes the rayon version trivially correct.
 Two passes are *not* in that shape, and they are the ones to plan around:
 
 - **`distance_transform`** (`src/stitch.rs`) — two sequential sweeps, inherently
-  order-dependent. On GPU, replace it with a jump-flood algorithm (JFA):
-  `log2(max_dim)` ping-pong passes, each fully parallel, producing the same
-  nearest-native-pixel vector field. ~9 passes at 1080p, still far cheaper than
-  a single warp.
+  order-dependent. **This is already the largest serial cost on CPU**: 16 ms at
+  UHD, 26% of the frame, on one core of a 32-thread machine (`cargo run
+  --release --example bench`). On GPU, replace it with a jump-flood algorithm
+  (JFA): `log2(max_dim)` ping-pong passes, each fully parallel, producing the
+  same nearest-native-pixel vector field. On CPU the equivalent is the separable
+  Felzenszwalb–Huttenlocher exact EDT with site recovery, which is parallel in
+  both passes and exact rather than Danielsson-approximate.
 - **`build_hole_list`** — a serial compaction. On GPU either drop the compaction
   entirely and run the accumulator over the full frame (simpler, wastes work
   proportional to coverage) or use a parallel prefix-sum scan.

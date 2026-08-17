@@ -20,7 +20,8 @@ Requires Rust 1.77 or newer. The only runtime dependency is `rayon`.
 
 ```bash
 cargo build --release
-cargo test            # 14 tests: geometry, estimator, and full-pipeline
+cargo test            # 19 tests: geometry, estimator, and full-pipeline
+cargo run --release --example bench   # per-kernel timings at 1080p and UHD
 ```
 
 `cargo test` includes end-to-end tests that run the real warp/accumulate/resolve
@@ -156,17 +157,12 @@ test pins exactly that case.
 
 ### Ghost rejection
 
-Two gates, because the hole has no current-frame content to compare against:
-
-1. **Spatial prior.** Near the seam, the first accepted sample must agree with
-   the native pixel just inside the boundary — the reconstruction has to be
-   photometrically continuous with the footage it abuts. This is what stops a
-   moving object from becoming the consensus in the first place.
-2. **Temporal consensus.** Every later sample must agree with the established
-   anchor, or something moved through that patch of background.
-
-Deeper than `2.5 × feather` into the hole the native content says nothing useful,
-the prior is `NaN`, and gate 1 opens.
+Temporal consensus rejection: the nearest historical sample establishes the consensus anchor
+for a hole pixel, and subsequent historical frames must agree with that anchor within
+`Ghosting Rejection` (luma deviation). If a moving foreground object (e.g. car or person)
+temporarily passes through the background, its samples diverge from the established anchor
+and are dropped as outliers, while genuine revealed background content reliably populates
+the border.
 
 ### Seams
 
@@ -175,10 +171,10 @@ Two feathers, both cheap:
 - **Per-contributor**, from each frame's own rectangle edge — computed
   analytically from the sampled coordinate, so no distance transform is needed
   and each contributing frame fades out instead of ending in a hard edge.
-- **Against the native footage**, from a vector distance transform of the
-  coverage mask. Storing the *offset* to the nearest native pixel rather than the
-  scalar distance costs one extra `i16` per pixel and pays for three things at
-  once: the blend weight, the ghost-rejection prior, and the residual fill
+- **Against the native footage**, from a parallel exact squared Euclidean Distance Transform
+  (Felzenszwalb & Huttenlocher). Storing the *offset* to the nearest native pixel rather than
+  the scalar distance costs one extra `i16` per pixel and pays for three things at
+  once: the blend weight, exact Voronoi site recovery, and the residual fill
   (`Extend` reads that pixel, `Mirror` reflects through it).
 
 ### Performance
@@ -187,6 +183,10 @@ Two feathers, both cheap:
   `Scratch` arena that is only ever grown. A 4K render would otherwise churn
   ~200 MB per frame through the allocator, and rayon workers contending on
   `malloc` is a hard ceiling on scaling.
+- **Parallel exact EDT.** 2-pass separable Felzenszwalb-Huttenlocher distance transform
+  with site recovery, parallelized across all cores in both sweeps.
+- **Direct row blit on native spans.** In `PreTransformed` mode with identity canvas transforms,
+  native scanline slices are copied directly rather than interpolated.
 - **Compacted hole set.** Accumulators are indexed by a compacted hole list, not
   by frame position — a 5° levelling touches ~8% of the frame, so the hot array
   is ~12× smaller and read as a linear stream.

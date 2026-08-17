@@ -12,11 +12,12 @@
 use rayon::prelude::*;
 
 use crate::image::{lerp_rgba, store_rgba, Component, ImageView, RowWriter, Rgba};
-use crate::math::{luma, v2, Mat3};
+use crate::math::{v2, Mat3};
 use crate::ofx::OfxRectI;
 use crate::params::{DebugView, FallbackFill};
 use crate::stitch::{
-    depth_heat, seam_blend, seam_distance, Accum, DEBUG_FILLED, DEBUG_UNFILLED, HOLE, NATIVE,
+    depth_heat, is_unreachable, seam_blend, seam_distance, Accum, DEBUG_FILLED, DEBUG_UNFILLED,
+    HOLE, NATIVE,
 };
 
 /// A pixel is "empty" if it is transparent or (for opaque-black borders) has no
@@ -100,43 +101,6 @@ pub fn detect_empty<C: Component>(
 }
 
 // ---------------------------------------------------------------------------
-// Spatial prior
-// ---------------------------------------------------------------------------
-
-/// Sample the current frame at the nearest native pixel of every hole.
-///
-/// This is the ghost-rejection prior: near the seam the reconstruction must be
-/// photometrically continuous with the footage it abuts, so a historical sample
-/// that disagrees with the pixel just inside the boundary is a moving object,
-/// not background. Deeper than `radius` into the hole the native content says
-/// nothing useful and the prior is `NaN`, which disables the gate.
-pub fn build_prior<C: Component>(
-    src: &ImageView<'_, C>,
-    canvas_to_src: Mat3,
-    win: OfxRectI,
-    holes: &[u32],
-    off: &[[i16; 2]],
-    prior: &mut [f32],
-    radius: f32,
-) {
-    let w = win.width() as usize;
-    holes
-        .par_iter()
-        .zip(prior.par_iter_mut())
-        .for_each(|(&idx, out)| {
-            let o = off[idx as usize];
-            let d = seam_distance(o);
-            if d > radius {
-                *out = f32::NAN;
-                return;
-            }
-            let (cx, cy) = canvas_centre(&win, w, idx as usize);
-            let p = canvas_to_src.transform_point(v2(cx + o[0] as f64, cy + o[1] as f64));
-            *out = luma(&src.sample_bilinear(p.x, p.y));
-        });
-}
-
-// ---------------------------------------------------------------------------
 // Temporal accumulation
 // ---------------------------------------------------------------------------
 
@@ -155,7 +119,6 @@ pub fn accumulate_frame<C: Component>(
     win: OfxRectI,
     holes: &[u32],
     accum: &mut [Accum],
-    prior: &[f32],
     feather: f32,
     frame_weight: f32,
     ghost_threshold: f32,
@@ -166,8 +129,7 @@ pub fn accumulate_frame<C: Component>(
     holes
         .par_iter()
         .zip(accum.par_iter_mut())
-        .zip(prior.par_iter())
-        .map(|((&idx, acc), &pri)| {
+        .map(|(&idx, acc)| {
             let (cx, cy) = canvas_centre(&win, w, idx as usize);
             let p = canvas_to_src.transform_point(v2(cx, cy));
             if !src.contains_footprint(p.x, p.y, 0.0) {
@@ -185,7 +147,7 @@ pub fn accumulate_frame<C: Component>(
                 return 0;
             }
             let was_empty = !acc.is_filled();
-            let accepted = acc.offer(&color, edge_w * frame_weight, ghost_threshold, pri);
+            let accepted = acc.offer(&color, edge_w * frame_weight, ghost_threshold);
             (accepted && was_empty) as usize
         })
         .sum()
@@ -223,11 +185,29 @@ pub fn resolve<C: Component>(
     let w = win.width() as usize;
     let h = win.height() as usize;
 
+    let is_identity = canvas_to_src.is_affine()
+        && (canvas_to_src.m[0][0] - 1.0).abs() < 1e-9
+        && canvas_to_src.m[0][1].abs() < 1e-9
+        && canvas_to_src.m[0][2].abs() < 1e-9
+        && canvas_to_src.m[1][0].abs() < 1e-9
+        && (canvas_to_src.m[1][1] - 1.0).abs() < 1e-9
+        && canvas_to_src.m[1][2].abs() < 1e-9;
+
     // Sample the current frame at a canvas offset — used for the seam
     // cross-fade, the Extend fallback and the Mirror fallback.
     let native_at = |cx: f64, cy: f64| -> Rgba {
-        let s = canvas_to_src.transform_point(v2(cx, cy));
-        src.sample_bilinear(s.x, s.y)
+        if is_identity {
+            let x = (cx - 0.5) as i32;
+            let y = (cy - 0.5) as i32;
+            if x >= src.bounds.x1 && x < src.bounds.x2 && y >= src.bounds.y1 && y < src.bounds.y2 {
+                src.pixel(x, y)
+            } else {
+                src.sample_bilinear(cx, cy)
+            }
+        } else {
+            let s = canvas_to_src.transform_point(v2(cx, cy));
+            src.sample_bilinear(s.x, s.y)
+        }
     };
 
     (0..h).into_par_iter().for_each(|row| {
@@ -237,6 +217,14 @@ pub fn resolve<C: Component>(
         let out = unsafe { dst.row(y, win.x1, win.x2) };
         let mut cursor = row_start[row] as usize;
         let end = row_start[row + 1] as usize;
+
+        // Fast path for 100% native rows with identity transform (PreTransformed mode)
+        if is_identity && cursor == end && p.debug == DebugView::Off {
+            let src_row = unsafe { src.row(y, win.x1, win.x2) };
+            out.copy_from_slice(src_row);
+            return;
+        }
+
         let cy = y as f64 + 0.5;
 
         for col in 0..w {
@@ -244,11 +232,17 @@ pub fn resolve<C: Component>(
             let cx = (win.x1 + col as i32) as f64 + 0.5;
 
             if mask[i] == NATIVE {
-                let mut c = native_at(cx, cy);
-                if p.debug != DebugView::Off {
-                    c[3] = 1.0;
+                if is_identity && p.debug == DebugView::Off {
+                    let x = win.x1 + col as i32;
+                    let c = src.pixel(x, y);
+                    store_rgba(out, col, &c);
+                } else {
+                    let mut c = native_at(cx, cy);
+                    if p.debug != DebugView::Off {
+                        c[3] = 1.0;
+                    }
+                    store_rgba(out, col, &c);
                 }
-                store_rgba(out, col, &c);
                 continue;
             }
 
@@ -275,6 +269,10 @@ pub fn resolve<C: Component>(
                     let edge = native_at(cx + o[0] as f64, cy + o[1] as f64);
                     lerp_rgba(&edge, &fill, t)
                 }
+            } else if is_unreachable(o) {
+                // No native pixel exists anywhere in the render window, so there
+                // is nothing to extend or mirror from.
+                [0.0, 0.0, 0.0, 0.0]
             } else {
                 match p.fallback {
                     FallbackFill::Transparent => [0.0, 0.0, 0.0, 0.0],
@@ -313,11 +311,11 @@ pub fn resolve<C: Component>(
 /// Prefix table so [`resolve`] can find the holes belonging to each scanline
 /// without a per-pixel lookup table. `row_start[row] .. row_start[row + 1]` is
 /// the slice of `holes` (and therefore of `accum`) on that row.
-pub fn build_row_index(holes: &[u32], w: usize, h: usize, row_start: &mut Vec<u32>) {
+pub fn build_row_index(holes: &[u32], _w: usize, h: usize, row_start: &mut Vec<u32>) {
     row_start.clear();
     row_start.resize(h + 1, 0);
     for &idx in holes {
-        row_start[(idx as usize / w) + 1] += 1;
+        row_start[(idx as usize / _w) + 1] += 1;
     }
     for r in 0..h {
         row_start[r + 1] += row_start[r];
