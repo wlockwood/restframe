@@ -102,10 +102,11 @@ impl Mat3 {
     }
 
     /// Full 3x3 inverse via the adjugate. Returns identity for a singular
-    /// matrix — a degenerate transform must not produce NaNs in the inner loop.
+    /// or non-finite matrix — a degenerate transform must not produce NaNs in
+    /// the inner loop.
     pub fn inverse(&self) -> Mat3 {
         let det = self.determinant();
-        if det.abs() < 1e-18 {
+        if !det.is_finite() || det.abs() < 1e-18 {
             return Mat3::IDENTITY;
         }
         let inv_det = 1.0 / det;
@@ -120,6 +121,9 @@ impl Mat3 {
         o[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_det;
         o[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det;
         o[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det;
+        if !o.iter().flatten().all(|v| v.is_finite()) {
+            return Mat3::IDENTITY;
+        }
         Mat3 { m: o }
     }
 
@@ -178,7 +182,7 @@ pub fn solve6(a: &mut [[f64; 6]; 6], b: &mut [f64; 6]) -> bool {
                 piv = row;
             }
         }
-        if best < 1e-12 {
+        if best < 1e-12 || !best.is_finite() {
             return false;
         }
         if piv != col {
@@ -199,6 +203,9 @@ pub fn solve6(a: &mut [[f64; 6]; 6], b: &mut [f64; 6]) -> bool {
     }
     // Back-substitution.
     for col in (0..6).rev() {
+        if a[col][col].abs() < 1e-12 || !a[col][col].is_finite() {
+            return false;
+        }
         let mut acc = b[col];
         for k in (col + 1)..6 {
             acc -= a[col][k] * b[k];
@@ -241,6 +248,19 @@ mod tests {
         let q = inv.transform_point(m.transform_point(p));
         assert!((q.x - p.x).abs() < 1e-9, "{q:?}");
         assert!((q.y - p.y).abs() < 1e-9, "{q:?}");
+    }
+
+    #[test]
+    fn inverse_singular_and_nan_safe() {
+        let singular = Mat3 {
+            m: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        };
+        assert_eq!(singular.inverse(), Mat3::IDENTITY);
+
+        let nan_mat = Mat3 {
+            m: [[f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+        assert_eq!(nan_mat.inverse(), Mat3::IDENTITY);
     }
 
     #[test]

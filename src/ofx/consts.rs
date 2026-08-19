@@ -111,6 +111,10 @@ pub const CLIP_SOURCE: &CStr = c"Source";
 pub const CLIP_OUTPUT: &CStr = c"Output";
 
 pub const CLIP_PROP_CONNECTED: &CStr = c"OfxImageClipPropConnected";
+/// Two doubles on a clip *instance*: the first and last frame the clip can be
+/// asked for. The panorama clamps its span to this so a walk off the end of the
+/// media is not mistaken for a cut.
+pub const CLIP_PROP_FRAME_RANGE: &CStr = c"OfxImageClipPropFrameRange";
 pub const CLIP_PROP_CONTINUOUS_SAMPLES: &CStr = c"OfxImageClipPropContinuousSamples";
 pub const CLIP_PROP_UNMAPPED_COMPONENTS: &CStr = c"OfxImageClipPropUnmappedComponents";
 pub const CLIP_PROP_OPTIONAL: &CStr = c"OfxImageClipPropOptional";

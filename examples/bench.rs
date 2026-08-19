@@ -7,6 +7,7 @@ use std::time::Instant;
 use teffy::image::{ImageView, RowWriter};
 use teffy::math::{v2, Mat3};
 use teffy::ofx::OfxRectI;
+use teffy::photometric::Correction;
 use teffy::params::{DebugView, FallbackFill};
 use teffy::stitch::{build_hole_list, distance_transform_with_scratch, Accum, DtScratch};
 use teffy::warp::{
@@ -98,7 +99,8 @@ fn bench(label: &str, w: i32, h: i32, degrees: f64, frames: usize) {
             accumulate_frame(
                 &hist, Mat3::IDENTITY, canvas, &holes, &mut accum, 12.0, 1.0, 1.0, false,
                 0.004,
-            );
+            &Correction::NONE,
+        );
         }
     }
     let t_acc = t.elapsed().as_secs_f64() / reps as f64;
@@ -108,12 +110,15 @@ fn bench(label: &str, w: i32, h: i32, degrees: f64, frames: usize) {
         fallback: FallbackFill::Extend,
         debug: DebugView::Off,
         max_layers: frames as u32,
+        pano: None,
+        border_source: 0.0,
     };
     let t = Instant::now();
     for _ in 0..reps {
         resolve(
             &dst, &src, c2s, canvas, &mask, &off, &holes, &accum, &row_start, &rp,
-        );
+        &mut Vec::new(),
+    );
     }
     let t_res = t.elapsed().as_secs_f64() / reps as f64;
 

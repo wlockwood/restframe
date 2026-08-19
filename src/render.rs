@@ -34,26 +34,101 @@
 //! historical sample costs exactly one 3x3 transform and one bilinear tap.
 
 use crate::clip::{Clip, Image, ImageSpec, PixelDepth};
-use crate::image::Component;
-use crate::instance::{Instance, Scratch};
+use crate::image::{Component, ImageView};
+use crate::infill;
+use crate::tracking::{self, TrackModel};
+use crate::instance::{Cache, Instance, Scratch};
 use crate::math::{v2, Mat3, Vec2};
-use crate::motion::estimate_affine;
+use crate::motion::{estimate_affine_with, Pyramid};
+use crate::panorama::{self, DEFAULT_BUDGET_CELLS};
+use crate::trajectory::{frame_index, Chain, FrameIx, Link, Trajectory};
 use crate::ofx::consts::*;
 use crate::ofx::host::effect_suite;
 use crate::ofx::types::*;
 use crate::ofx::Props;
 use crate::params::{MotionMode, ParamValues, TransformMode};
+use crate::photometric::{estimate_gain, Correction, GainOpts, TransferFn};
 use crate::stitch::{
     build_hole_list, distance_transform_with_scratch, flood_border_holes,
     reject_implausible_detection,
 };
 use crate::warp::{
-    accumulate_frame, build_row_index, detect_empty, mark_coverage, resolve, ResolveParams,
+    accumulate_frame, build_row_index, detect_empty, mark_coverage, resolve, PanoSource,
+    ResolveParams,
 };
 
 /// Luma/alpha below this counts as "no content" when detecting pre-transformed
 /// borders. One 8-bit code value.
 const EMPTY_EPS: f32 = 0.004;
+
+/// Subsampling for the exposure measurement, in pixels.
+///
+/// The estimate is a median over the overlap, so it wants sample *spread* far
+/// more than sample count: at 8 a 1080p pair still yields ~32k usable ratios per
+/// channel, which is more than enough to place a median, for about 1.5% of the
+/// pixels. Finer strides cost real milliseconds per contributor and move the
+/// answer by well under a percent.
+const EXPOSURE_STRIDE: usize = 8;
+
+/// Refuse to reconcile two frames whose exposures are further apart than this.
+///
+/// Beyond roughly four stops the correction stops being a fix: pushing that hard
+/// amplifies noise by the same factor and drives anything bright out of range,
+/// so the "corrected" pixel is worse than the mismatched one it replaced.
+const MAX_EXPOSURE_RATIO: f32 = 16.0;
+
+/// Measure the exposure taking `from` into `to`, over the region they share.
+///
+/// Deliberately a *direct* measurement of the exact pair being combined rather
+/// than a chain of consecutive links: both images are already resident here, so
+/// there is nothing to amortise, and measuring the pair directly cannot
+/// accumulate the drift a composed chain does. (See [`crate::photometric`] for
+/// why the consecutive-link form exists for callers that lack the overlap.)
+///
+/// Returns [`Correction::NONE`] when the pair cannot be measured or when the
+/// answer is too extreme to be a correction.
+fn measure_exposure<C: Component>(
+    from: &ImageView<'_, C>,
+    to: &ImageView<'_, C>,
+    from_to_to: Mat3,
+    enabled: bool,
+    tf: TransferFn,
+) -> Correction {
+    if !enabled {
+        return Correction::NONE;
+    }
+    let opts = GainOpts {
+        stride: EXPOSURE_STRIDE,
+        ..Default::default()
+    };
+    match estimate_gain(from, to, from_to_to, tf, &opts) {
+        Some(fit) if fit.link.confidence > 0.0 => {
+            let chain = crate::photometric::PhotoChain {
+                gain: fit.link.gain,
+                confidence: fit.link.confidence,
+                min_confidence: fit.link.confidence,
+                hops: 1,
+            };
+            if chain.magnitude() <= MAX_EXPOSURE_RATIO {
+                Correction::new(chain, tf)
+            } else {
+                Correction::NONE
+            }
+        }
+        _ => Correction::NONE,
+    }
+}
+
+/// Which transfer function the buffers are in.
+///
+/// Float clips are scene-linear by OFX convention; integer clips are not. Note
+/// this is an assumption about the host's delivery, not a measurement.
+fn transfer_for(depth: PixelDepth) -> TransferFn {
+    match depth {
+        PixelDepth::Float => TransferFn::Linear,
+        _ => TransferFn::Bt709,
+    }
+}
 
 /// Level-0 width of the alignment pyramids. Registration of a global affine does
 /// not benefit from full resolution, and this bounds the estimator's cost
@@ -64,6 +139,22 @@ const ALIGN_LEVELS: usize = 4;
 /// Below this inlier fraction the Lucas-Kanade solution is not trustworthy and
 /// we fall back to the analytic prediction.
 const MIN_INLIER_RATIO: f32 = 0.10;
+
+/// How far, in source pixels, a refined alignment may land from the chained
+/// prediction before it is discarded.
+///
+/// This is the gate the inlier ratio cannot supply. Measured on a synthetic
+/// 35 px/frame pan, a direct solve at `k >= 3` misses by 190–400 px *while
+/// reporting 0.89–0.98 inliers* — it has converged, beautifully, onto the wrong
+/// alignment. Distance from the prediction is the only cheap signal that
+/// separates the two, and a genuine refinement of a chained seed moves by a
+/// pixel or two, never by a hundred.
+const REFINE_TOL_PX: f64 = 6.0;
+
+/// A consecutive-frame link is only believed if the estimator locked on well.
+/// These are one-frame baselines, so a low inlier ratio means a cut, a flash, or
+/// a whip pan — all of which should break the chain rather than poison it.
+const MIN_LINK_INLIERS: f32 = 0.35;
 
 /// Above this detected hole fraction, `PreTransformed` border detection is
 /// treated as a misfire and the frame passes through untouched. A 45-degree
@@ -130,22 +221,48 @@ pub fn render(effect: OfxImageEffectHandle, in_args: Props) -> OfxStatus {
         scale,
     };
 
+    // Locked in this order, always, and only here. See `Instance::cache`.
     let mut guard = inst
         .scratch
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = inst
+        .cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+    // The panorama is built under one set of geometry parameters; if they have
+    // moved, every cell in it is registered to the wrong place.
+    if cache_is_stale(&cache, &src_spec) {
+        cache.invalidate();
+    }
+
+    let (g, c) = (&mut *guard, &mut *cache);
     match dst_spec.depth {
         PixelDepth::Float => {
-            render_typed::<f32>(&ctx, &src_img, &src_spec, &dst_img, &dst_spec, &mut guard)
+            render_typed::<f32>(&ctx, &src_img, &src_spec, &dst_img, &dst_spec, g, c)
         }
-        PixelDepth::Byte => {
-            render_typed::<u8>(&ctx, &src_img, &src_spec, &dst_img, &dst_spec, &mut guard)
-        }
+        PixelDepth::Byte => render_typed::<u8>(&ctx, &src_img, &src_spec, &dst_img, &dst_spec, g, c),
         PixelDepth::Short => {
-            render_typed::<u16>(&ctx, &src_img, &src_spec, &dst_img, &dst_spec, &mut guard)
+            render_typed::<u16>(&ctx, &src_img, &src_spec, &dst_img, &dst_spec, g, c)
         }
     }
+}
+
+/// True when the cached panorama no longer describes this render.
+///
+/// The trajectory is a property of the *footage* and survives anything the user
+/// does to the controls, so it is deliberately not thrown away here. The
+/// panorama's layout, by contrast, is derived from the source frame rectangle:
+/// a resolution or proxy change moves every cell, and resampling the composite
+/// would be worse than rebuilding it. A span change is handled in
+/// `ensure_panorama` instead, which can tell "narrower because the user asked"
+/// from "narrower because the budget or the clip ran out".
+fn cache_is_stale(cache: &Cache, src_spec: &ImageSpec) -> bool {
+    let Some(plan) = cache.panorama.plan else {
+        return false;
+    };
+    plan.w < src_spec.bounds.width() as usize || plan.h < src_spec.bounds.height() as usize
 }
 
 struct Ctx<'a> {
@@ -185,6 +302,362 @@ impl<'a> Ctx<'a> {
     fn aborted(&self) -> bool {
         unsafe { (effect_suite().abort)(self.effect) != 0 }
     }
+
+    /// First and last frame of the Source clip, as integer indices.
+    ///
+    /// Falls back to a generous window around the render time if the host does
+    /// not publish the property: over-reaching costs a few failed
+    /// `clipGetImage` calls, which the walk already treats as "stop here",
+    /// whereas under-reaching would silently truncate the panorama.
+    fn clip_frame_range(&self) -> (FrameIx, FrameIx) {
+        let here = frame_index(self.time);
+        let Some(props) = self.source.props() else {
+            return (here - MAX_SPAN_FALLBACK, here + MAX_SPAN_FALLBACK);
+        };
+        match (
+            props.get_double(CLIP_PROP_FRAME_RANGE, 0),
+            props.get_double(CLIP_PROP_FRAME_RANGE, 1),
+        ) {
+            (Some(lo), Some(hi)) if hi >= lo => (frame_index(lo), frame_index(hi)),
+            _ => (here - MAX_SPAN_FALLBACK, here + MAX_SPAN_FALLBACK),
+        }
+    }
+}
+
+/// Used only when the host does not publish a clip frame range.
+const MAX_SPAN_FALLBACK: FrameIx = crate::params::MAX_PANO_SPAN as FrameIx;
+
+/// Fetch frame `t` and build its alignment pyramid.
+///
+/// The image is released before returning: a pyramid is a decimated *copy*, so
+/// nothing downstream needs the host buffer to stay alive, and holding one open
+/// per frame of a 400-frame walk would be untenable.
+fn pyramid_at<C: Component>(
+    ctx: &Ctx,
+    t: OfxTime,
+    expect: &ImageSpec,
+    pyr: &mut Pyramid,
+    prepare: bool,
+    model: TrackModel,
+) -> bool {
+    let Some(img) = ctx.source.image(t) else {
+        return false;
+    };
+    let Some(spec) = img.spec() else { return false };
+    if spec.depth != expect.depth || !spec.rgba {
+        return false;
+    }
+    let Some(view) = img.view::<C>(&spec) else {
+        return false;
+    };
+    if !pyr.build(&view, spec.bounds, ALIGN_BASE_WIDTH, ALIGN_LEVELS) {
+        return false;
+    }
+    // Both sides of a solve must be prepared identically, so this runs whether
+    // the pyramid is destined to be the template or the input.
+    tracking::prepare(pyr, model, &view, None);
+    if prepare {
+        pyr.prepare_template();
+    }
+    true
+}
+
+/// Solve every consecutive-frame link needed to connect `lo..=hi`.
+///
+/// One walk outward in each direction from `reference`, aligning each frame to
+/// the one before it. Every solve is a one-frame baseline, which is the whole
+/// point: that is the only regime where the estimator is reliable, and
+/// composing the results reaches any distance (see [`crate::trajectory`]).
+///
+/// A link that fails to solve is recorded as [`Link::UNKNOWN`] and terminates
+/// that direction — beyond a cut or a whip pan there is nothing to chain to.
+/// The rest of that direction is marked `UNKNOWN` too, so the dead span is
+/// remembered rather than re-walked on every subsequent render.
+#[allow(clippy::too_many_arguments)]
+fn ensure_links<C: Component>(
+    ctx: &Ctx,
+    reference: FrameIx,
+    lo: FrameIx,
+    hi: FrameIx,
+    src_spec: &ImageSpec,
+    scratch: &mut Scratch,
+    traj: &mut Trajectory,
+    model: TrackModel,
+) {
+    if (lo..hi).all(|n| traj.has(n)) {
+        return;
+    }
+
+    // --- Backward: reference-1 down to lo.
+    // Each step solves W(n+1 -> n) and stores its inverse as link n.
+    if lo < reference {
+        let mut missing_start: Option<FrameIx> = None;
+        for n in (lo..reference).rev() {
+            if traj.has(n) {
+                if !traj.usable(n) {
+                    // Encountered an existing cut/dead link between reference and lo.
+                    // Cannot chain past it, so no further backward links can be reached.
+                    break;
+                }
+            } else {
+                missing_start = Some(n);
+                break;
+            }
+        }
+
+        if let Some(start_n) = missing_start {
+            let mut have_roll = pyramid_at::<C>(ctx, (start_n + 1) as OfxTime, src_spec, &mut scratch.roll, true, model);
+            let mut dead_from: Option<FrameIx> = None;
+            for n in (lo..=start_n).rev() {
+                if ctx.aborted() {
+                    break;
+                }
+                if !have_roll {
+                    dead_from = Some(n);
+                    break;
+                }
+                if traj.has(n) {
+                    if !traj.usable(n) {
+                        dead_from = Some(n);
+                        break;
+                    }
+                    if !pyramid_at::<C>(ctx, n as OfxTime, src_spec, &mut scratch.roll, true, model) {
+                        dead_from = Some(n);
+                        break;
+                    }
+                    continue;
+                }
+                if !pyramid_at::<C>(ctx, n as OfxTime, src_spec, &mut scratch.probe, false, model) {
+                    dead_from = Some(n);
+                    break;
+                }
+                let a = estimate_affine_with(
+                    &scratch.roll,
+                    &scratch.probe,
+                    Mat3::IDENTITY,
+                    model.align_opts(),
+                );
+                if a.inlier_ratio < MIN_LINK_INLIERS {
+                    dead_from = Some(n);
+                    break;
+                }
+                traj.insert(
+                    n,
+                    Link {
+                        warp: a.warp.inverse(),
+                        confidence: a.inlier_ratio.min(1.0),
+                    },
+                    reference,
+                );
+                // The frame just solved becomes the template for the next step.
+                std::mem::swap(&mut scratch.roll, &mut scratch.probe);
+                scratch.roll.prepare_template();
+                have_roll = true;
+            }
+            if let Some(from) = dead_from {
+            // Only the pair that actually failed is marked unsolvable. The walk
+            // stops here because the rolling template cannot step past a break,
+            // which says nothing about the pairs beyond it — and marking those
+            // `UNKNOWN` asserts something never measured, permanently. One bad
+            // link used to poison every link to the end of the clip, so a single
+            // whip pan at frame 244 left every later frame with a one-frame
+            // `reach`: no panorama, no temporal fill, and a panogif canvas
+            // exactly the size of the frame. They are reachable from an anchor
+            // on their own side of the break, so leave them absent to be solved
+            // then.
+                traj.insert(from, Link::UNKNOWN, reference);
+            }
+        }
+    }
+
+    // --- Forward: reference up to hi - 1. Solving W(n -> n+1) directly.
+    if hi > reference {
+        let mut missing_start: Option<FrameIx> = None;
+        for n in reference..hi {
+            if traj.has(n) {
+                if !traj.usable(n) {
+                    // Encountered a known cut/dead link forward.
+                    break;
+                }
+            } else {
+                missing_start = Some(n);
+                break;
+            }
+        }
+
+        if let Some(start_n) = missing_start {
+            let mut have_roll = pyramid_at::<C>(ctx, start_n as OfxTime, src_spec, &mut scratch.roll, true, model);
+            let mut dead_from: Option<FrameIx> = None;
+            for n in start_n..hi {
+                if ctx.aborted() {
+                    break;
+                }
+                if !have_roll {
+                    dead_from = Some(n);
+                    break;
+                }
+                if traj.has(n) {
+                    if !traj.usable(n) {
+                        dead_from = Some(n);
+                        break;
+                    }
+                    if !pyramid_at::<C>(ctx, (n + 1) as OfxTime, src_spec, &mut scratch.roll, true, model) {
+                        dead_from = Some(n);
+                        break;
+                    }
+                    continue;
+                }
+                if !pyramid_at::<C>(ctx, (n + 1) as OfxTime, src_spec, &mut scratch.probe, false, model) {
+                    dead_from = Some(n);
+                    break;
+                }
+                let a = estimate_affine_with(
+                    &scratch.roll,
+                    &scratch.probe,
+                    Mat3::IDENTITY,
+                    model.align_opts(),
+                );
+                if a.inlier_ratio < MIN_LINK_INLIERS {
+                    dead_from = Some(n);
+                    break;
+                }
+                traj.insert(
+                    n,
+                    Link {
+                        warp: a.warp,
+                        confidence: a.inlier_ratio.min(1.0),
+                    },
+                    reference,
+                );
+                std::mem::swap(&mut scratch.roll, &mut scratch.probe);
+                scratch.roll.prepare_template();
+                have_roll = true;
+            }
+            if let Some(from) = dead_from {
+                // Same reasoning as the backward walk above.
+                traj.insert(from, Link::UNKNOWN, reference);
+            }
+        }
+    }
+}
+
+/// Build, or reuse, the motion panorama covering the run around `reference`.
+///
+/// Returns `true` when a usable panorama is available. The buffer survives
+/// between renders, so this is a no-op for every frame after the first in a run
+/// — which is what makes a whole-shot composite affordable at all.
+///
+/// The camera path must already be solved for the requested span; `render_typed`
+/// does that once for every consumer.
+fn ensure_panorama<C: Component>(
+    ctx: &Ctx,
+    reference: FrameIx,
+    src_spec: &ImageSpec,
+    cache: &mut Cache,
+) -> bool {
+    let p = &ctx.params;
+    if p.pano_span <= 0 {
+        return false;
+    }
+
+    // Still inside the run we already composited, and built for the span the
+    // user is currently asking for? Then nothing to do.
+    if let Some(plan) = cache.panorama.plan {
+        if cache.panorama.contributors() > 0
+            && plan.span == p.pano_span
+            && cache.panorama.first_writer == p.pano_first_writer
+            && reference >= plan.lo
+            && reference <= plan.hi
+        {
+            return true;
+        }
+    }
+
+    let (clip_lo, clip_hi) = ctx.clip_frame_range();
+    let want_lo = (reference - p.pano_span as FrameIx).max(clip_lo);
+    let want_hi = (reference + p.pano_span as FrameIx).min(clip_hi);
+    if ctx.aborted() {
+        return false;
+    }
+
+    // A cut inside the requested span truncates it: `reach` reports the
+    // contiguous run of solved links around the reference.
+    let (reach_lo, reach_hi) = cache.trajectory.reach(reference);
+    let lo = want_lo.max(reach_lo);
+    let hi = want_hi.min(reach_hi);
+
+    let Some(plan) = panorama::plan(
+        &cache.trajectory,
+        reference,
+        lo,
+        hi,
+        src_spec.bounds,
+        DEFAULT_BUDGET_CELLS,
+        p.pano_span,
+    ) else {
+        return false;
+    };
+    if !cache.panorama.reset_to(plan) && cache.panorama.first_writer != p.pano_first_writer {
+        cache.panorama.clear();
+    }
+
+    // Fold outward from the reference so the consensus anchor comes from the
+    // frames whose exposure best matches the one being rendered.
+    let reject_empty = p.transform_mode == TransformMode::PreTransformed;
+    let feather = p.feather * ctx.scale.x.max(1e-3) as f32;
+    let tf = transfer_for(src_spec.depth);
+
+    // The reference frame stays resident for the whole fold: every contributor
+    // is measured against it, so the canvas ends up in one exposure instead of
+    // being a patchwork of whatever auto-exposure was doing at the time.
+    let ref_img = p
+        .match_exposure
+        .then(|| ctx.source.image(reference as OfxTime))
+        .flatten();
+    let ref_view: Option<ImageView<'_, C>> = ref_img.as_ref().and_then(|img| {
+        let spec = img.spec()?;
+        if spec.depth != src_spec.depth || !spec.rgba {
+            return None;
+        }
+        img.view::<C>(&spec)
+    });
+
+    for n in cache.panorama.fold_order() {
+        if ctx.aborted() {
+            break;
+        }
+        let Some(chain) = cache.trajectory.chain(n, reference) else {
+            continue;
+        };
+        let Some(img) = ctx.source.image(n as OfxTime) else {
+            continue;
+        };
+        let Some(spec) = img.spec() else { continue };
+        if spec.depth != src_spec.depth || !spec.rgba {
+            continue;
+        }
+        let Some(view) = img.view::<C>(&spec) else {
+            continue;
+        };
+        let photo = match &ref_view {
+            Some(rv) => measure_exposure(&view, rv, chain.warp, p.match_exposure, tf),
+            None => Correction::NONE,
+        };
+        cache.panorama.fold(
+            n,
+            &view,
+            chain.warp,
+            1.0,
+            feather,
+            p.ghost_threshold,
+            reject_empty,
+            EMPTY_EPS,
+            p.pano_first_writer,
+            &photo,
+        );
+    }
+
+    cache.panorama.contributors() > 0
 }
 
 fn render_typed<C: Component>(
@@ -194,6 +667,7 @@ fn render_typed<C: Component>(
     dst_img: &Image,
     dst_spec: &ImageSpec,
     scratch: &mut Scratch,
+    cache: &mut Cache,
 ) -> OfxStatus {
     let (Some(src), Some(dst)) = (
         src_img.view::<C>(src_spec),
@@ -249,6 +723,40 @@ fn render_typed<C: Component>(
     let n_holes = scratch.holes.len();
     scratch.ensure_holes(n_holes);
 
+    if n_holes == 0 {
+        let rp = ResolveParams {
+            feather,
+            fallback: p.fallback,
+            debug: p.debug,
+            max_layers: 1,
+            pano: None,
+            border_source: p.border_source,
+        };
+        let Scratch {
+            mask,
+            off,
+            holes,
+            accum,
+            row_start,
+            residual,
+            ..
+        } = &mut *scratch;
+        resolve(
+            &dst,
+            &src,
+            canvas_to_src_now,
+            win,
+            mask,
+            off,
+            &holes[..0],
+            &accum[..0],
+            row_start,
+            &rp,
+            residual,
+        );
+        return OFX_STAT_OK;
+    }
+
     {
         let Scratch { mask, off, dt, .. } = &mut *scratch;
         // A `false` return means no native pixel exists to extend from; `off` is
@@ -263,9 +771,71 @@ fn render_typed<C: Component>(
         build_row_index(holes, w, h, row_start);
     }
 
+    // ---- Camera path ------------------------------------------------------
+    // Solved once for the widest range anything downstream will ask about. The
+    // streaming search needs it just as much as the panorama does: without a
+    // chained seed it is back to a direct large-baseline solve, which is the
+    // failure this whole path exists to avoid. Doing it here means the union is
+    // walked once rather than once per consumer.
+    let t_ix = frame_index(ctx.time);
+
+    // `Auto` runs on whatever the selector has committed to; while it is still
+    // measuring, the historical behaviour stands. Links solved under different
+    // photometric models are not interchangeable, so a change of model — the
+    // user's or the selector's — discards the cached path and re-solves.
+    let model = match p.track_model {
+        TrackModel::Auto => cache.auto_track.chosen().unwrap_or(TrackModel::Raw),
+        m => m,
+    };
+    if cache.track_effective != Some(model) {
+        cache.trajectory.clear();
+        cache.track_effective = Some(model);
+    }
+
+    {
+        let (clip_lo, clip_hi) = ctx.clip_frame_range();
+        let search = if p.temporal_window > 0 {
+            p.temporal_window as FrameIx
+        } else {
+            0
+        };
+        let reach = search.max(p.pano_span as FrameIx);
+        if reach > 0 {
+            let lo = (t_ix - reach).max(clip_lo);
+            let hi = (t_ix + reach).min(clip_hi);
+            ensure_links::<C>(
+                ctx,
+                t_ix,
+                lo,
+                hi,
+                src_spec,
+                scratch,
+                &mut cache.trajectory,
+                model,
+            );
+        }
+    }
+    if ctx.aborted() {
+        return OFX_STAT_FAILED;
+    }
+
+    // ---- Motion panorama -------------------------------------------------
+    let pano_needed = p.pano_span > 0
+        && (p.border_source > 0.0
+            || p.debug == crate::params::DebugView::BorderOrigin
+            || p.debug == crate::params::DebugView::TemporalDepth);
+    let pano_ready = pano_needed && ensure_panorama::<C>(ctx, t_ix, src_spec, cache);
+    if ctx.aborted() {
+        return OFX_STAT_FAILED;
+    }
+
     // ---- Temporal reconstruction ----------------------------------------
+    // Skipped outright when the panorama is already answering and the user has
+    // asked for pure consensus: the search would fetch and align a frame per
+    // step to produce a value that `blend_sources` then weights at zero.
+    let want_nearest = p.border_source < 1.0 || !pano_ready;
     let mut frames_used: u32 = 0;
-    if n_holes > 0 && p.temporal_window > 0 {
+    if n_holes > 0 && p.temporal_window > 0 && want_nearest {
         let Scratch {
             holes,
             accum,
@@ -279,6 +849,9 @@ fn render_typed<C: Component>(
         let estimating = p.motion_mode != MotionMode::Analytic;
         let template_ready = if estimating {
             let ok = template.build(&src, src_spec.bounds, ALIGN_BASE_WIDTH, ALIGN_LEVELS);
+            if ok {
+                tracking::prepare(template, model, &src, None);
+            }
             if ok {
                 template.prepare_template();
             }
@@ -309,7 +882,9 @@ fn render_typed<C: Component>(
                     continue;
                 };
 
-                // Analytic prediction: source(T) -> source(T-k).
+                // Analytic prediction: source(T) -> source(T-k). With static
+                // transform curves this is identity, which is exactly why it
+                // cannot be the only seed available.
                 let w_analytic = match p.transform_mode {
                     TransformMode::ApplyHere => {
                         ctx.model_at(tk, spec.rod, spec.pixel_aspect).inverse() * m_now
@@ -322,28 +897,97 @@ fn render_typed<C: Component>(
                     }
                 };
 
+                // The chained camera path beats both the curves and a direct
+                // solve at this baseline. Prefer it as the prediction; fall back
+                // to the curves only where the chain has a gap.
+                let predicted: Option<Chain> = cache.trajectory.chain(t_ix, t_ix + dt as FrameIx);
+                let seed_chain = predicted.unwrap_or(Chain {
+                    warp: w_analytic,
+                    confidence: 0.0,
+                    hops: step as u32,
+                });
+
                 let w_frame = if estimating && template_ready {
-                    let seed = if p.motion_mode == MotionMode::Hybrid {
-                        w_analytic
-                    } else {
-                        Mat3::IDENTITY
+                    let seed = match p.motion_mode {
+                        // Pure estimation is the one mode that must ignore the
+                        // prediction, because that is what the user asked for.
+                        MotionMode::Estimated => Mat3::IDENTITY,
+                        _ => seed_chain.warp,
                     };
                     if probe.build(&hist, spec.bounds, ALIGN_BASE_WIDTH, ALIGN_LEVELS) {
-                        let a = estimate_affine(template, probe, seed);
-                        if a.inlier_ratio >= MIN_INLIER_RATIO {
+                        tracking::prepare(probe, model, &hist, None);
+                        let a = estimate_affine_with(template, probe, seed, model.align_opts());
+                        // Two gates, because neither alone is sufficient: the
+                        // inlier ratio catches a solve that never locked, and
+                        // the agreement check catches one that locked onto the
+                        // wrong thing — which is the failure that actually
+                        // happens at these baselines, and which reports a
+                        // *high* inlier ratio while doing it.
+                        let locked = a.inlier_ratio >= MIN_INLIER_RATIO;
+                        let believable = predicted.is_none()
+                            || seed_chain.agrees_with(&a.warp, spec.bounds, REFINE_TOL_PX);
+                        if locked && believable {
                             a.warp
                         } else {
-                            w_analytic
+                            seed_chain.warp
                         }
                     } else {
-                        w_analytic
+                        seed_chain.warp
                     }
                 } else {
-                    w_analytic
+                    seed_chain.warp
                 };
+
+                // Auto's measurement happens here rather than in the link
+                // walker: `dt = +/-1` is a consecutive pair, and both frames are
+                // already in memory, so every candidate can be solved and scored
+                // without a single extra fetch.
+                if p.track_model == TrackModel::Auto
+                    && cache.auto_track.is_probing()
+                    && dt.abs() == 1
+                    && template_ready
+                {
+                    for candidate in TrackModel::CANDIDATES {
+                        let mut cand_t = Pyramid::new();
+                        let mut cand_i = Pyramid::new();
+                        let built = cand_t.build(&src, src_spec.bounds, ALIGN_BASE_WIDTH, ALIGN_LEVELS)
+                            && cand_i.build(&hist, spec.bounds, ALIGN_BASE_WIDTH, ALIGN_LEVELS);
+                        if !built {
+                            cache.auto_track.record(candidate, None);
+                            continue;
+                        }
+                        tracking::prepare(&mut cand_t, candidate, &src, None);
+                        tracking::prepare(&mut cand_i, candidate, &hist, None);
+                        cand_t.prepare_template();
+                        let scored = tracking::solve_and_score(
+                            candidate,
+                            &cand_t,
+                            &cand_i,
+                            Mat3::IDENTITY,
+                            &src,
+                            &hist,
+                            src_spec.bounds,
+                            transfer_for(src_spec.depth),
+                            true,
+                        );
+                        cache.auto_track.record(candidate, scored.map(|(_, _, sc)| sc));
+                    }
+                    cache.auto_track.finish_pair();
+                }
 
                 let canvas_to_hist = w_frame * canvas_to_src_now;
                 let frame_weight = p.temporal_decay.powi(step);
+
+                // Both images are in hand right here, and `w_frame` is exactly
+                // the map between them, so this is the one place the exposure
+                // relationship can be measured for free and without drift.
+                let photo = measure_exposure(
+                    &hist,
+                    &src,
+                    w_frame.inverse(),
+                    p.match_exposure,
+                    transfer_for(src_spec.depth),
+                );
 
                 let newly = accumulate_frame(
                     &hist,
@@ -356,6 +1000,7 @@ fn render_typed<C: Component>(
                     p.ghost_threshold,
                     p.transform_mode == TransformMode::PreTransformed,
                     EMPTY_EPS,
+                    &photo,
                 );
                 frames_used += 1;
                 remaining = remaining.saturating_sub(newly);
@@ -373,12 +1018,35 @@ fn render_typed<C: Component>(
     }
 
     // ---- Single write pass ----------------------------------------------
+    // The panorama is anchored to its reference frame, so the canvas chain runs
+    // canvas -> source(T) -> reference -> cells.
+    let pano_src = if pano_ready {
+        cache
+            .panorama
+            .plan
+            .and_then(|plan| cache.trajectory.chain(t_ix, plan.reference))
+            .and_then(|to_ref| {
+                cache
+                    .panorama
+                    .canvas_to_cells(canvas_to_src_now, to_ref.warp)
+                    .map(|canvas_to_cells| PanoSource {
+                        pano: &cache.panorama,
+                        canvas_to_cells,
+                    })
+            })
+    } else {
+        None
+    };
+    let max_layers = frames_used.max(cache.panorama.contributors() as u32).max(1);
+
     let Scratch {
         mask,
         off,
         holes,
         accum,
         row_start,
+        residual,
+        diffuse,
         ..
     } = &mut *scratch;
     resolve(
@@ -395,9 +1063,18 @@ fn render_typed<C: Component>(
             feather,
             fallback: p.fallback,
             debug: p.debug,
-            max_layers: frames_used.max(1),
+            max_layers,
+            pano: pano_src,
+            border_source: p.border_source,
         },
+        residual,
     );
+
+    // Whatever no frame could reach is interpolated from what the frame does
+    // contain, rather than smeared outward from the boundary.
+    if p.debug == crate::params::DebugView::Off {
+        infill::diffuse_into(&dst, win, residual, diffuse);
+    }
 
     OFX_STAT_OK
 }
@@ -452,5 +1129,20 @@ pub fn is_pass_through(inst: &Instance, time: OfxTime) -> bool {
 pub fn temporal_reach(inst: &Instance, time: OfxTime) -> (f64, f64) {
     let k = inst.params.temporal_window.get_int(time).clamp(0, 30) as f64;
     let future = inst.params.use_future.get_bool(time);
-    (time - k, if future { time + k } else { time })
+    let (mut lo, mut hi) = (time - k, if future { time + k } else { time });
+
+    // The panorama reaches further than the search window and in *both*
+    // directions regardless of Use Future, because a composite is built from
+    // the whole run. Declaring less than we fetch is the classic reason a
+    // temporal plugin renders correctly in the timeline and black on the farm.
+    let span = inst
+        .params
+        .pano_span
+        .get_int(time)
+        .clamp(0, crate::params::MAX_PANO_SPAN) as f64;
+    if span > 0.0 {
+        lo = lo.min(time - span);
+        hi = hi.max(time + span);
+    }
+    (lo, hi)
 }

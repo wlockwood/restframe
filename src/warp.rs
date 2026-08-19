@@ -11,13 +11,15 @@
 
 use rayon::prelude::*;
 
-use crate::image::{lerp_rgba, store_rgba, Component, ImageView, RowWriter, Rgba};
+use crate::image::{store_rgba, Component, ImageView, RowWriter, Rgba};
 use crate::math::{v2, Mat3};
 use crate::ofx::OfxRectI;
+use crate::panorama::{blend_sources, Panorama};
 use crate::params::{DebugView, FallbackFill};
+use crate::photometric::Correction;
 use crate::stitch::{
-    depth_heat, is_unreachable, seam_blend, seam_distance, Accum, DEBUG_FILLED, DEBUG_UNFILLED,
-    HOLE, NATIVE,
+    depth_heat, is_unreachable, seam_blend, seam_distance, Accum, DEBUG_FILLED,
+    DEBUG_ORIGIN_BOTH, DEBUG_ORIGIN_NEAREST, DEBUG_ORIGIN_PANORAMA, DEBUG_UNFILLED, HOLE, NATIVE,
 };
 
 /// A pixel is "empty" if it is transparent or (for opaque-black borders) has no
@@ -110,6 +112,12 @@ pub fn detect_empty<C: Component>(
 /// multiply per pixel covers user rotation, pan, and estimated inter-frame
 /// motion at once.
 ///
+/// `photo` puts the borrowed pixel into the *current* frame's exposure before it
+/// is offered. Without it a historical frame contributes light metered under
+/// different conditions, which shows up as a border that is the wrong
+/// brightness; it also wrecks the ghost gate, which compares luma against an
+/// anchor and cannot tell an exposure change from a moving object.
+///
 /// Returns how many holes went from empty to filled, which lets the driver stop
 /// fetching frames as soon as the border is covered.
 #[allow(clippy::too_many_arguments)]
@@ -124,6 +132,7 @@ pub fn accumulate_frame<C: Component>(
     ghost_threshold: f32,
     reject_empty_source: bool,
     empty_eps: f32,
+    photo: &Correction,
 ) -> usize {
     let w = win.width() as usize;
     holes
@@ -143,9 +152,17 @@ pub fn accumulate_frame<C: Component>(
                 return 0;
             }
             let color = src.sample_bilinear(p.x, p.y);
+            // Emptiness is a property of the source buffer, so it is tested on
+            // the pixel as stored: a gain would lift a black border off zero and
+            // smuggle it into the fill.
             if reject_empty_source && is_empty_pixel(&color, empty_eps) {
                 return 0;
             }
+            let color = if photo.is_noop() {
+                color
+            } else {
+                photo.apply(&color)
+            };
             let was_empty = !acc.is_filled();
             let accepted = acc.offer(&color, edge_w * frame_weight, ghost_threshold);
             (accepted && was_empty) as usize
@@ -157,11 +174,23 @@ pub fn accumulate_frame<C: Component>(
 // Resolve / blit
 // ---------------------------------------------------------------------------
 
-pub struct ResolveParams {
+/// The panorama and the transform that takes canvas pixels to its cells.
+#[derive(Clone, Copy)]
+pub struct PanoSource<'a> {
+    pub pano: &'a Panorama,
+    /// `plan.from_reference() * W(T -> ref) * M(T)^-1`.
+    pub canvas_to_cells: Mat3,
+}
+
+pub struct ResolveParams<'a> {
     pub feather: f32,
     pub fallback: FallbackFill,
     pub debug: DebugView,
     pub max_layers: u32,
+    /// Present once a panorama has been built for this run.
+    pub pano: Option<PanoSource<'a>>,
+    /// 0 = temporally nearest reconstruction, 1 = panorama consensus.
+    pub border_source: f32,
 }
 
 /// Single write pass over the destination.
@@ -169,6 +198,9 @@ pub struct ResolveParams {
 /// Native and reconstructed pixels are produced in the same scanline loop:
 /// `row_start` slices the (ascending) hole list per row so the accumulator is
 /// read as a linear stream, and the destination row is touched exactly once.
+///
+/// `residual` is set to 1 for every pixel no source could cover, which is what
+/// [`crate::infill::diffuse_into`] then interpolates. It is an output only.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve<C: Component>(
     dst: &RowWriter<C>,
@@ -181,6 +213,7 @@ pub fn resolve<C: Component>(
     accum: &[Accum],
     row_start: &[u32],
     p: &ResolveParams,
+    residual: &mut Vec<u8>,
 ) {
     let w = win.width() as usize;
     let h = win.height() as usize;
@@ -210,7 +243,9 @@ pub fn resolve<C: Component>(
         }
     };
 
-    (0..h).into_par_iter().for_each(|row| {
+    residual.clear();
+    residual.resize(w * h, 0);
+    residual.par_chunks_mut(w).enumerate().for_each(|(row, res)| {
         let y = win.y1 + row as i32;
         // SAFETY: `row` is unique to this rayon task, so this is the only live
         // borrow of scanline `y`.
@@ -227,6 +262,10 @@ pub fn resolve<C: Component>(
 
         let cy = y as f64 + 0.5;
 
+        // `col` indexes the destination, the mask, the residual mask and the
+        // hole cursor at once, so it is the loop variable rather than an
+        // iterator over any one of them.
+        #[allow(clippy::needless_range_loop)]
         for col in 0..w {
             let i = row * w + col;
             let cx = (win.x1 + col as i32) as f64 + 0.5;
@@ -258,23 +297,48 @@ pub fn resolve<C: Component>(
             let o = off[i];
             let d = seam_distance(o);
 
-            let color = if a.is_filled() {
-                let fill = a.resolved();
-                // Cross-fade into the native footage across `feather` pixels so
-                // the reconstruction never meets the original at a hard edge.
-                let t = seam_blend(d, p.feather);
-                if t >= 1.0 {
-                    fill
-                } else {
-                    let edge = native_at(cx + o[0] as f64, cy + o[1] as f64);
-                    lerp_rgba(&edge, &fill, t)
+            // Two independent reconstructions of this pixel. The streaming path
+            // knows what was here a few frames ago; the panorama knows what is
+            // usually here. `border_source` decides which the user wants, and
+            // either may be absent.
+            let nearest = a.is_filled().then(|| a.resolved());
+            let (consensus, pano_layers) = match &p.pano {
+                Some(ps) => {
+                    let c = ps.canvas_to_cells.transform_point(v2(cx, cy));
+                    (ps.pano.sample(c.x, c.y), ps.pano.layers_at(c.x, c.y))
                 }
+                None => (None, 0),
+            };
+            let merged = blend_sources(nearest, consensus, p.border_source);
+
+            let color = if let Some(fill) = merged {
+                // Used as reconstructed. There was once a cross-fade here that
+                // blended `fill` toward the nearest native pixel across
+                // `feather`, to avoid a hard join — but the "nearest native
+                // pixel" is the same pixel for every hole on a ray out of the
+                // boundary, so what it actually did was lay a band of radial
+                // streaks around the whole border, on every frame, however good
+                // the reconstruction underneath was. A visible join is rarer and
+                // far less objectionable than a permanent smear, and photometric
+                // matching removes the exposure step that made joins visible in
+                // the first place. `feather` still fades each contributor at its
+                // own edge inside `accumulate_frame`, which is the job it does
+                // well.
+                let _ = d;
+                fill
             } else if is_unreachable(o) {
                 // No native pixel exists anywhere in the render window, so there
-                // is nothing to extend or mirror from.
+                // is nothing to extend, mirror or diffuse from.
+                res[col] = 0;
                 [0.0, 0.0, 0.0, 0.0]
             } else {
                 match p.fallback {
+                    FallbackFill::Diffuse => {
+                        // Left for the diffusion pass; transparent is only a
+                        // placeholder, never what gets delivered.
+                        res[col] = 1;
+                        [0.0, 0.0, 0.0, 0.0]
+                    }
                     FallbackFill::Transparent => [0.0, 0.0, 0.0, 0.0],
                     FallbackFill::Extend => native_at(cx + o[0] as f64, cy + o[1] as f64),
                     FallbackFill::Mirror => {
@@ -295,13 +359,22 @@ pub fn resolve<C: Component>(
             let color = match p.debug {
                 DebugView::Off => color,
                 DebugView::FillMask => {
-                    if a.is_filled() {
+                    if merged.is_some() {
                         DEBUG_FILLED
                     } else {
                         DEBUG_UNFILLED
                     }
                 }
-                DebugView::TemporalDepth => depth_heat(a.layers, p.max_layers),
+                // Whichever path saw this pixel more times is the honest depth:
+                // a pixel the panorama covered 40 times is not "blue" just
+                // because the streaming window never reached it.
+                DebugView::TemporalDepth => depth_heat(a.layers.max(pano_layers), p.max_layers),
+                DebugView::BorderOrigin => match (nearest.is_some(), consensus.is_some()) {
+                    (true, true) => DEBUG_ORIGIN_BOTH,
+                    (true, false) => DEBUG_ORIGIN_NEAREST,
+                    (false, true) => DEBUG_ORIGIN_PANORAMA,
+                    (false, false) => DEBUG_UNFILLED,
+                },
             };
             store_rgba(out, col, &color);
         }
@@ -311,11 +384,11 @@ pub fn resolve<C: Component>(
 /// Prefix table so [`resolve`] can find the holes belonging to each scanline
 /// without a per-pixel lookup table. `row_start[row] .. row_start[row + 1]` is
 /// the slice of `holes` (and therefore of `accum`) on that row.
-pub fn build_row_index(holes: &[u32], _w: usize, h: usize, row_start: &mut Vec<u32>) {
+pub fn build_row_index(holes: &[u32], w: usize, h: usize, row_start: &mut Vec<u32>) {
     row_start.clear();
     row_start.resize(h + 1, 0);
     for &idx in holes {
-        row_start[(idx as usize / _w) + 1] += 1;
+        row_start[(idx as usize / w) + 1] += 1;
     }
     for r in 0..h {
         row_start[r + 1] += row_start[r];

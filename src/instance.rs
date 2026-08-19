@@ -13,8 +13,10 @@ use std::sync::Mutex;
 
 use crate::clip::Clip;
 use crate::motion::Pyramid;
+use crate::panorama::Panorama;
 use crate::params::Handles;
 use crate::stitch::Accum;
+use crate::trajectory::Trajectory;
 
 pub struct Scratch {
     /// `NATIVE` / `HOLE` per render-window pixel.
@@ -31,12 +33,20 @@ pub struct Scratch {
     pub row_start: Vec<u32>,
     /// Flood-fill worklist.
     pub stack: Vec<u32>,
+    /// Set by `resolve` for pixels no source could cover; consumed by the
+    /// diffusion fill.
+    pub residual: Vec<u8>,
+    /// Frame-sized float staging buffer for the diffusion fill.
+    pub diffuse: Vec<crate::image::Rgba>,
 
     /// Luma pyramid of the current frame, with steepest-descent images and the
     /// precomputed Hessian.
     pub template: Pyramid,
     /// Luma pyramid of whichever historical frame is being aligned.
     pub probe: Pyramid,
+    /// Rolling template for the consecutive-link walk: the frame one step nearer
+    /// the reference than whichever `probe` currently holds.
+    pub roll: Pyramid,
     /// Distance transform pre-allocated scratch.
     pub dt: crate::stitch::DtScratch,
 }
@@ -51,8 +61,11 @@ impl Scratch {
             accum: Vec::new(),
             row_start: Vec::new(),
             stack: Vec::new(),
+            residual: Vec::new(),
+            diffuse: Vec::new(),
             template: Pyramid::new(),
             probe: Pyramid::new(),
+            roll: Pyramid::new(),
             dt: crate::stitch::DtScratch::default(),
         }
     }
@@ -83,6 +96,48 @@ impl Default for Scratch {
     }
 }
 
+/// State that outlives a single render because it describes the *footage*, not
+/// the frame being produced.
+///
+/// A consecutive-frame alignment is the same matrix whoever asks for it, and a
+/// panorama covering a run of frames answers every frame in that run. Both are
+/// therefore solved once and kept. Without this the panorama would be rebuilt
+/// per output frame, which is the difference between one pass over a shot and
+/// one pass per frame of it.
+pub struct Cache {
+    pub trajectory: Trajectory,
+    pub panorama: Panorama,
+    /// Candidate comparison while the tracking model is set to `Auto`.
+    pub auto_track: crate::tracking::AutoSelect,
+    /// Which model the cached links were actually solved under. Links from
+    /// different models are not interchangeable, so a change discards them.
+    pub track_effective: Option<crate::tracking::TrackModel>,
+}
+
+impl Cache {
+    pub fn new() -> Cache {
+        Cache {
+            trajectory: Trajectory::default(),
+            panorama: Panorama::new(),
+            auto_track: crate::tracking::AutoSelect::new(),
+            track_effective: None,
+        }
+    }
+
+    /// Drop everything derived from the footage. Called when the geometry the
+    /// panorama was built under no longer applies.
+    pub fn invalidate(&mut self) {
+        self.trajectory.clear();
+        self.panorama = Panorama::new();
+    }
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Cache::new()
+    }
+}
+
 /// Instance data, owned by us and handed to the host as an opaque pointer in
 /// `kOfxPropInstanceData`.
 pub struct Instance {
@@ -94,6 +149,9 @@ pub struct Instance {
     /// that rather than trusting it — a host bug here would otherwise be a data
     /// race, not a stall.
     pub scratch: Mutex<Scratch>,
+    /// Always locked *after* `scratch`. Only `render` takes both, and always in
+    /// that order, so the pair cannot deadlock.
+    pub cache: Mutex<Cache>,
 }
 
 impl Instance {
@@ -103,6 +161,7 @@ impl Instance {
             output,
             params,
             scratch: Mutex::new(Scratch::new()),
+            cache: Mutex::new(Cache::new()),
         }
     }
 }

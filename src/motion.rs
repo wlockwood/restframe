@@ -52,6 +52,9 @@ pub struct Level {
     pub w: usize,
     pub h: usize,
     pub img: Vec<f32>,
+    /// Per-pixel confidence that this pixel belongs to the static scene. Empty
+    /// means "all ones", which is the ordinary case and costs nothing.
+    pub weight: Vec<f32>,
     // Template-only, filled by `prepare_template`.
     pub sd: Vec<[f32; 6]>,
     pub hess: [[f64; 6]; 6],
@@ -63,6 +66,7 @@ impl Level {
             w: 0,
             h: 0,
             img: Vec::new(),
+            weight: Vec::new(),
             sd: Vec::new(),
             hess: [[0.0; 6]; 6],
         }
@@ -89,6 +93,15 @@ impl Level {
         let top = a + (b - a) * u;
         let bot = c + (d - c) * u;
         top + (bot - top) * v
+    }
+
+    #[inline]
+    fn weight_at(&self, idx: usize) -> f32 {
+        if self.weight.is_empty() {
+            1.0
+        } else {
+            self.weight[idx]
+        }
     }
 
     #[inline]
@@ -234,6 +247,75 @@ impl Pyramid {
     // Indexed loops over the fixed 6x6 Hessian; the triangular access pattern is
     // the point.
     #[allow(clippy::needless_range_loop)]
+    /// Replace every level with its local contrast, in place.
+    ///
+    /// Lucas-Kanade assumes a pixel keeps its value between frames. A camera
+    /// with auto-exposure breaks that assumption across the whole frame at once
+    /// — measured on fireworks, mean level moves 12-16x in a single frame — and
+    /// the solve then chases the brightness change instead of the scene.
+    ///
+    /// Subtracting a local mean and dividing by a local deviation removes any
+    /// gain and offset that is constant over the window, which includes a
+    /// *spatially varying* one: a burst that lights half the scene is still
+    /// locally uniform. That is the difference from normalising the frame as a
+    /// whole, which cannot describe light falling on one side only.
+    ///
+    /// Call before [`Pyramid::prepare_template`]; the steepest-descent images
+    /// and the Hessian are derived from `img` and must see the final signal.
+    pub fn normalize_local(&mut self, radius: usize) {
+        for lvl in self.levels.iter_mut() {
+            local_contrast(&mut lvl.img, lvl.w, lvl.h, radius.max(1));
+        }
+    }
+
+    /// Attach per-pixel static-scene confidence, given at level 0.
+    ///
+    /// Pixels a moving object occupies should not vote on where the camera
+    /// went. Coarser levels get the box-averaged weight, so a region masked out
+    /// at full resolution stays down-weighted all the way up the pyramid.
+    pub fn set_weight(&mut self, level0: &[f32]) {
+        if self.levels.is_empty() {
+            return;
+        }
+        let (w0, h0) = (self.levels[0].w, self.levels[0].h);
+        if level0.len() != w0 * h0 {
+            return;
+        }
+        self.levels[0].weight.clear();
+        self.levels[0].weight.extend_from_slice(level0);
+
+        for l in 1..self.levels.len() {
+            let (prev, cur) = self.levels.split_at_mut(l);
+            let src = &prev[l - 1];
+            let dst = &mut cur[0];
+            let sw = src.w;
+            dst.weight.clear();
+            dst.weight.resize(dst.w * dst.h, 1.0);
+            let sweight = &src.weight;
+            dst.weight
+                .par_chunks_mut(dst.w)
+                .enumerate()
+                .for_each(|(jy, row)| {
+                    let r0 = (jy * 2) * sw;
+                    let r1 = r0 + sw;
+                    for (jx, o) in row.iter_mut().enumerate() {
+                        let c = jx * 2;
+                        *o = 0.25
+                            * (sweight[r0 + c]
+                                + sweight[r0 + c + 1]
+                                + sweight[r1 + c]
+                                + sweight[r1 + c + 1]);
+                    }
+                });
+        }
+    }
+
+    pub fn clear_weight(&mut self) {
+        for lvl in self.levels.iter_mut() {
+            lvl.weight.clear();
+        }
+    }
+
     pub fn prepare_template(&mut self) {
         for lvl in self.levels.iter_mut() {
             let (w, h) = (lvl.w, lvl.h);
@@ -260,19 +342,28 @@ impl Pyramid {
 
             // H = sum(sd * sd^T), upper triangle only. Accumulated in f64: the
             // finest level contributes ~10^5 terms and f32 loses the tail.
+            // The Hessian carries the same per-pixel weights the residual does,
+            // or the step would be scaled for pixels that no longer contribute.
+            let wgt = &lvl.weight;
             let mut hess = lvl
                 .sd
                 .par_chunks(4096)
-                .map(|chunk| {
+                .enumerate()
+                .map(|(ci, chunk)| {
                     let mut h = [[0.0f64; 6]; 6];
-                    for s in chunk {
+                    let base = ci * 4096;
+                    for (k, s) in chunk.iter().enumerate() {
+                        let w = if wgt.is_empty() { 1.0 } else { wgt[base + k] as f64 };
+                        if w <= 0.0 {
+                            continue;
+                        }
                         for i in 0..6 {
                             let si = s[i] as f64;
                             if si == 0.0 {
                                 continue;
                             }
                             for j in i..6 {
-                                h[i][j] += si * s[j] as f64;
+                                h[i][j] += w * si * s[j] as f64;
                             }
                         }
                     }
@@ -289,6 +380,9 @@ impl Pyramid {
                         a
                     },
                 );
+            // Mirror the upper triangle. Indexing both [i][j] and [j][i] is the
+            // point, so this stays an index loop.
+            #[allow(clippy::needless_range_loop)]
             for i in 0..6 {
                 for j in 0..i {
                     hess[i][j] = hess[j][i];
@@ -323,7 +417,25 @@ pub struct Alignment {
 /// `seed` is the initial guess in full-resolution source coordinates — pass the
 /// analytic prediction for the Hybrid mode, or `Mat3::IDENTITY` for pure
 /// estimation.
+/// Which photometric model the solve should assume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AlignOpts {
+    /// Fit a gain and offset between template and input each iteration and take
+    /// them out of the residual.
+    pub gain_bias: bool,
+}
+
+/// Pyramidal inverse-compositional affine Lucas-Kanade, with defaults.
 pub fn estimate_affine(template: &Pyramid, input: &Pyramid, seed: Mat3) -> Alignment {
+    estimate_affine_with(template, input, seed, AlignOpts::default())
+}
+
+pub fn estimate_affine_with(
+    template: &Pyramid,
+    input: &Pyramid,
+    seed: Mat3,
+    opts: AlignOpts,
+) -> Alignment {
     let mut warp = seed;
     let mut inlier_ratio = 0.0f32;
     let mut rms = 0.0f32;
@@ -353,7 +465,12 @@ pub fn estimate_affine(template: &Pyramid, input: &Pyramid, seed: Mat3) -> Align
 
         converged = false;
         for _ in 0..MAX_ITERS {
-            let (b, count, sse) = accumulate(t, i, &wl);
+            let gb = if opts.gain_bias {
+                estimate_gain_bias(t, i, &wl)
+            } else {
+                (1.0, 0.0)
+            };
+            let (b, count, sse) = accumulate(t, i, &wl, gb);
             let total = (t.w * t.h) as f32;
             inlier_ratio = count as f32 / total.max(1.0);
             rms = if count > 0 {
@@ -372,6 +489,17 @@ pub fn estimate_affine(template: &Pyramid, input: &Pyramid, seed: Mat3) -> Align
             let mut dp = b;
             if !solve6(&mut a, &mut dp) {
                 break;
+            }
+
+            // With a gain in the model the residual derivative picks up the same
+            // factor, so the normal equations scale as `alpha^2 * H` against
+            // `alpha * b`. The precomputed Hessian is the unscaled one; undo the
+            // difference here rather than re-forming it every iteration.
+            if opts.gain_bias && gb.0.abs() > 1e-3 {
+                let inv = 1.0 / gb.0 as f64;
+                for v in dp.iter_mut() {
+                    *v *= inv;
+                }
             }
 
             // Inverse-compositional update: W <- W . dW^-1
@@ -404,7 +532,147 @@ pub fn estimate_affine(template: &Pyramid, input: &Pyramid, seed: Mat3) -> Align
 /// One Gauss-Newton right-hand-side accumulation.
 ///
 /// Returns `(b, inlier_count, sum_of_squared_error)`.
-fn accumulate(t: &Level, i: &Level, wl: &Mat3) -> ([f64; 6], usize, f32) {
+/// Separable box blur, via per-row and per-column prefix sums.
+fn box_blur(src: &[f32], w: usize, h: usize, r: usize, tmp: &mut Vec<f32>, out: &mut Vec<f32>) {
+    tmp.clear();
+    tmp.resize(w * h, 0.0);
+    out.clear();
+    out.resize(w * h, 0.0);
+
+    tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let src_row = &src[y * w..(y + 1) * w];
+        let mut acc = 0.0f64;
+        let mut pre = Vec::with_capacity(w + 1);
+        pre.push(0.0f64);
+        for v in src_row {
+            acc += *v as f64;
+            pre.push(acc);
+        }
+        for (x, o) in row.iter_mut().enumerate() {
+            let a = x.saturating_sub(r);
+            let b = (x + r + 1).min(w);
+            *o = ((pre[b] - pre[a]) / (b - a) as f64) as f32;
+        }
+    });
+
+    // Column pass, parallel over column blocks so the writes stay disjoint.
+    let cols: Vec<usize> = (0..w).collect();
+    let results: Vec<(usize, Vec<f32>)> = cols
+        .par_iter()
+        .map(|&x| {
+            let mut pre = Vec::with_capacity(h + 1);
+            let mut acc = 0.0f64;
+            pre.push(0.0f64);
+            for y in 0..h {
+                acc += tmp[y * w + x] as f64;
+                pre.push(acc);
+            }
+            let mut col = Vec::with_capacity(h);
+            for y in 0..h {
+                let a = y.saturating_sub(r);
+                let b = (y + r + 1).min(h);
+                col.push(((pre[b] - pre[a]) / (b - a) as f64) as f32);
+            }
+            (x, col)
+        })
+        .collect();
+    for (x, col) in results {
+        for (y, v) in col.into_iter().enumerate() {
+            out[y * w + x] = v;
+        }
+    }
+}
+
+/// Local mean removal and deviation normalisation, in place.
+///
+/// The deviation floor matters more than it looks: this footage is mostly dark
+/// and noisy, and dividing a flat region by its own tiny deviation would turn
+/// sensor noise into the strongest "structure" in the frame.
+fn local_contrast(img: &mut [f32], w: usize, h: usize, radius: usize) {
+    if w == 0 || h == 0 || img.len() != w * h {
+        return;
+    }
+    const SD_FLOOR: f32 = 2e-3;
+
+    let sq: Vec<f32> = img.iter().map(|v| v * v).collect();
+    let (mut t1, mut mean) = (Vec::new(), Vec::new());
+    let (mut t2, mut mean_sq) = (Vec::new(), Vec::new());
+    box_blur(img, w, h, radius, &mut t1, &mut mean);
+    box_blur(&sq, w, h, radius, &mut t2, &mut mean_sq);
+
+    img.par_iter_mut()
+        .zip(mean.par_iter())
+        .zip(mean_sq.par_iter())
+        .for_each(|((v, m), m2)| {
+            let var = (m2 - m * m).max(0.0);
+            let sd = var.sqrt().max(SD_FLOOR);
+            // Three deviations spans most of the local range; the clamp keeps a
+            // lone specular hit from saturating the whole window.
+            *v = (0.5 + 0.35 * ((*v - m) / (3.0 * sd))).clamp(0.0, 1.0);
+        });
+}
+
+/// Least-squares gain and offset taking the template into the input, over the
+/// pixels the current warp puts in correspondence.
+///
+/// This is the explicit form of what [`local_contrast`] does implicitly: rather
+/// than removing the photometric difference from the signal, measure it and
+/// divide it out of the residual. It keeps the original texture, so it does not
+/// trade away contrast in genuinely flat regions.
+fn estimate_gain_bias(t: &Level, i: &Level, wl: &Mat3) -> (f32, f32) {
+    let row = |y: usize| -> (f64, f64, f64, f64, f64) {
+        let (mut n, mut st, mut ss, mut stt, mut sts) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
+        let fy = y as f64 + 0.5;
+        let base = y * t.w;
+        for x in 0..t.w {
+            let p = wl.transform_point(v2(x as f64 + 0.5, fy));
+            if !i.inside(p.x, p.y) {
+                continue;
+            }
+            if t.weight_at(base + x) <= 0.0 {
+                continue;
+            }
+            let tv = t.img[base + x] as f64;
+            let sv = i.sample(p.x, p.y) as f64;
+            n += 1.0;
+            st += tv;
+            ss += sv;
+            stt += tv * tv;
+            sts += tv * sv;
+        }
+        (n, st, ss, stt, sts)
+    };
+    let combine = |a: (f64, f64, f64, f64, f64), b: (f64, f64, f64, f64, f64)| {
+        (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4)
+    };
+    let (n, st, ss, stt, sts) = if t.w * t.h >= PARALLEL_THRESHOLD {
+        (0..t.h).into_par_iter().map(row).reduce(|| (0.0, 0.0, 0.0, 0.0, 0.0), combine)
+    } else {
+        (0..t.h).map(row).fold((0.0, 0.0, 0.0, 0.0, 0.0), combine)
+    };
+
+    if n < 64.0 {
+        return (1.0, 0.0);
+    }
+    let den = n * stt - st * st;
+    if den.abs() < 1e-9 {
+        return (1.0, 0.0);
+    }
+    let alpha = (n * sts - st * ss) / den;
+    // A non-positive or wild gain means the fit found no real relationship;
+    // unit gain is the safe answer rather than a contrast inversion.
+    if !(0.05..=20.0).contains(&alpha) || !alpha.is_finite() {
+        return (1.0, 0.0);
+    }
+    let beta = (ss - alpha * st) / n;
+    if !beta.is_finite() {
+        return (1.0, 0.0);
+    }
+    (alpha as f32, beta as f32)
+}
+
+fn accumulate(t: &Level, i: &Level, wl: &Mat3, gb: (f32, f32)) -> ([f64; 6], usize, f32) {
+    let (alpha, beta) = gb;
     let row_kernel = |y: usize| -> ([f64; 6], usize, f32) {
         let mut b = [0.0f64; 6];
         let mut n = 0usize;
@@ -416,18 +684,22 @@ fn accumulate(t: &Level, i: &Level, wl: &Mat3) -> ([f64; 6], usize, f32) {
             if !i.inside(p.x, p.y) {
                 continue;
             }
+            let wgt = t.weight_at(base + x);
+            if wgt <= 0.0 {
+                continue;
+            }
             let samp = i.sample(p.x, p.y);
             let t_val = t.img[base + x];
             if samp <= 0.004 && t_val <= 0.004 {
                 continue;
             }
-            let err = samp - t_val;
+            let err = samp - (alpha * t_val + beta);
             if err.abs() > OUTLIER_REJECT {
                 continue;
             }
-            sse += err * err;
+            sse += wgt * err * err;
             n += 1;
-            let e = err.clamp(-RESIDUAL_CLIP, RESIDUAL_CLIP) as f64;
+            let e = (err.clamp(-RESIDUAL_CLIP, RESIDUAL_CLIP) * wgt) as f64;
             let sd = &t.sd[base + x];
             for k in 0..6 {
                 b[k] += sd[k] as f64 * e;

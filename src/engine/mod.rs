@@ -1,0 +1,6 @@
+//! Shared headless processing engine for CLI and GUI frontends.
+
+pub mod export;
+pub mod pipeline;
+pub mod sequence;
+pub mod video;

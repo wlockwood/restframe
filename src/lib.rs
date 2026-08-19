@@ -39,15 +39,24 @@
 
 pub mod clip;
 pub mod image;
+pub mod infill;
 pub mod instance;
 pub mod math;
 pub mod motion;
 pub mod ofx;
+pub mod panogif;
+pub mod panorama;
 pub mod params;
+pub mod photometric;
 pub mod plugin;
 pub mod render;
 pub mod stitch;
+pub mod tracking;
+pub mod trajectory;
 pub mod warp;
+
+#[cfg(feature = "cli")]
+pub mod engine;
 
 use std::cell::UnsafeCell;
 use std::os::raw::{c_char, c_int};

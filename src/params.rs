@@ -18,12 +18,22 @@ pub const P_CENTER_Y: &CStr = c"centerY";
 pub const P_MOTION_MODE: &CStr = c"motionMode";
 pub const P_TEMPORAL_WINDOW: &CStr = c"temporalWindow";
 pub const P_USE_FUTURE: &CStr = c"useFuture";
+pub const P_MATCH_EXPOSURE: &CStr = c"matchExposure";
+pub const P_TRACK_MODEL: &CStr = c"trackModel";
 pub const P_TEMPORAL_DECAY: &CStr = c"temporalDecay";
+pub const P_PANO_SPAN: &CStr = c"panoramaSpan";
+pub const P_PANO_FIRST_WRITER: &CStr = c"panoramaFirstWriter";
+pub const P_BORDER_SOURCE: &CStr = c"borderSource";
 
 pub const P_FEATHER: &CStr = c"featherWidth";
 pub const P_GHOST_THRESHOLD: &CStr = c"ghostThreshold";
 pub const P_FALLBACK: &CStr = c"fallbackFill";
 pub const P_DEBUG_VIEW: &CStr = c"debugView";
+
+/// Frames either side that the panorama may reach. The ceiling is a scheduling
+/// concern, not a memory one — `GetFramesNeeded` declares this whole range to
+/// the host, and the panorama's own budget trims what actually gets folded in.
+pub const MAX_PANO_SPAN: i32 = 480;
 
 const G_GEOMETRY: &CStr = c"grpGeometry";
 const G_TEMPORAL: &CStr = c"grpTemporal";
@@ -62,6 +72,10 @@ pub enum FallbackFill {
     Mirror = 1,
     /// Leave it transparent/black so a downstream node can deal with it.
     Transparent = 2,
+    /// Smooth pull-push interpolation of the surrounding content. The
+    /// default: unlike Extend and Mirror it has no direction, so a deep
+    /// hole goes soft instead of growing radial streaks.
+    Diffuse = 3,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,6 +85,9 @@ pub enum DebugView {
     FillMask = 1,
     /// Heat map of how many temporal frames contributed.
     TemporalDepth = 2,
+    /// Which source each border pixel came from: the streaming nearest-frame
+    /// path, the panorama, or neither.
+    BorderOrigin = 3,
 }
 
 /// Values read once per render action. Everything downstream reads this struct,
@@ -89,7 +106,19 @@ pub struct ParamValues {
     pub motion_mode: MotionMode,
     pub temporal_window: i32,
     pub use_future: bool,
+    /// Measure each contributing frame's exposure against the frame being
+    /// rendered and correct it before it lands in the border.
+    pub match_exposure: bool,
+    /// Photometric model the camera-path solve assumes.
+    pub track_model: crate::tracking::TrackModel,
     pub temporal_decay: f32,
+    /// Frames either side of the current one that the motion panorama may span.
+    /// Zero disables the panorama and leaves only the streaming path.
+    pub pano_span: i32,
+    /// 0.0 = pure consensus average across all contributors, 1.0 = first-writer persistence.
+    pub pano_first_writer: f32,
+    /// 0 = temporally nearest reconstruction, 1 = panorama consensus.
+    pub border_source: f32,
 
     pub feather: f32,
     pub ghost_threshold: f32,
@@ -117,7 +146,12 @@ pub struct Handles {
     pub motion_mode: crate::ofx::Param,
     pub temporal_window: crate::ofx::Param,
     pub use_future: crate::ofx::Param,
+    pub match_exposure: crate::ofx::Param,
+    pub track_model: crate::ofx::Param,
     pub temporal_decay: crate::ofx::Param,
+    pub pano_span: crate::ofx::Param,
+    pub pano_first_writer: crate::ofx::Param,
+    pub border_source: crate::ofx::Param,
     pub feather: crate::ofx::Param,
     pub ghost_threshold: crate::ofx::Param,
     pub fallback: crate::ofx::Param,
@@ -138,7 +172,12 @@ impl Handles {
             motion_mode: ph(set, P_MOTION_MODE)?,
             temporal_window: ph(set, P_TEMPORAL_WINDOW)?,
             use_future: ph(set, P_USE_FUTURE)?,
+            match_exposure: ph(set, P_MATCH_EXPOSURE)?,
+            track_model: ph(set, P_TRACK_MODEL)?,
             temporal_decay: ph(set, P_TEMPORAL_DECAY)?,
+            pano_span: ph(set, P_PANO_SPAN)?,
+            pano_first_writer: ph(set, P_PANO_FIRST_WRITER)?,
+            border_source: ph(set, P_BORDER_SOURCE)?,
             feather: ph(set, P_FEATHER)?,
             ghost_threshold: ph(set, P_GHOST_THRESHOLD)?,
             fallback: ph(set, P_FALLBACK)?,
@@ -197,17 +236,24 @@ impl Handles {
             },
             temporal_window: self.temporal_window.get_int(time).clamp(0, 30),
             use_future: self.use_future.get_bool(time),
+            match_exposure: self.match_exposure.get_bool(time),
+            track_model: crate::tracking::TrackModel::from_index(self.track_model.get_int(time)),
             temporal_decay: (self.temporal_decay.get_double(time) as f32).clamp(0.05, 1.0),
+            pano_span: self.pano_span.get_int(time).clamp(0, MAX_PANO_SPAN),
+            pano_first_writer: (self.pano_first_writer.get_double(time) as f32).clamp(0.0, 1.0),
+            border_source: (self.border_source.get_double(time) as f32).clamp(0.0, 1.0),
             feather: (self.feather.get_double(time) as f32).max(0.0),
             ghost_threshold: (self.ghost_threshold.get_double(time) as f32).clamp(0.0, 1.0),
             fallback: match self.fallback.get_int(time) {
                 1 => FallbackFill::Mirror,
                 2 => FallbackFill::Transparent,
-                _ => FallbackFill::Extend,
+                0 => FallbackFill::Extend,
+                _ => FallbackFill::Diffuse,
             },
             debug: match self.debug_view.get_int(time) {
                 1 => DebugView::FillMask,
                 2 => DebugView::TemporalDepth,
+                3 => DebugView::BorderOrigin,
                 _ => DebugView::Off,
             },
         }
@@ -337,6 +383,49 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
         p.set_int(PARAM_PROP_DEFAULT, 0, 1);
     }
 
+    if let Some(p) = param_define(set, PARAM_TYPE_CHOICE, P_TRACK_MODEL) {
+        common(
+            &p,
+            c"Tracking Model",
+            c"What the motion solver assumes about brightness. Lucas-Kanade expects a pixel to \
+              keep its value between frames, and auto-exposure breaks that across the whole \
+              frame at once, so the solve chases the light instead of the scene.\n\
+              Local Contrast rewrites the tracking signal as local contrast, removing any gain \
+              that is constant over a small window - including light falling on one side of the \
+              scene only.\n\
+              Gain + Bias keeps the texture and fits a brightness change inside the solve \
+              instead; better on clean flat footage, but it cannot describe a change that \
+              varies across the frame.\n\
+              Static Prior leaves brightness alone and instead lets the panorama's consensus \
+              decide which pixels get a vote, so moving objects do not steer the camera path.\n\
+              Auto measures all of them on this footage and commits to whichever is best \
+              supported.",
+            G_TEMPORAL,
+        );
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 0, c"Raw luma");
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 1, c"Local contrast");
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 2, c"Gain + bias");
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 3, c"Static prior (panorama)");
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 4, c"Auto");
+        p.set_int(PARAM_PROP_DEFAULT, 0, crate::tracking::TrackModel::Auto as i32);
+        p.set_int(PARAM_PROP_ANIMATES, 0, 0);
+    }
+
+    if let Some(p) = param_define(set, PARAM_TYPE_BOOLEAN, P_MATCH_EXPOSURE) {
+        common(
+            &p,
+            c"Match Exposure",
+            c"Measure how each borrowed frame was exposed relative to this one, over the region \
+              they share, and correct it before it fills the border. Auto-exposure and \
+              auto-white-balance drift otherwise leave the border a different brightness and \
+              colour from the frame it surrounds, which feathering the seam cannot fix. Also \
+              makes ghost rejection meaningful, since that gate compares luma and cannot \
+              otherwise tell an exposure change from a moving object.",
+            G_TEMPORAL,
+        );
+        p.set_int(PARAM_PROP_DEFAULT, 0, 1);
+    }
+
     if let Some(p) = param_define(set, PARAM_TYPE_DOUBLE, P_TEMPORAL_DECAY) {
         common(
             &p,
@@ -348,6 +437,56 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
         p.set_double(PARAM_PROP_DEFAULT, 0, 0.82);
         p.set_double(PARAM_PROP_MIN, 0, 0.05);
         p.set_double(PARAM_PROP_MAX, 0, 1.0);
+    }
+
+    if let Some(p) = param_define(set, PARAM_TYPE_INTEGER, P_PANO_SPAN) {
+        common(
+            &p,
+            c"Panorama Span",
+            c"Frames either side of the current one that are composited into a single stationary \
+              background canvas. This is what fills a border no nearby frame ever covered: the \
+              camera path is chained frame to frame, so reach is limited by the shot, not by the \
+              estimator. Costs one pass over the range the first time a run is rendered, then \
+              nothing. Set to 0 to use only the Temporal Search path.",
+            G_TEMPORAL,
+        );
+        p.set_int(PARAM_PROP_DEFAULT, 0, 48);
+        p.set_int(PARAM_PROP_MIN, 0, 0);
+        p.set_int(PARAM_PROP_MAX, 0, MAX_PANO_SPAN);
+        p.set_int(PARAM_PROP_DISPLAY_MIN, 0, 0);
+        p.set_int(PARAM_PROP_DISPLAY_MAX, 0, 240);
+        p.set_int(PARAM_PROP_ANIMATES, 0, 0);
+    }
+
+    if let Some(p) = param_define(set, PARAM_TYPE_DOUBLE, P_PANO_FIRST_WRITER) {
+        common(
+            &p,
+            c"Panorama First-Writer Weight",
+            c"How much weight is given to the first frame that covers a panorama cell versus subsequent consensus. \
+              0.0 = pure consensus average of all contributors; 1.0 = first writer wins completely (earliest/closest frame keeps the pixel).",
+            G_TEMPORAL,
+        );
+        p.set_double(PARAM_PROP_DEFAULT, 0, 0.0);
+        p.set_double(PARAM_PROP_MIN, 0, 0.0);
+        p.set_double(PARAM_PROP_MAX, 0, 1.0);
+        p.set_double(PARAM_PROP_INCREMENT, 0, 0.01);
+    }
+
+    if let Some(p) = param_define(set, PARAM_TYPE_DOUBLE, P_BORDER_SOURCE) {
+        common(
+            &p,
+            c"Border Source",
+            c"Where border pixels come from. 0 = the temporally nearest frame that passes the \
+              ghost gate: sharper and better matched in exposure, but a subject caught mid-transit \
+              can freeze into the border. 1 = the panorama consensus: transient subjects are voted \
+              out and the border shows stable scenery, at some cost in sharpness. Locked-off pans \
+              want the high end; handheld action wants the low.",
+            G_TEMPORAL,
+        );
+        p.set_double(PARAM_PROP_DEFAULT, 0, 0.6);
+        p.set_double(PARAM_PROP_MIN, 0, 0.0);
+        p.set_double(PARAM_PROP_MAX, 0, 1.0);
+        p.set_double(PARAM_PROP_INCREMENT, 0, 0.01);
     }
 
     if let Some(p) = param_define(set, PARAM_TYPE_DOUBLE, P_GHOST_THRESHOLD) {
@@ -384,13 +523,16 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
         common(
             &p,
             c"Residual Fill",
-            c"What to do with pixels no historical frame could cover.",
+            c"What to do with pixels no historical frame could cover. Diffuse interpolates the \
+              surrounding content smoothly; Extend and Mirror copy the nearest covered pixel \
+              outward, which turns a deep hole into radial streaks.",
             G_BLEND,
         );
-        p.set_string(PARAM_PROP_CHOICE_OPTION, 0, c"Extend nearest pixel");
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 0, c"Extend nearest pixel (streaks)");
         p.set_string(PARAM_PROP_CHOICE_OPTION, 1, c"Mirror across seam");
         p.set_string(PARAM_PROP_CHOICE_OPTION, 2, c"Leave transparent");
-        p.set_int(PARAM_PROP_DEFAULT, 0, 0);
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 3, c"Diffuse surrounding content");
+        p.set_int(PARAM_PROP_DEFAULT, 0, FallbackFill::Diffuse as i32);
         p.set_int(PARAM_PROP_ANIMATES, 0, 0);
     }
 
@@ -399,12 +541,15 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
             &p,
             c"Diagnostic View",
             c"Off for delivery. Fill Mask paints reconstructed pixels green and unrecoverable ones \
-              magenta; Temporal Depth heat-maps how many frames contributed.",
+              magenta; Temporal Depth heat-maps how many frames contributed (blue = none, red = \
+              many); Border Origin shows which path supplied each border pixel — cyan for the \
+              nearest-frame search, amber for the panorama, magenta for neither.",
             G_BLEND,
         );
         p.set_string(PARAM_PROP_CHOICE_OPTION, 0, c"Off");
         p.set_string(PARAM_PROP_CHOICE_OPTION, 1, c"Fill Mask");
         p.set_string(PARAM_PROP_CHOICE_OPTION, 2, c"Temporal Depth");
+        p.set_string(PARAM_PROP_CHOICE_OPTION, 3, c"Border Origin");
         p.set_int(PARAM_PROP_DEFAULT, 0, 0);
         p.set_int(PARAM_PROP_ANIMATES, 0, 0);
     }
@@ -424,7 +569,11 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
             P_MOTION_MODE,
             P_TEMPORAL_WINDOW,
             P_USE_FUTURE,
+            P_TRACK_MODEL,
+            P_MATCH_EXPOSURE,
             P_TEMPORAL_DECAY,
+            P_PANO_SPAN,
+            P_BORDER_SOURCE,
             P_GHOST_THRESHOLD,
             P_FEATHER,
             P_FALLBACK,

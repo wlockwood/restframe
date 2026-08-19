@@ -43,12 +43,12 @@ impl Accum {
 
     #[inline]
     pub fn is_filled(&self) -> bool {
-        self.weight > 0.0
+        self.weight > 0.0 && self.weight.is_finite()
     }
 
     #[inline]
     pub fn resolved(&self) -> Rgba {
-        if self.weight <= 0.0 {
+        if self.weight <= 0.0 || !self.weight.is_finite() {
             return [0.0; 4];
         }
         let inv = 1.0 / self.weight;
@@ -58,6 +58,49 @@ impl Accum {
             self.sum[2] * inv,
             self.sum[3] * inv,
         ]
+    }
+
+    /// Offer one historical sample with first-writer preference weighting.
+    ///
+    /// `first_writer` in `0.0..=1.0`:
+    /// - `0.0`: pure consensus average across all historical samples that pass the ghost gate.
+    /// - `1.0`: first writer wins completely (subsequent samples are checked against the ghost gate but contribute 0 weight).
+    /// - intermediate values scale down the weight of subsequent contributors by `(1.0 - first_writer)`.
+    ///
+    /// Returns `true` if the sample was accepted.
+    #[inline]
+    pub fn offer_weighted(
+        &mut self,
+        color: &Rgba,
+        weight: f32,
+        ghost_threshold: f32,
+        first_writer: f32,
+    ) -> bool {
+        if weight <= 0.0 || !weight.is_finite() || !color.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let l = luma(color);
+        if !l.is_finite() {
+            return false;
+        }
+        if self.anchor.is_nan() {
+            self.anchor = l;
+        } else if (l - self.anchor).abs() > ghost_threshold {
+            return false;
+        }
+        let effective_weight = if self.layers > 0 {
+            weight * (1.0 - first_writer.clamp(0.0, 1.0))
+        } else {
+            weight
+        };
+        if effective_weight > 0.0 {
+            for (s, c) in self.sum.iter_mut().zip(color.iter()) {
+                *s += c * effective_weight;
+            }
+            self.weight += effective_weight;
+        }
+        self.layers += 1;
+        true
     }
 
     /// Offer one historical sample.
@@ -76,21 +119,7 @@ impl Accum {
         weight: f32,
         ghost_threshold: f32,
     ) -> bool {
-        if weight <= 0.0 {
-            return false;
-        }
-        let l = luma(color);
-        if self.anchor.is_nan() {
-            self.anchor = l;
-        } else if (l - self.anchor).abs() > ghost_threshold {
-            return false;
-        }
-        for (s, c) in self.sum.iter_mut().zip(color.iter()) {
-            *s += c * weight;
-        }
-        self.weight += weight;
-        self.layers += 1;
-        true
+        self.offer_weighted(color, weight, ghost_threshold, 0.0)
     }
 }
 
@@ -433,6 +462,11 @@ pub fn reject_implausible_detection(mask: &mut [u8], max_hole_fraction: f64) -> 
 pub const DEBUG_FILLED: Rgba = [0.05, 0.85, 0.2, 1.0];
 pub const DEBUG_UNFILLED: Rgba = [0.95, 0.05, 0.75, 1.0];
 
+/// `BorderOrigin` palette: which path supplied this border pixel.
+pub const DEBUG_ORIGIN_NEAREST: Rgba = [0.10, 0.80, 0.95, 1.0];
+pub const DEBUG_ORIGIN_PANORAMA: Rgba = [1.00, 0.62, 0.10, 1.0];
+pub const DEBUG_ORIGIN_BOTH: Rgba = [0.55, 0.85, 0.35, 1.0];
+
 /// Blue -> cyan -> yellow -> red as the contributor count rises.
 pub fn depth_heat(layers: u32, max_layers: u32) -> Rgba {
     let t = (layers as f32 / max_layers.max(1) as f32).clamp(0.0, 1.0);
@@ -523,5 +557,41 @@ mod tests {
         mask[..17].fill(HOLE);
         assert!(!reject_implausible_detection(&mut mask, 0.90));
         assert_eq!(mask.iter().filter(|m| **m == HOLE).count(), 17);
+    }
+
+    #[test]
+    fn offer_rejects_nan_and_infinite_values() {
+        let mut a = Accum::EMPTY;
+        assert!(!a.offer(&[f32::NAN, 0.5, 0.5, 1.0], 1.0, 0.1));
+        assert!(!a.offer(&[0.5, f32::INFINITY, 0.5, 1.0], 1.0, 0.1));
+        assert!(!a.offer(&[0.5, 0.5, 0.5, 1.0], f32::NAN, 0.1));
+        assert!(!a.offer(&[0.5, 0.5, 0.5, 1.0], -1.0, 0.1));
+        assert!(!a.is_filled());
+        assert_eq!(a.resolved(), [0.0; 4]);
+    }
+
+    #[test]
+    fn offer_weighted_first_writer_preference() {
+        // Pure consensus (first_writer = 0.0): equal weighting
+        let mut a0 = Accum::EMPTY;
+        a0.offer_weighted(&[0.2, 0.2, 0.2, 1.0], 1.0, 1.0, 0.0);
+        a0.offer_weighted(&[0.8, 0.8, 0.8, 1.0], 1.0, 1.0, 0.0);
+        assert_eq!(a0.layers, 2);
+        assert!((a0.resolved()[0] - 0.5).abs() < 1e-6);
+
+        // Pure first-writer (first_writer = 1.0): second contributor ignored
+        let mut a1 = Accum::EMPTY;
+        a1.offer_weighted(&[0.2, 0.2, 0.2, 1.0], 1.0, 1.0, 1.0);
+        a1.offer_weighted(&[0.8, 0.8, 0.8, 1.0], 1.0, 1.0, 1.0);
+        assert_eq!(a1.layers, 2);
+        assert!((a1.resolved()[0] - 0.2).abs() < 1e-6);
+
+        // 50% preference (first_writer = 0.5): second contributor has half weight
+        // (0.2 * 1.0 + 0.8 * 0.5) / 1.5 = 0.6 / 1.5 = 0.4
+        let mut a_half = Accum::EMPTY;
+        a_half.offer_weighted(&[0.2, 0.2, 0.2, 1.0], 1.0, 1.0, 0.5);
+        a_half.offer_weighted(&[0.8, 0.8, 0.8, 1.0], 1.0, 1.0, 0.5);
+        assert_eq!(a_half.layers, 2);
+        assert!((a_half.resolved()[0] - 0.4).abs() < 1e-6);
     }
 }

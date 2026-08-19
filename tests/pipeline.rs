@@ -9,6 +9,7 @@ use teffy::image::{Component, ImageView, RowWriter};
 use teffy::math::{v2, Mat3};
 use teffy::motion::{estimate_affine, Pyramid};
 use teffy::ofx::OfxRectI;
+use teffy::photometric::Correction;
 use teffy::params::{DebugView, FallbackFill};
 use teffy::stitch::{build_hole_list, distance_transform, Accum, HOLE, NATIVE};
 use teffy::warp::{accumulate_frame, build_row_index, mark_coverage, resolve, ResolveParams};
@@ -167,7 +168,8 @@ fn temporal_fill_reproduces_the_historical_frame_exactly() {
         1.0, // accept everything
         false,
         0.004,
-    );
+    &Correction::NONE,
+);
     assert_eq!(filled, n, "the oversized frame covers every hole");
 
     resolve(
@@ -185,7 +187,10 @@ fn temporal_fill_reproduces_the_historical_frame_exactly() {
             fallback: FallbackFill::Extend,
             debug: DebugView::Off,
             max_layers: 1,
+            pano: None,
+            border_source: 0.0,
         },
+        &mut Vec::new(),
     );
 
     // Every hole pixel must equal the historical frame at the same canvas
@@ -212,10 +217,18 @@ fn temporal_fill_reproduces_the_historical_frame_exactly() {
 }
 
 #[test]
-fn seam_feather_blends_instead_of_stepping() {
-    // A historical frame that is a constant colour: with feathering on, the
-    // reconstruction next to the seam must approach the native footage, and far
-    // from it must approach the historical colour.
+fn reconstruction_is_used_all_the_way_to_the_seam() {
+    // A historical frame that is a constant colour. Every hole pixel it covers
+    // must come out as that colour, including the ones touching the native
+    // footage.
+    //
+    // This used to assert the opposite. `resolve` cross-faded the fill toward
+    // `native_at(nearest native pixel)` across `feather`, which sounds like a
+    // seam treatment but is not: the nearest native pixel is the *same* pixel
+    // for every hole along a ray out of the boundary, so the cross-fade laid a
+    // band of radial streaks around the whole border on every frame, no matter
+    // how good the reconstruction underneath it was. The band is gone; what is
+    // reconstructed is delivered.
     let canvas = rect(0, 0, 128, 128);
     let src = Buf::textured(canvas, 0.0, 0.0);
     let mut hist = Buf::blank(rect(-64, -64, 192, 192));
@@ -250,6 +263,7 @@ fn seam_feather_blends_instead_of_stepping() {
         1.0,
         false,
         0.004,
+        &Correction::NONE,
     );
 
     let feather = 16.0f32;
@@ -265,14 +279,15 @@ fn seam_feather_blends_instead_of_stepping() {
         &row_start,
         &ResolveParams {
             feather,
-            fallback: FallbackFill::Extend,
+            fallback: FallbackFill::Diffuse,
             debug: DebugView::Off,
             max_layers: 1,
+            pano: None,
+            border_source: 0.0,
         },
+        &mut Vec::new(),
     );
 
-    // Red channel as a function of distance to the seam must be monotone-ish and
-    // span the full range.
     let mut near = Vec::new();
     let mut far = Vec::new();
     for (i, m) in mask.iter().enumerate() {
@@ -295,8 +310,9 @@ fn seam_feather_blends_instead_of_stepping() {
         mean(&far)
     );
     assert!(
-        mean(&near) < 0.6,
-        "pixels touching the seam must be dominated by the native footage, got {}",
+        mean(&near) > 0.97,
+        "fill touching the seam must still be the reconstruction, not the \
+         nearest native pixel stretched outward, got {}",
         mean(&near)
     );
 }
@@ -541,7 +557,8 @@ fn temporal_fill_works_on_u8_buffers() {
         1.0,
         false,
         0.004,
-    );
+    &Correction::NONE,
+);
     assert_eq!(filled, n);
 
     resolve(
@@ -559,7 +576,10 @@ fn temporal_fill_works_on_u8_buffers() {
             fallback: FallbackFill::Extend,
             debug: DebugView::Off,
             max_layers: 1,
+            pano: None,
+            border_source: 0.0,
         },
+        &mut Vec::new(),
     );
 
     let sv = src.view();
