@@ -169,6 +169,7 @@ fn temporal_fill_reproduces_the_historical_frame_exactly() {
         false,
         0.004,
     &Correction::NONE,
+            1.0,
 );
     assert_eq!(filled, n, "the oversized frame covers every hole");
 
@@ -264,6 +265,7 @@ fn reconstruction_is_used_all_the_way_to_the_seam() {
         false,
         0.004,
         &Correction::NONE,
+            1.0,
     );
 
     let feather = 16.0f32;
@@ -558,6 +560,7 @@ fn temporal_fill_works_on_u8_buffers() {
         false,
         0.004,
     &Correction::NONE,
+            1.0,
 );
     assert_eq!(filled, n);
 

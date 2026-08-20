@@ -29,8 +29,15 @@ pub struct Accum {
     /// sample is accepted.
     pub anchor: f32,
     pub layers: u32,
-    _pad: u32,
+    /// Bit 0: the pixel is owned by a sample that sat well inside its
+    /// contributing frame rather than grazing its edge. Packed into what used to
+    /// be padding, so `Accum` is still 32 bytes and two still fit a cache line.
+    flags: u32,
 }
+
+/// The owner of this pixel saw it with room to spare, not at the very edge of
+/// its own frame.
+const OWNED_STRONGLY: u32 = 1;
 
 impl Accum {
     pub const EMPTY: Accum = Accum {
@@ -38,7 +45,7 @@ impl Accum {
         weight: 0.0,
         anchor: f32::NAN,
         layers: 0,
-        _pad: 0,
+        flags: 0,
     };
 
     #[inline]
@@ -101,6 +108,85 @@ impl Accum {
         }
         self.layers += 1;
         true
+    }
+
+    /// True when the frame that owns this pixel saw it with margin to spare.
+    #[inline]
+    pub fn owned_strongly(&self) -> bool {
+        self.flags & OWNED_STRONGLY != 0
+    }
+
+    /// Offer a sample under the nearest-frame-wins rule.
+    ///
+    /// This is the border fill's accumulation rule. The driver walks the
+    /// temporal window outward from the frame being rendered, so the first
+    /// sample to reach a pixel is the one from the temporally nearest frame that
+    /// actually saw it — and that frame's pixels are what the border should be
+    /// made of. Later frames soften it by `1 - first_writer` rather than being
+    /// averaged in as equals: at `first_writer = 1` the nearest frame wins
+    /// outright, at `0` this degrades to the old flat average.
+    ///
+    /// Why not simply take the first sample and stop: a contributor that only
+    /// grazes a pixel with the very edge of its own rectangle is a poor owner of
+    /// it — the sample is half-clamped and carries that frame's border with it.
+    /// So ownership has two tiers. A sample landing at least `feather` inside
+    /// its frame (`edge_w` saturated at 1) claims strongly; a grazing one claims
+    /// weakly and can still be taken over by a confident sample from a frame
+    /// further away. That is what stops the fill being assembled out of frame
+    /// edges, and it is why this is one pass rather than two.
+    ///
+    /// Returns `true` when the pixel became strongly owned as a result, which is
+    /// what the driver counts to decide it has fetched enough frames.
+    #[inline]
+    pub fn offer_nearest(
+        &mut self,
+        color: &Rgba,
+        edge_w: f32,
+        ghost_threshold: f32,
+        first_writer: f32,
+    ) -> bool {
+        if edge_w <= 0.0 || !edge_w.is_finite() || !color.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let l = luma(color);
+        if !l.is_finite() {
+            return false;
+        }
+
+        let strong = edge_w >= 1.0;
+        let unowned = self.layers == 0;
+        let upgrade = !unowned && strong && !self.owned_strongly();
+
+        if unowned || upgrade {
+            // Take ownership outright. The anchor is re-seated on the new owner:
+            // the consensus this pixel is judged against should be the frame the
+            // pixel is actually made of.
+            self.sum = [
+                color[0] * edge_w,
+                color[1] * edge_w,
+                color[2] * edge_w,
+                color[3] * edge_w,
+            ];
+            self.weight = edge_w;
+            self.anchor = l;
+            self.layers = 1;
+            self.flags = if strong { OWNED_STRONGLY } else { 0 };
+            return strong;
+        }
+
+        // Everything after the owner is a refinement, and has to agree with it.
+        if (l - self.anchor).abs() > ghost_threshold {
+            return false;
+        }
+        let w = edge_w * (1.0 - first_writer.clamp(0.0, 1.0));
+        if w > 0.0 {
+            for (sm, c) in self.sum.iter_mut().zip(color.iter()) {
+                *sm += c * w;
+            }
+            self.weight += w;
+        }
+        self.layers += 1;
+        false
     }
 
     /// Offer one historical sample.
@@ -478,6 +564,117 @@ pub fn depth_heat(layers: u32, max_layers: u32) -> Rgba {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn rgba(v: f32) -> Rgba {
+        [v, v, v, 1.0]
+    }
+
+    /// The whole point: the border is made of the nearest frame's actual pixels.
+    #[test]
+    fn the_nearest_frame_that_saw_it_owns_it() {
+        let mut a = Accum::EMPTY;
+        // Nearest frame, seen with room to spare.
+        assert!(a.offer_nearest(&rgba(0.8), 1.0, 1.0, 1.0));
+        assert!(a.owned_strongly());
+        // Two further frames, both disagreeing. At full priority they cannot
+        // move it.
+        a.offer_nearest(&rgba(0.2), 1.0, 1.0, 1.0);
+        a.offer_nearest(&rgba(0.2), 1.0, 1.0, 1.0);
+        assert!((a.resolved()[0] - 0.8).abs() < 1e-6);
+        assert_eq!(a.layers, 3);
+    }
+
+    #[test]
+    fn zero_priority_is_the_old_flat_average() {
+        let mut a = Accum::EMPTY;
+        a.offer_nearest(&rgba(0.8), 1.0, 1.0, 0.0);
+        a.offer_nearest(&rgba(0.4), 1.0, 1.0, 0.0);
+        assert!((a.resolved()[0] - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn priority_between_the_two_leans_on_the_owner() {
+        let mut a = Accum::EMPTY;
+        a.offer_nearest(&rgba(1.0), 1.0, 1.0, 0.75);
+        a.offer_nearest(&rgba(0.0), 1.0, 1.0, 0.75);
+        // Owner keeps weight 1, the later frame contributes 0.25.
+        assert!((a.resolved()[0] - 0.8).abs() < 1e-6);
+    }
+
+    /// A frame that only grazes a pixel with the edge of its own rectangle is a
+    /// poor owner: it must yield to a frame that saw the pixel properly, even
+    /// though that frame is further away in time.
+    #[test]
+    fn a_confident_sample_takes_over_from_a_grazing_one() {
+        let mut a = Accum::EMPTY;
+        // Nearest frame, but the sample sits right at its border.
+        assert!(!a.offer_nearest(&rgba(0.2), 0.1, 1.0, 1.0));
+        assert!(!a.owned_strongly());
+        // A further frame saw it well inside: it takes ownership outright.
+        assert!(a.offer_nearest(&rgba(0.9), 1.0, 1.0, 1.0));
+        assert!(a.owned_strongly());
+        assert!((a.resolved()[0] - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_strong_owner_is_never_displaced() {
+        let mut a = Accum::EMPTY;
+        assert!(a.offer_nearest(&rgba(0.9), 1.0, 1.0, 1.0));
+        // Another equally confident sample arrives later; ownership stands.
+        assert!(!a.offer_nearest(&rgba(0.1), 1.0, 1.0, 1.0));
+        assert!((a.resolved()[0] - 0.9).abs() < 1e-6);
+    }
+
+    /// The taking-over sample re-seats the anchor, because the consensus a pixel
+    /// is judged against should be the frame the pixel is actually made of.
+    #[test]
+    fn takeover_reseats_the_ghost_anchor() {
+        let mut a = Accum::EMPTY;
+        a.offer_nearest(&rgba(0.2), 0.1, 0.05, 1.0); // weak owner, anchor 0.2
+        a.offer_nearest(&rgba(0.9), 1.0, 0.05, 1.0); // takes over, anchor 0.9
+        assert_eq!(a.layers, 1);
+
+        // Agrees with the new owner: accepted as a refinement.
+        a.offer_nearest(&rgba(0.88), 1.0, 0.05, 0.0);
+        assert_eq!(a.layers, 2);
+
+        // Agrees only with the anchor the displaced owner had: refused.
+        a.offer_nearest(&rgba(0.21), 1.0, 0.05, 0.0);
+        assert_eq!(a.layers, 2);
+        assert!(a.resolved()[0] > 0.85);
+    }
+
+    #[test]
+    fn a_refinement_that_disagrees_is_still_refused() {
+        let mut a = Accum::EMPTY;
+        a.offer_nearest(&rgba(0.5), 1.0, 0.05, 0.5);
+        // Far outside the ghost threshold: a moving object, not this background.
+        assert!(!a.offer_nearest(&rgba(0.95), 1.0, 0.05, 0.5));
+        assert_eq!(a.layers, 1);
+        assert!((a.resolved()[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn only_strong_ownership_counts_as_covered() {
+        // What the driver counts to decide it has fetched enough frames: a hole
+        // held only by a grazing sample is not yet covered.
+        let mut a = Accum::EMPTY;
+        assert!(!a.offer_nearest(&rgba(0.5), 0.3, 1.0, 1.0));
+        assert!(a.is_filled());
+        assert!(!a.owned_strongly());
+    }
+
+    #[test]
+    fn nonsense_samples_are_ignored() {
+        let mut a = Accum::EMPTY;
+        assert!(!a.offer_nearest(&rgba(0.5), 0.0, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(f32::NAN), 1.0, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(0.5), f32::INFINITY, 1.0, 1.0));
+        assert_eq!(a.layers, 0);
+        assert!(!a.is_filled());
+    }
+
     use super::*;
 
     #[test]

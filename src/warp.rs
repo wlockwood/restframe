@@ -118,8 +118,14 @@ pub fn detect_empty<C: Component>(
 /// brightness; it also wrecks the ghost gate, which compares luma against an
 /// anchor and cannot tell an exposure change from a moving object.
 ///
-/// Returns how many holes went from empty to filled, which lets the driver stop
-/// fetching frames as soon as the border is covered.
+/// `first_writer` is how strongly the temporally nearest frame that saw a pixel
+/// owns it: 1 gives that frame outright, 0 falls back to averaging the window.
+/// See [`Accum::offer_nearest`].
+///
+/// Returns how many holes became *strongly* owned, which is what lets the driver
+/// stop fetching: a hole held only by a frame grazing it with its own edge is
+/// not yet covered in the sense that matters, and a later frame may still own it
+/// properly.
 #[allow(clippy::too_many_arguments)]
 pub fn accumulate_frame<C: Component>(
     src: &ImageView<'_, C>,
@@ -133,6 +139,7 @@ pub fn accumulate_frame<C: Component>(
     reject_empty_source: bool,
     empty_eps: f32,
     photo: &Correction,
+    first_writer: f32,
 ) -> usize {
     let w = win.width() as usize;
     holes
@@ -163,9 +170,8 @@ pub fn accumulate_frame<C: Component>(
             } else {
                 photo.apply(&color)
             };
-            let was_empty = !acc.is_filled();
-            let accepted = acc.offer(&color, edge_w * frame_weight, ghost_threshold);
-            (accepted && was_empty) as usize
+            acc.offer_nearest(&color, edge_w * frame_weight, ghost_threshold, first_writer)
+                as usize
         })
         .sum()
 }

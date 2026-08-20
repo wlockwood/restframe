@@ -1001,6 +1001,7 @@ fn render_typed<C: Component>(
                     p.transform_mode == TransformMode::PreTransformed,
                     EMPTY_EPS,
                     &photo,
+                    p.nearest_priority,
                 );
                 frames_used += 1;
                 remaining = remaining.saturating_sub(newly);

@@ -20,6 +20,7 @@ pub const P_TEMPORAL_WINDOW: &CStr = c"temporalWindow";
 pub const P_USE_FUTURE: &CStr = c"useFuture";
 pub const P_MATCH_EXPOSURE: &CStr = c"matchExposure";
 pub const P_TRACK_MODEL: &CStr = c"trackModel";
+pub const P_NEAREST_PRIORITY: &CStr = c"nearestPriority";
 pub const P_TEMPORAL_DECAY: &CStr = c"temporalDecay";
 pub const P_PANO_SPAN: &CStr = c"panoramaSpan";
 pub const P_PANO_FIRST_WRITER: &CStr = c"panoramaFirstWriter";
@@ -117,6 +118,9 @@ pub struct ParamValues {
     pub pano_span: i32,
     /// 0.0 = pure consensus average across all contributors, 1.0 = first-writer persistence.
     pub pano_first_writer: f32,
+    /// How strongly the temporally nearest frame that saw a border pixel owns
+    /// it. 1.0 hands it that frame outright; 0.0 averages the whole window.
+    pub nearest_priority: f32,
     /// 0 = temporally nearest reconstruction, 1 = panorama consensus.
     pub border_source: f32,
 
@@ -151,6 +155,7 @@ pub struct Handles {
     pub temporal_decay: crate::ofx::Param,
     pub pano_span: crate::ofx::Param,
     pub pano_first_writer: crate::ofx::Param,
+    pub nearest_priority: crate::ofx::Param,
     pub border_source: crate::ofx::Param,
     pub feather: crate::ofx::Param,
     pub ghost_threshold: crate::ofx::Param,
@@ -177,6 +182,7 @@ impl Handles {
             temporal_decay: ph(set, P_TEMPORAL_DECAY)?,
             pano_span: ph(set, P_PANO_SPAN)?,
             pano_first_writer: ph(set, P_PANO_FIRST_WRITER)?,
+            nearest_priority: ph(set, P_NEAREST_PRIORITY)?,
             border_source: ph(set, P_BORDER_SOURCE)?,
             feather: ph(set, P_FEATHER)?,
             ghost_threshold: ph(set, P_GHOST_THRESHOLD)?,
@@ -241,6 +247,7 @@ impl Handles {
             temporal_decay: (self.temporal_decay.get_double(time) as f32).clamp(0.05, 1.0),
             pano_span: self.pano_span.get_int(time).clamp(0, MAX_PANO_SPAN),
             pano_first_writer: (self.pano_first_writer.get_double(time) as f32).clamp(0.0, 1.0),
+            nearest_priority: (self.nearest_priority.get_double(time) as f32).clamp(0.0, 1.0),
             border_source: (self.border_source.get_double(time) as f32).clamp(0.0, 1.0),
             feather: (self.feather.get_double(time) as f32).max(0.0),
             ghost_threshold: (self.ghost_threshold.get_double(time) as f32).clamp(0.0, 1.0),
@@ -381,6 +388,28 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
             G_TEMPORAL,
         );
         p.set_int(PARAM_PROP_DEFAULT, 0, 1);
+    }
+
+    if let Some(p) = param_define(set, PARAM_TYPE_DOUBLE, P_NEAREST_PRIORITY) {
+        common(
+            &p,
+            c"Nearest Frame Priority",
+            c"Who owns a border pixel when several frames saw it. At 1.0 the temporally \
+              nearest frame that actually saw it owns it outright, which keeps the border made \
+              of real pixels from one moment rather than a blend of several. At 0.0 the whole \
+              search window is averaged, which is softer and quieter on noisy footage but \
+              smears anything that moved or changed exposure between frames.\n\
+              A frame that only grazes a pixel with the edge of its own rectangle never owns it \
+              while a frame that saw it properly is still available, whatever this is set to.",
+            G_TEMPORAL,
+        );
+        // Measured against ground truth on handheld night footage, quality rises
+        // monotonically to 1.0 on both a steady pan and a whip pan. The argument
+        // for blending some averaging back in was noise reduction; it did not
+        // survive the measurement, so the default is the nearest frame outright.
+        p.set_double(PARAM_PROP_DEFAULT, 0, 1.0);
+        p.set_double(PARAM_PROP_MIN, 0, 0.0);
+        p.set_double(PARAM_PROP_MAX, 0, 1.0);
     }
 
     if let Some(p) = param_define(set, PARAM_TYPE_CHOICE, P_TRACK_MODEL) {
@@ -572,6 +601,7 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
             P_TRACK_MODEL,
             P_MATCH_EXPOSURE,
             P_TEMPORAL_DECAY,
+            P_NEAREST_PRIORITY,
             P_PANO_SPAN,
             P_BORDER_SOURCE,
             P_GHOST_THRESHOLD,

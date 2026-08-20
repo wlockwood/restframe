@@ -128,6 +128,9 @@ pub struct GuiParams {
 
     pub pano_span: i32,
     pub pano_first_writer: f32,
+    /// How strongly the temporally nearest frame that saw a border pixel owns
+    /// it. 1.0 hands it that frame outright; 0.0 averages the whole window.
+    pub nearest_priority: f32,
     pub border_source: f32,
 
     pub feather: f32,
@@ -171,6 +174,7 @@ impl Default for GuiParams {
             temporal_decay: 0.85,
             pano_span: 48,
             pano_first_writer: 0.0,
+            nearest_priority: 1.0,
             border_source: 0.6,
             feather: 12.0,
             ghost_threshold: 0.15,
@@ -362,7 +366,11 @@ fn solve_link(
         match got {
             Some((warp, inl, sc)) => {
                 let total = sc.total();
-                if leader.as_ref().is_none_or(|(best, ..)| total < *best) {
+                let better = match &leader {
+                    None => true,
+                    Some((best, ..)) => total < *best,
+                };
+                if better {
                     leader = Some((total, warp, inl));
                 }
                 scratch.auto_track.record(candidate, Some(sc));
@@ -1048,6 +1056,7 @@ pub fn render_frame_cancellable(
                             params.transform_mode == TransformMode::PreTransformed,
                             EMPTY_EPS,
                             &photo,
+                            params.nearest_priority,
                         );
                         remaining = remaining.saturating_sub(newly);
 

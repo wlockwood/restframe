@@ -252,6 +252,7 @@ fn main() {
                 false,
                 0.004,
             &Correction::NONE,
+            1.0,
         );
             if filled > 0 {
                 accepted_frames += 1;
@@ -317,6 +318,7 @@ fn main() {
             false,
             0.004,
         &Correction::NONE,
+            1.0,
     );
     }
 

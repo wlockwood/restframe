@@ -283,6 +283,11 @@ struct Case<'a> {
     in_kernel_photo: bool,
     /// Let `resolve` consult the panorama, as the real pipeline does.
     use_pano: bool,
+    /// Fill each hole from the temporally nearest frame that actually saw it,
+    /// instead of averaging every frame in the window.
+    nearest_wins: bool,
+    /// Value handed to the shipped kernel's nearest-frame priority.
+    priority: f32,
     fallback: FallbackFill,
     use_temporal: bool,
     ghost: f32,
@@ -316,7 +321,73 @@ fn run_case(
 
     let mut accum = vec![Accum::EMPTY; holes.len()];
     let mut photo_time = std::time::Duration::ZERO;
-    if c.use_temporal {
+
+    if c.use_temporal && c.nearest_wins {
+        // Each output frame builds its own little panogif in its own canvas
+        // space: walk the neighbours nearest-first and let the first frame that
+        // genuinely saw a pixel own it. No averaging, so nothing is blended with
+        // a frame that saw something else.
+        //
+        // Two passes, because a contributor that only just reaches a pixel is a
+        // poor owner of it: the first pass claims only where the sample sits at
+        // least `feather` inside the contributing frame, and the second lets
+        // whatever is left be claimed from the edges.
+        let mut owner: Vec<i64> = vec![i64::MIN; holes.len()];
+        for pass in 0..2 {
+            let margin = if pass == 0 { c.feather as f64 } else { 0.0 };
+            for (n, wm) in warps.iter() {
+                let cr = &crops.iter().find(|x| x.0 == *n).unwrap().1;
+                let view = cr.view();
+                let photo = if c.in_kernel_photo {
+                    let opts = GainOpts { stride: 8, ..Default::default() };
+                    match estimate_gain(&view, &refc.view(), wm.inverse(), TransferFn::Bt709, &opts)
+                    {
+                        Some(fit) if fit.link.confidence > 0.0 => {
+                            let ch = PhotoChain {
+                                gain: fit.link.gain,
+                                confidence: fit.link.confidence,
+                                min_confidence: fit.link.confidence,
+                                hops: 1,
+                            };
+                            if ch.magnitude() <= 16.0 {
+                                Correction::new(ch, TransferFn::Bt709)
+                            } else {
+                                Correction::NONE
+                            }
+                        }
+                        _ => Correction::NONE,
+                    }
+                } else {
+                    Correction::NONE
+                };
+
+                for (k, &idx) in holes.iter().enumerate() {
+                    if owner[k] != i64::MIN {
+                        continue;
+                    }
+                    let y = idx as usize / w;
+                    let x = idx as usize % w;
+                    let p = wm.transform_point(v2(x as f64 + 0.5, y as f64 + 0.5));
+                    if !view.contains_footprint(p.x, p.y, 0.0) {
+                        continue;
+                    }
+                    if (view.edge_distance(p.x, p.y) as f64) < margin {
+                        continue;
+                    }
+                    let col = view.sample_bilinear(p.x, p.y);
+                    if is_empty_pixel(&col, 0.004) {
+                        continue;
+                    }
+                    let col = if photo.is_noop() { col } else { photo.apply(&col) };
+                    accum[k].sum = [col[0], col[1], col[2], col[3]];
+                    accum[k].weight = 1.0;
+                    accum[k].anchor = luma(&col);
+                    accum[k].layers = 1;
+                    owner[k] = *n as i64;
+                }
+            }
+        }
+    } else if c.use_temporal {
         for (n, wm) in warps.iter() {
             let cr = &crops.iter().find(|x| x.0 == *n).unwrap().1;
             // Mirrors render.rs: measure the exact pair being combined, over
@@ -362,6 +433,7 @@ fn run_case(
                 c.reject_empty,
                 0.004,
                 &photo,
+                c.priority,
             );
         }
     }
@@ -458,6 +530,8 @@ fn simple(label: &str, temporal: bool, ghost: f32, feather: f32, reject: bool) -
         label,
         in_kernel_photo: false,
         use_pano: true,
+        nearest_wins: false,
+        priority: 0.7,
         fallback: FallbackFill::Extend,
         use_temporal: temporal,
         ghost,
@@ -578,6 +652,8 @@ fn gt(dir: &Path, refn: usize, window: usize, inset: i32) {
             label: "Extend fallback (no temporal)",
             in_kernel_photo: false,
             use_pano: true,
+            nearest_wins: false,
+            priority: 0.7,
             fallback: FallbackFill::Extend,
             use_temporal: false,
             ghost: 0.25,
@@ -592,6 +668,8 @@ fn gt(dir: &Path, refn: usize, window: usize, inset: i32) {
             label: "Diffuse fallback (no temporal)",
             in_kernel_photo: false,
             use_pano: true,
+            nearest_wins: false,
+            priority: 0.7,
             fallback: FallbackFill::Diffuse,
             use_temporal: false,
             ghost: 0.25,
@@ -606,6 +684,8 @@ fn gt(dir: &Path, refn: usize, window: usize, inset: i32) {
             label: "Mirror fallback (no temporal)",
             in_kernel_photo: false,
             use_pano: true,
+            nearest_wins: false,
+            priority: 0.7,
             fallback: FallbackFill::Mirror,
             use_temporal: false,
             ghost: 0.25,
@@ -620,6 +700,8 @@ fn gt(dir: &Path, refn: usize, window: usize, inset: i32) {
             label: "Temporal fill (ghost 0.25, feather 12)",
             in_kernel_photo: false,
             use_pano: true,
+            nearest_wins: false,
+            priority: 0.7,
             fallback: FallbackFill::Extend,
             use_temporal: true,
             ghost: 0.25,
@@ -878,6 +960,38 @@ fn gt(dir: &Path, refn: usize, window: usize, inset: i32) {
     run_case(
         &Case { in_kernel_photo: true, ..simple("SHIPPED: in-kernel, ghost 0.05", true, 0.05, 12.0, false) },
         refn, &crops, &warps, truth, canvas, pano.as_ref(),
+    );
+
+    println!("\n--- nearest-frame priority sweep (the shipped kernel) ---");
+    for pr in [0.0f32, 0.3, 0.7, 1.0] {
+        let label = format!("priority {:.1}", pr);
+        run_case(
+            &Case { in_kernel_photo: true, priority: pr, ..simple(&label, true, 0.25, 12.0, false) },
+            refn, &crops, &warps, truth, canvas, pano.as_ref(),
+        );
+    }
+
+    println!("\n--- per-frame canvas (nearest frame wins) vs averaging ---");
+    run_case(
+        &Case { in_kernel_photo: true, ..simple("averaging (as shipped)", true, 0.25, 12.0, false) },
+        refn, &crops, &warps, truth, canvas, pano.as_ref(),
+    );
+    run_case(
+        &Case {
+            in_kernel_photo: true,
+            nearest_wins: true,
+            ..simple("per-frame canvas, nearest wins", true, 0.25, 12.0, false)
+        },
+        refn, &crops, &warps, truth, canvas, pano.as_ref(),
+    );
+    run_case(
+        &Case {
+            in_kernel_photo: true,
+            nearest_wins: true,
+            use_pano: false,
+            ..simple("per-frame canvas, no panorama", true, 0.25, 12.0, false)
+        },
+        refn, &crops, &warps, truth, canvas, None,
     );
 
     println!("\n--- feather sweep (temporal) ---");

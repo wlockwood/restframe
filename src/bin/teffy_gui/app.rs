@@ -1694,6 +1694,24 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
 
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
+                                ui.label("Nearest Frame Priority:").on_hover_text(
+                                    "Who owns a border pixel when several frames saw it.",
+                                );
+                                let resp = ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.params.nearest_priority,
+                                            0.0..=1.0,
+                                        )
+                                        .text("0=Average, 1=Nearest wins"),
+                                    )
+                                    .on_hover_text(
+                                        "1.0 = the temporally nearest frame that actually saw the pixel owns it outright, so the border is made of real pixels from one moment.\n0.0 = the whole search window is averaged: quieter on noisy footage, but it smears anything that moved or changed exposure between frames.\n\nA frame that only grazes a pixel with the edge of its own rectangle never owns it while a frame that saw it properly is still available, whatever this is set to.",
+                                    );
+                                changed |= resp.changed();
+                            });
+
+                            ui.horizontal(|ui| {
                                 ui.label("Border Source:")
                                     .on_hover_text(format!("Blend balance between nearest streaming temporal frames and the panorama consensus canvas\n[Est. Cost: < 1 ms/frame, {} for full video]", stage4_full_est));
                                 let resp = ui

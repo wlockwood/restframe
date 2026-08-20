@@ -100,6 +100,7 @@ fn bench(label: &str, w: i32, h: i32, degrees: f64, frames: usize) {
                 &hist, Mat3::IDENTITY, canvas, &holes, &mut accum, 12.0, 1.0, 1.0, false,
                 0.004,
             &Correction::NONE,
+            1.0,
         );
         }
     }
