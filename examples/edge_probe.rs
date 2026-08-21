@@ -1659,6 +1659,38 @@ fn select_probe(dir: &Path, first: usize, count: usize) {
     println!("\nAuto would use: {}", choice.name());
 }
 
+/// Time the real frame-load path: decode plus the f32 RGBA conversion.
+fn loadbench(dir: &Path, count: usize) {
+    let t0 = std::time::Instant::now();
+    let mut n_ok = 0usize;
+    let mut px = 0usize;
+    for n in 1..=count {
+        if let Some(f) = Frame::load(&frame_path(dir, n)) {
+            px = f.w * f.h;
+            n_ok += 1;
+        }
+    }
+    let el = t0.elapsed().as_secs_f64();
+    println!(
+        "loaded {} frames of {} px in {:.2}s = {:.1} ms/frame ({:.1} MB/frame f32 RGBA)",
+        n_ok, px, el, el * 1000.0 / n_ok.max(1) as f64,
+        px as f64 * 16.0 / 1048576.0
+    );
+    let t1 = std::time::Instant::now();
+    let mut built = 0usize;
+    for n in 1..=count.min(30) {
+        if let Some(f) = Frame::load(&frame_path(dir, n)) {
+            let _p = pyr_of(&f);
+            built += 1;
+        }
+    }
+    let e1 = t1.elapsed().as_secs_f64();
+    println!(
+        "load+pyramid {} frames in {:.2}s = {:.1} ms/frame",
+        built, e1, e1 * 1000.0 / built.max(1) as f64
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -1686,6 +1718,7 @@ fn main() {
             args[3].parse().unwrap(),
             args[4].parse().unwrap(),
         ),
+        "loadbench" => loadbench(Path::new(&args[2]), args[3].parse().unwrap()),
         "reach" => reach_probe(Path::new(&args[2]), args[3].parse().unwrap()),
         "panogif" => panogif_run(
             Path::new(&args[2]),

@@ -29,6 +29,10 @@ struct RenderRequest {
     params: GuiParams,
     sequence: Arc<MediaSequence>,
     cancel_token: Arc<AtomicBool>,
+    /// Which loaded media this render belongs to. Bumped every time a sequence
+    /// is opened, so a result computed from the previous one can be recognised
+    /// and dropped instead of being cached under the new one's frame numbers.
+    seq_gen: u64,
 }
 
 struct RenderSuccess {
@@ -42,6 +46,7 @@ struct RenderResponse {
     frame_idx: usize,
     params: GuiParams,
     result: Option<RenderSuccess>,
+    seq_gen: u64,
 }
 
 struct AudioPlayer {
@@ -201,6 +206,9 @@ pub struct TeffyGuiApp {
         ),
     >,
     rendered_cache_params: GuiParams,
+    /// Incremented every time media is opened. Renders in flight when that
+    /// happens belong to the old media and must not land in the new cache.
+    seq_gen: u64,
     is_pre_rendering: bool,
 
     // Worker channels & cancellation
@@ -231,7 +239,10 @@ impl TeffyGuiApp {
 
         std::thread::spawn(move || {
             let mut scratch = PipelineScratch::default();
-            let mut last_seq_name = String::new();
+            // Keyed on the generation rather than the file name: two files can
+            // share a basename in different folders, and re-opening the same
+            // file should still start from a clean camera path.
+            let mut last_seq_gen = u64::MAX;
             while let Ok(req) = req_rx.recv() {
                 let mut latest_req = req;
                 while let Ok(newer) = req_rx.try_recv() {
@@ -240,6 +251,7 @@ impl TeffyGuiApp {
                         frame_idx: latest_req.frame_idx,
                         params: latest_req.params,
                         result: None,
+                        seq_gen: latest_req.seq_gen,
                     });
                     latest_req = newer;
                 }
@@ -249,14 +261,17 @@ impl TeffyGuiApp {
                         frame_idx: latest_req.frame_idx,
                         params: latest_req.params,
                         result: None,
+                        seq_gen: latest_req.seq_gen,
                     });
                     continue;
                 }
 
-                let cur_name = latest_req.sequence.name().to_string();
-                if cur_name != last_seq_name {
+                if latest_req.seq_gen != last_seq_gen {
+                    // The trajectory, panorama, panogif canvas and exposure links
+                    // are all indexed by frame number and belong to the media
+                    // that produced them.
                     scratch = PipelineScratch::default();
-                    last_seq_name = cur_name;
+                    last_seq_gen = latest_req.seq_gen;
                 }
 
                 let t0 = Instant::now();
@@ -270,6 +285,7 @@ impl TeffyGuiApp {
                         frame_idx: latest_req.frame_idx,
                         params: latest_req.params,
                         result: None,
+                        seq_gen: latest_req.seq_gen,
                     });
                     continue;
                 }
@@ -304,6 +320,7 @@ impl TeffyGuiApp {
                     frame_idx: latest_req.frame_idx,
                     params: latest_req.params,
                     result: success,
+                    seq_gen: latest_req.seq_gen,
                 });
             }
         });
@@ -331,6 +348,7 @@ impl TeffyGuiApp {
             panogif_stats: None,
             rendered_cache: std::collections::HashMap::new(),
             rendered_cache_params: default_params,
+            seq_gen: 0,
             is_pre_rendering: false,
             render_tx: req_tx,
             render_rx: resp_rx,
@@ -386,6 +404,23 @@ impl TeffyGuiApp {
         ));
     }
 
+    /// Reset everything that belongs to the media being replaced.
+    ///
+    /// The textures matter as much as the cache: they are only ever overwritten
+    /// by a *successful* render, so leaving them up means the viewport goes on
+    /// painting the previous clip until the new one manages to render — which
+    /// reads exactly like the new file failed to open.
+    fn begin_new_sequence(&mut self) {
+        self.seq_gen = self.seq_gen.wrapping_add(1);
+        self.rendered_cache.clear();
+        self.result_texture = None;
+        self.original_texture = None;
+        self.panogif_stats = None;
+        self.last_render_time_ms = 0.0;
+        // Any render still running is for the old media now.
+        self.current_cancel_token.store(true, Ordering::SeqCst);
+    }
+
     fn request_render(&mut self) {
         self.check_param_cache_invalidation();
         if let Some(seq) = &self.sequence {
@@ -420,6 +455,7 @@ impl TeffyGuiApp {
                 params,
                 sequence: Arc::clone(seq),
                 cancel_token,
+                seq_gen: self.seq_gen,
             };
             self.is_rendering = true;
             self.rendering_frame = Some(self.current_frame);
@@ -448,6 +484,15 @@ impl TeffyGuiApp {
             if self.rendering_frame == Some(resp.frame_idx) {
                 self.is_rendering = false;
                 self.rendering_frame = None;
+            }
+
+            // Drop anything computed from media that is no longer loaded. Without
+            // this a render still in flight when a new video is opened lands in
+            // the cache under the new video's frame index — and because
+            // `request_render` skips frames already cached, that frame then
+            // never re-renders and the viewport keeps showing the old clip.
+            if resp.seq_gen != self.seq_gen {
+                continue;
             }
 
             // Discard responses from cancelled in-flight renders with superseded parameters
@@ -536,7 +581,7 @@ impl TeffyGuiApp {
                     self.pan = egui::Vec2::ZERO;
                     self.is_playing = false;
                     self.audio_player.stop();
-                    self.rendered_cache.clear();
+                    self.begin_new_sequence();
                     self.is_pre_rendering = false;
                     self.is_rendering = false;
                     self.rendering_frame = None;
@@ -561,7 +606,7 @@ impl TeffyGuiApp {
                 self.pan = egui::Vec2::ZERO;
                 self.is_playing = false;
                 self.audio_player.stop();
-                self.rendered_cache.clear();
+                self.begin_new_sequence();
                 self.is_pre_rendering = false;
                 self.is_rendering = false;
                 self.rendering_frame = None;
@@ -581,7 +626,7 @@ impl TeffyGuiApp {
         self.pan = egui::Vec2::ZERO;
         self.is_playing = false;
         self.audio_player.stop();
-        self.rendered_cache.clear();
+        self.begin_new_sequence();
         self.is_pre_rendering = false;
         self.is_rendering = false;
         self.rendering_frame = None;
@@ -690,6 +735,7 @@ impl eframe::App for TeffyGuiApp {
                         params,
                         sequence: Arc::clone(seq),
                         cancel_token,
+                        seq_gen: self.seq_gen,
                     };
                     self.is_rendering = true;
                     self.rendering_frame = Some(frame_idx);
@@ -1057,6 +1103,7 @@ impl eframe::App for TeffyGuiApp {
                     egui::vec2(ui.available_width(), track_height),
                     egui::Sense::click_and_drag(),
                 );
+                let track_response = track_response.on_hover_text("Interactive timeline track: Green = cached in RAM for smooth playback, Blue = decoded source frames. Click or drag to scrub playhead.");
 
                 if track_response.clicked() || track_response.dragged() {
                     if let Some(mouse_pos) = ui.input(|i| i.pointer.hover_pos()) {
@@ -1203,7 +1250,8 @@ impl eframe::App for TeffyGuiApp {
                                 ui.label(egui::RichText::new("🎞 PROGRESSIVE PANORAMA STUDIO").strong().color(amber))
                                     .on_hover_text("🎞 PANOGIF PROGRESSIVE PANORAMA\n\n• Renders in stationary canvas space instead of frame space\n• The camera motion is inverted and stabilized into an expanding global canvas\n• The live video frame travels across the accumulated scenery\n• Earliest-writer persistence: each cell records the shot's first pass\n• Instantaneous scrubbing with zero re-decode overhead");
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new("📐 Canvas Space").small().strong().color(amber));
+                                    ui.label(egui::RichText::new("📐 Canvas Space").small().strong().color(amber))
+                                        .on_hover_text("Rendering in global fixed-scene canvas space rather than moving camera frame space.");
                                 });
                             });
                             ui.label(
@@ -1270,7 +1318,8 @@ impl eframe::App for TeffyGuiApp {
 
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                ui.label("Background Fill:");
+                                ui.label("Background Fill:")
+                                    .on_hover_text("Color or transparency used for areas of the global canvas not yet reached by camera motion");
                                 changed |= ui
                                     .radio_value(&mut self.params.panogif_bg_mode, 0, "Black")
                                     .on_hover_text("Uncovered canvas areas filled with pure black")
@@ -1291,25 +1340,32 @@ impl eframe::App for TeffyGuiApp {
                         // Real-time Canvas Status & Metrics HUD
                         if let Some(stats) = self.panogif_stats {
                             ui.group(|ui| {
-                                ui.label(egui::RichText::new("📊 Live Canvas Diagnostics").strong().color(green));
+                                ui.label(egui::RichText::new("📊 Live Canvas Diagnostics").strong().color(green))
+                                    .on_hover_text("Real-time metrics for progressive panorama canvas dimensions, memory consumption, scale factor, and scene accumulation");
                                 ui.label(
                                     egui::RichText::new(format!("Dimensions: {} × {} px", stats.canvas_w, stats.canvas_h))
                                         .strong()
-                                );
+                                )
+                                .on_hover_text("Total pixel width and height of the accumulated global panorama canvas");
 
                                 let mb = stats.memory_bytes as f64 / (1024.0 * 1024.0);
-                                ui.label(format!("Memory Usage: {:.1} MB / 2,048 MB (2 GB ceiling)", mb));
+                                ui.label(format!("Memory Usage: {:.1} MB / 2,048 MB (2 GB ceiling)", mb))
+                                    .on_hover_text("RAM allocated for the global panorama accumulation canvas (bounded by 2 GB safety ceiling)");
 
                                 if (stats.scale - 1.0).abs() > 1e-4 {
-                                    ui.label(egui::RichText::new(format!("Scale: {:.1}% (fitted to 2GB budget)", stats.scale * 100.0)).color(amber));
+                                    ui.label(egui::RichText::new(format!("Scale: {:.1}% (fitted to 2GB budget)", stats.scale * 100.0)).color(amber))
+                                        .on_hover_text("Resolution scale factor applied to fit within the 2 GB memory ceiling (100% = full native resolution)");
                                 } else {
-                                    ui.label("Scale: 100% (1:1 native source pixel scale)");
+                                    ui.label("Scale: 100% (1:1 native source pixel scale)")
+                                        .on_hover_text("Full 1:1 native source pixel scale maintained across canvas");
                                 }
 
-                                ui.label(format!("Tracked Run: Frames {} ..= {} (Anchor: {})", stats.run_lo, stats.run_hi, stats.anchor));
+                                ui.label(format!("Tracked Run: Frames {} ..= {} (Anchor: {})", stats.run_lo, stats.run_hi, stats.anchor))
+                                    .on_hover_text("Range of continuous frames linked by optical flow tracking without camera cuts");
 
                                 let through_str = stats.through.map_or("None".to_string(), |t| format!("Frame {}", t));
-                                ui.label(format!("Accumulated Through: {}", through_str));
+                                ui.label(format!("Accumulated Through: {}", through_str))
+                                    .on_hover_text("Latest video frame folded into the stationary canvas accumulator");
 
                                 ui.add_space(2.0);
                                 let cov_pct = (stats.coverage * 100.0).clamp(0.0, 100.0);
@@ -1494,7 +1550,8 @@ impl eframe::App for TeffyGuiApp {
                             );
 
                             ui.add_space(3.0);
-                            ui.label(egui::RichText::new("📐 Geometry & Transform:").strong());
+                            ui.label(egui::RichText::new("📐 Geometry & Transform:").strong())
+                                .on_hover_text("Choose whether rotation and translation are applied directly in Teffy or were applied upstream in your NLE");
                             ui.horizontal(|ui| {
                                 changed |= ui
                                     .radio_value(&mut self.params.transform_mode, TransformMode::ApplyHere, "Apply Rotation Here")
@@ -1569,7 +1626,8 @@ impl eframe::App for TeffyGuiApp {
                             }
 
                             ui.add_space(3.0);
-                            ui.label(egui::RichText::new("⏳ Temporal Frame Search:").strong());
+                            ui.label(egui::RichText::new("⏳ Temporal Frame Search:").strong())
+                                .on_hover_text("Parameters controlling the search for donor border pixels across neighboring frames in time");
                             ui.horizontal(|ui| {
                                 ui.label("Search Window:")
                                     .on_hover_text(format!("Maximum temporal distance in frames to search for border pixel donors\n[Est. Cost: ~10–15 ms/frame, {} for full video]", stage3_full_est));
@@ -1651,7 +1709,8 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                             );
 
                             ui.add_space(3.0);
-                            ui.label(egui::RichText::new("👁 View Mode:").strong());
+                            ui.label(egui::RichText::new("👁 View Mode:").strong())
+                                .on_hover_text("Select viewport display mode: final reconstructed result, split comparisons, or diagnostic heatmaps");
                             ui.horizontal_wrapped(|ui| {
                                 changed |= ui
                                     .selectable_value(&mut self.view_mode, ViewMode::Result, "Filled Result")
@@ -1908,7 +1967,8 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                                 .color(egui::Color32::from_rgb(90, 180, 255))
                                 .strong()
                                 .small(),
-                        );
+                        )
+                        .on_hover_text("Background worker is pre-rendering timeline frames into RAM cache for real-time playback");
                     } else if self.is_rendering {
                         ui.spinner();
                         let active_f = self.rendering_frame.unwrap_or(self.current_frame);
@@ -1917,20 +1977,23 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                                 .color(egui::Color32::from_rgb(250, 190, 70))
                                 .strong()
                                 .small(),
-                        );
+                        )
+                        .on_hover_text("Reconstructing current frame on worker thread");
                     } else if self.result_texture.is_some() {
                         ui.label(
                             egui::RichText::new(format!("✓ Render Complete ({:.1} ms)", self.last_render_time_ms))
                                 .color(egui::Color32::from_rgb(46, 204, 113))
                                 .strong()
                                 .small(),
-                        );
+                        )
+                        .on_hover_text("Frame reconstruction complete and displayed in viewport");
                     } else {
                         ui.label(
                             egui::RichText::new("⏳ Awaiting Frame")
                                 .color(egui::Color32::from_rgb(180, 180, 190))
                                 .small(),
-                        );
+                        )
+                        .on_hover_text("Waiting for media sequence to load or frame to render");
                     }
                 });
             });
@@ -1950,10 +2013,12 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                                 ui.label(egui::RichText::new(format!("🎞 Mode: Progressive Panorama Canvas (Exporting swept canvas {} × {} px)", stats.canvas_w, stats.canvas_h)).color(egui::Color32::from_rgb(250, 185, 65)))
                                     .on_hover_text("In Panogif mode, the export renders in stationary canvas space across the swept scene.");
                             } else {
-                                ui.label(egui::RichText::new("🎞 Mode: Progressive Panorama Canvas").color(egui::Color32::from_rgb(250, 185, 65)));
+                                ui.label(egui::RichText::new("🎞 Mode: Progressive Panorama Canvas").color(egui::Color32::from_rgb(250, 185, 65)))
+                                    .on_hover_text("In Panogif mode, the export renders in stationary canvas space across the swept scene.");
                             }
                         } else {
-                            ui.label(egui::RichText::new("🎯 Mode: Reconstructed Video (Source frame resolution)").color(egui::Color32::from_rgb(90, 180, 255)));
+                            ui.label(egui::RichText::new("🎯 Mode: Reconstructed Video (Source frame resolution)").color(egui::Color32::from_rgb(90, 180, 255)))
+                                .on_hover_text("In Reconstructed Video mode, every frame is exported with borders filled at native source resolution.");
                         }
                         ui.separator();
 

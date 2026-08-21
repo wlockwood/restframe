@@ -303,6 +303,7 @@ fn build_pair(
     i_fb: &FrameBuffer,
     model: TrackModel,
     weight: Option<&[f32]>,
+    input_as_template: bool,
 ) -> bool {
     if !template.build(&t_fb.view(), t_fb.rect(), ALIGN_BASE_WIDTH, ALIGN_LEVELS) {
         return false;
@@ -313,73 +314,115 @@ fn build_pair(
     tracking::prepare(template, model, &t_fb.view(), weight);
     tracking::prepare(input, model, &i_fb.view(), None);
     template.prepare_template();
+    // The cycle-consistency check solves the pair backwards, which makes the
+    // input the template for that solve. Without its steepest-descent images
+    // `estimate_affine` skips every level and silently returns the seed, so the
+    // check would compare a real warp against the identity and measure the
+    // frame's motion rather than a round-trip error. Only the probe needs this.
+    if input_as_template {
+        input.prepare_template();
+    }
     true
 }
 
-/// Solve one consecutive pair, comparing every candidate while `Auto` decides.
+/// Measure the tracking candidates on a few pairs and commit, before anything
+/// expensive depends on the answer.
+///
+/// This has to happen up front. Deciding lazily, as links are solved, means the
+/// whole camera path gets solved under a provisional model and then thrown away
+/// and solved again the moment the selector makes up its mind — on an 865 frame
+/// 1080x1920 clip that second pass was ~25 s of pure waste. Sixteen pairs are
+/// cheap; 864 solved twice is not.
+fn probe_track_model(
+    source: &impl FrameSource,
+    reference: isize,
+    lo: isize,
+    hi: isize,
+    scratch: &mut PipelineScratch,
+    cancel: Option<&AtomicBool>,
+) {
+    if !scratch.auto_track.is_probing() {
+        return;
+    }
+
+    // Consecutive pairs nearest the frame being rendered, since that is the
+    // footage the choice will actually be used on.
+    let mut pairs: Vec<isize> = Vec::new();
+    let mut n = reference;
+    while pairs.len() < tracking::PROBE_PAIRS && n < hi - 1 {
+        pairs.push(n);
+        n += 1;
+    }
+    let mut n = reference - 1;
+    while pairs.len() < tracking::PROBE_PAIRS && n >= lo {
+        pairs.push(n);
+        n -= 1;
+    }
+
+    for n in pairs {
+        if is_cancelled(cancel) {
+            return;
+        }
+        let (Some(a), Some(b)) = (source.get_frame(n), source.get_frame(n + 1)) else {
+            continue;
+        };
+        let rect = a.rect();
+        for candidate in TrackModel::CANDIDATES {
+            let PipelineScratch { roll, probe, .. } = scratch;
+            if !build_pair(roll, probe, &a, &b, candidate, None, true) {
+                scratch.auto_track.record(candidate, None);
+                continue;
+            }
+            let scored = tracking::solve_and_score(
+                candidate,
+                &scratch.roll,
+                &scratch.probe,
+                Mat3::IDENTITY,
+                &a.view(),
+                &b.view(),
+                rect,
+                TransferFn::Bt709,
+                true,
+            );
+            scratch
+                .auto_track
+                .record(candidate, scored.map(|(_, _, sc)| sc));
+        }
+        scratch.auto_track.finish_pair();
+        if !scratch.auto_track.is_probing() {
+            break;
+        }
+    }
+
+    // Commit on whatever was measurable, even if the clip was too short to
+    // supply a full probe run.
+    if scratch.auto_track.is_probing() {
+        scratch.auto_track.commit();
+    }
+}
+
+/// Solve one consecutive pair under the model in force.
+///
+/// The model is settled before this is ever called — see [`probe_track_model`] —
+/// so there is one solve per pair and the cached links are all from the same
+/// model.
 fn solve_link(
     scratch: &mut PipelineScratch,
     t_fb: &FrameBuffer,
     i_fb: &FrameBuffer,
     model: TrackModel,
 ) -> Option<(Mat3, f32)> {
-    let rect = t_fb.rect();
-    if model != TrackModel::Auto || !scratch.auto_track.is_probing() {
-        let effective = if model == TrackModel::Auto {
-            scratch.auto_track.chosen().unwrap_or(TrackModel::Raw)
-        } else {
-            model
-        };
-        let PipelineScratch { roll, probe, .. } = scratch;
-        if !build_pair(roll, probe, t_fb, i_fb, effective, None) {
-            return None;
-        }
-        let a = crate::motion::estimate_affine_with(
-            roll,
-            probe,
-            Mat3::IDENTITY,
-            effective.align_opts(),
-        );
-        return Some((a.warp, a.inlier_ratio));
+    let effective = if model == TrackModel::Auto {
+        scratch.auto_track.chosen().unwrap_or(TrackModel::Raw)
+    } else {
+        model
+    };
+    let PipelineScratch { roll, probe, .. } = scratch;
+    if !build_pair(roll, probe, t_fb, i_fb, effective, None, false) {
+        return None;
     }
-
-    // Probing: every candidate solves this pair and is scored on the original
-    // frames, so no model is judged in a space it chose for itself.
-    let mut leader: Option<(f64, Mat3, f32)> = None;
-    for candidate in TrackModel::CANDIDATES {
-        let PipelineScratch { roll, probe, .. } = scratch;
-        if !build_pair(roll, probe, t_fb, i_fb, candidate, None) {
-            scratch.auto_track.record(candidate, None);
-            continue;
-        }
-        let got = tracking::solve_and_score(
-            candidate,
-            &scratch.roll,
-            &scratch.probe,
-            Mat3::IDENTITY,
-            &t_fb.view(),
-            &i_fb.view(),
-            rect,
-            TransferFn::Bt709,
-            true,
-        );
-        match got {
-            Some((warp, inl, sc)) => {
-                let total = sc.total();
-                let better = match &leader {
-                    None => true,
-                    Some((best, ..)) => total < *best,
-                };
-                if better {
-                    leader = Some((total, warp, inl));
-                }
-                scratch.auto_track.record(candidate, Some(sc));
-            }
-            None => scratch.auto_track.record(candidate, None),
-        }
-    }
-    scratch.auto_track.finish_pair();
-    leader.map(|(_, w, i)| (w, i))
+    let a = crate::motion::estimate_affine_with(roll, probe, Mat3::IDENTITY, effective.align_opts());
+    Some((a.warp, a.inlier_ratio))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,6 +438,13 @@ fn ensure_pipeline_links(
 ) {
     if motion_mode == MotionMode::Analytic {
         return;
+    }
+
+    if track_model == TrackModel::Auto {
+        probe_track_model(source, reference, lo, hi, scratch, cancel);
+        if is_cancelled(cancel) {
+            return;
+        }
     }
 
     let settled = if track_model == TrackModel::Auto {
@@ -655,7 +705,14 @@ pub fn ensure_photo_links(
     scratch: &mut PipelineScratch,
     cancel: Option<&AtomicBool>,
 ) {
-    let opts = GainOpts::default();
+    // Stride 8, matching the render path: the estimate is a median over the
+    // overlap, so it wants sample spread far more than sample count. The default
+    // stride of 3 takes ~7x as many samples and moves the answer by well under a
+    // percent, which on a 1080x1920 clip is tens of seconds of setup for nothing.
+    let opts = GainOpts {
+        stride: 8,
+        ..Default::default()
+    };
     for n in lo..hi {
         if scratch.photo.has(n) {
             continue;

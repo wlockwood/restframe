@@ -123,6 +123,7 @@ impl VideoSequence {
             return Err("FFmpeg failed to extract video frames. Ensure FFmpeg is installed and media is valid.".to_string());
         }
 
+        let (full_meta_w, full_meta_h) = (full_meta.width, full_meta.height);
         let mut cache = HashMap::new();
         let mut lru = Vec::new();
 
@@ -136,7 +137,7 @@ impl VideoSequence {
             temp_dir,
             cache: Mutex::new(cache),
             lru_order: Mutex::new(lru),
-            max_cached_frames: 256,
+            max_cached_frames: cached_frame_budget(full_meta_w, full_meta_h),
             extraction_done,
             child_proc,
         })
@@ -277,6 +278,29 @@ impl FrameSource for VideoSequence {
 }
 
 /// Probe video file parameters with ffprobe.
+/// Frames worth of RAM to keep decoded, given the video's resolution.
+///
+/// Decoded frames are `f32` RGBA, so one 1080x1920 frame is 31.6 MB and one
+/// 720x1280 frame is 14.1 MB. A flat count is the wrong unit: 256 frames is
+/// 3.5 GB of the small one and 7.9 GB of the large one, which is how a
+/// perfectly ordinary phone video ends up thrashing or failing to open while a
+/// smaller one loads fine. Budget the bytes and let the count fall out.
+///
+/// The floor matters as much as the ceiling — the temporal window needs several
+/// frames resident at once, so a very large frame still gets enough to work
+/// with, it just gets fewer.
+pub fn cached_frame_budget(width: u32, height: u32) -> usize {
+    const BUDGET_BYTES: u64 = 1_500_000_000;
+    const MIN_FRAMES: usize = 16;
+    const MAX_FRAMES: usize = 256;
+
+    let per_frame = (width as u64) * (height as u64) * 4 * 4;
+    if per_frame == 0 {
+        return MAX_FRAMES;
+    }
+    ((BUDGET_BYTES / per_frame) as usize).clamp(MIN_FRAMES, MAX_FRAMES)
+}
+
 pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
     let output = Command::new("ffprobe")
         .arg("-v")
@@ -452,4 +476,36 @@ pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
         wav_path: Some(wav_path),
         wav_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_frame_budget;
+
+    #[test]
+    fn the_cache_budget_is_bytes_not_frames() {
+        // 720x1280 is 14.1 MB a frame, 1080x1920 is 31.6 MB. A flat 256 would
+        // have been 3.5 GB and 7.9 GB respectively.
+        let small = cached_frame_budget(720, 1280);
+        let large = cached_frame_budget(1080, 1920);
+        assert!(large < small, "a larger frame must get fewer slots");
+        for (w, h, n) in [(720u32, 1280u32, small), (1080, 1920, large)] {
+            let bytes = (w as u64) * (h as u64) * 16 * n as u64;
+            assert!(bytes <= 1_600_000_000, "{w}x{h} would hold {bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn even_an_enormous_frame_keeps_a_working_set() {
+        // The temporal window needs several frames resident at once, so the
+        // budget floors rather than collapsing to one.
+        assert!(cached_frame_budget(7680, 4320) >= 16);
+        // And a tiny frame does not get an unbounded cache.
+        assert!(cached_frame_budget(64, 64) <= 256);
+    }
+
+    #[test]
+    fn a_degenerate_probe_does_not_divide_by_zero() {
+        assert!(cached_frame_budget(0, 0) > 0);
+    }
 }
