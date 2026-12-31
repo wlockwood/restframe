@@ -35,13 +35,65 @@ fn session(path: &Path) -> Option<Session> {
     }) {
         return None;
     }
-    Session::builder()
-        .ok()?
-        .with_intra_threads(2)
-        .ok()?
-        .commit_from_file(path)
+    // TEFFY_ML_DEVICE=cpu skips CUDA. A CPU-only runtime falls back on its own.
+    if std::env::var_os("TEFFY_ML_DEVICE").is_none_or(|v| v != "cpu") {
+        match open(path, true) {
+            Ok(session) => return Some(session),
+            Err(e) => eprintln!(
+                "CUDA unavailable, running {} on the CPU ({e})",
+                path.display()
+            ),
+        }
+    }
+    open(path, false)
         .map_err(|e| eprintln!("Could not open {} ({e})", path.display()))
         .ok()
+}
+
+fn open(path: &Path, cuda: bool) -> ort::Result<Session> {
+    let threads = std::env::var("TEFFY_ML_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| if cuda { 2 } else { cpu_threads() });
+    let mut builder = Session::builder()?.with_intra_threads(threads)?;
+    if cuda {
+        preload_cudnn()?;
+        builder = builder
+            .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?;
+    }
+    builder.commit_from_file(path)
+}
+
+/// Three eighths of the logical CPUs, from 2 to 12. Tuned on a 16-core,
+/// 32-thread desktop, where exports slowed down with 8 or fewer.
+fn cpu_threads() -> usize {
+    std::thread::available_parallelism().map_or(2, |n| (n.get() * 3 / 8).clamp(2, 12))
+}
+
+/// ONNX Runtime loads cuDNN by bare name, on first inference. Without this a
+/// session opens fine, then every convolution fails.
+fn preload_cudnn() -> ort::Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let dir = std::env::var_os("ORT_DYLIB_PATH")
+        .and_then(|lib| Some(Path::new(&lib).parent()?.to_path_buf()))
+        .filter(|dir| dir.join("cudnn64_9.dll").is_file());
+    // Without a copy beside the runtime, leave it to the system search path.
+    match dir {
+        Some(dir) => {
+            ort::ep::cuda::preload_dylibs(None, Some(&dir))?;
+            // Added after ort's list was written. Older cuDNN releases lack them.
+            for name in ["cudnn_ext64_9.dll", "cudnn_engines_tensor_ir64_9.dll"] {
+                if dir.join(name).is_file() {
+                    ort::util::preload_dylib(dir.join(name))
+                        .map_err(|e| ort::Error::new(e.to_string()))?;
+                }
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
 }
 
 struct Features {

@@ -47,12 +47,13 @@ DEST="${1:-$DEFAULT_DEST}"
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo "==> Building release cdylib"
   cd "$ROOT"
+  # The plugin only does border fill, so it leaves out the default ML feature.
   if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
     # A universal binary keeps one bundle working on both Apple Silicon and
     # Intel hosts. Drop the x86_64 half if you only ship to your own machine.
     rustup target add x86_64-apple-darwin aarch64-apple-darwin >/dev/null 2>&1 || true
-    cargo build --release --target aarch64-apple-darwin
-    cargo build --release --target x86_64-apple-darwin
+    cargo build --release --no-default-features --target aarch64-apple-darwin
+    cargo build --release --no-default-features --target x86_64-apple-darwin
     BUILT="$ROOT/target/universal-$LIB"
     lipo -create -output "$BUILT" \
       "$ROOT/target/aarch64-apple-darwin/release/$LIB" \
@@ -61,7 +62,7 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     # x86-64-v2 (SSE4.2) is a safe floor for any machine running Resolve and
     # lets LLVM widen the bilinear kernels. Use target-cpu=native for a
     # machine-local build.
-    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v2}" cargo build --release
+    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v2}" cargo build --release --no-default-features
     BUILT="$ROOT/target/release/$LIB"
   fi
 else

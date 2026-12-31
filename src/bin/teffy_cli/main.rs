@@ -346,11 +346,11 @@ fn parse_args() -> Result<CliArgs, String> {
         std::env::set_var("TEFFY_MODELS_DIR", dir);
     }
     if args.pano.solver == TrackSolver::SuperPointLightGlueBa && !ml_available(false) {
-        eprintln!("ML tracking requires --features ml and SuperPoint/LightGlue models. Using KLT.");
+        eprintln!("ML tracking requires a build with ML and the SuperPoint/LightGlue models. Using KLT.");
         args.pano.solver = TrackSolver::KltRotationBa;
     }
     if args.pano.canvas == CanvasMode::Ml && !ml_available(true) {
-        eprintln!("ML masking requires --features ml and modnet.onnx. Using motion masking.");
+        eprintln!("ML masking requires a build with ML and modnet.onnx. Using motion masking.");
         args.pano.canvas = CanvasMode::MotionMasked;
     }
     if args.pano.solver == TrackSolver::AffineLk &&

@@ -2,7 +2,7 @@
 name = "teffy"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.88"
 description = "OpenFX plugin that fills rotation/stabilisation borders by back-projecting temporally adjacent frames"
 license = "MIT OR Apache-2.0"
 
@@ -19,7 +19,7 @@ rayon = "1.10"
 version = "=2.0.0-rc.12"
 optional = true
 default-features = false
-features = ["std", "load-dynamic", "api-20"]
+features = ["std", "load-dynamic", "preload-dylibs", "api-20"]
 
 # Optional interop only. The hot math is a hand-rolled 3x3 f64 `Mat3` (see
 # `src/math.rs`): the warp needs an exact projective inverse and `#[inline]`
@@ -84,7 +84,8 @@ features = ["derive"]
 # `std::os::raw`, so the plugin has exactly one runtime dependency (rayon).
 
 [features]
-default = []
+# Build with `--no-default-features` for a minimal build without ML.
+default = ["ml"]
 ml = ["cli", "dep:ort"]
 glam-interop = ["dep:glam"]
 cli = ["dep:image", "dep:crossbeam-channel"]

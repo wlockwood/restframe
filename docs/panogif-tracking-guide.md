@@ -5,7 +5,7 @@ This guide specifies how to upgrade Teffy's **Progressive Panorama (Panogif)** e
 > **Design constraints**
 > - **Panogif is the priority.** OpenFX border fill (`src/render.rs`, `src/params.rs`) remains intact and untouched by default.
 > - **Keep existing solvers.** The current pyramidal inverse-compositional affine Lucas–Kanade solver (`src/motion.rs`, `src/tracking.rs`) stays selectable so every new solver can be A/B compared visually on real footage.
-> - **Lean core binary.** `Cargo.toml` currently has a single core runtime dependency (`rayon`). All non-ML solvers are pure Rust with zero C++/OpenCV runtime dependencies. The ML tracker (and optional ML subject matte) lives behind an opt-in Cargo feature (`--features ml`) using `ort` (ONNX Runtime).
+> - **Lean core binary.** `Cargo.toml` currently has a single core runtime dependency (`rayon`). All non-ML solvers are pure Rust with zero C++/OpenCV runtime dependencies. The ML tracker (and optional ML subject matte) lives behind the Cargo feature `ml`, which uses `ort` (ONNX Runtime). It is on by default; `--no-default-features` leaves it out.
 
 ---
 

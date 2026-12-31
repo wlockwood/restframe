@@ -10,7 +10,9 @@ Written in pure Rust, no C++ shim, no OFX SDK dependency. The C ABI is bound dir
 
 ## Quick Start & Building
 
-Requires **Rust 1.77** or newer. The only core runtime dependency is `rayon`.
+Requires **Rust 1.88** or newer. ML support is built in by default; see [ML models and GPU](#ml-models-and-gpu) for the files it needs at run time.
+
+For a minimal build without ML, add `--no-default-features` and name the features you want, for example `--no-default-features --features gui`. The OpenFX plugin does not use ML, and its install scripts leave it out.
 
 > [!TIP]
 > **Debug vs. Release Builds**:
@@ -38,8 +40,8 @@ cargo build --release --bin teffy-gui --features gui
 ### 2. OpenFX Plugin (for DaVinci Resolve)
 
 ```bash
-# Compile the release OFX dynamic library:
-cargo build --release
+# Compile the release OFX dynamic library (no ML):
+cargo build --release --no-default-features
 ```
 
 Then install the bundle into your system or user OpenFX directory:
@@ -104,9 +106,9 @@ python tools/tracker_lab/render_grid.py shot.mp4 scratch/comparison
 
 Use `--help` for all choices, including `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
 
-### Optional ONNX models
+### ML models and GPU
 
-Build with `--features gui,ml` or `--features cli,ml` using Rust 1.88 or newer. Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `TEFFY_MODELS_DIR`. By default Teffy checks the platform data directory under `teffy/models`, such as `%LOCALAPPDATA%\teffy\models` on Windows. Model weights and runtime binaries are separate downloads.
+Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `TEFFY_MODELS_DIR`. By default Teffy checks the platform data directory under `teffy/models`, such as `%LOCALAPPDATA%\teffy\models` on Windows. Model weights and runtime binaries are separate downloads.
 
 | Graph | Expected tensors |
 |---|---|
@@ -115,6 +117,22 @@ Build with `--features gui,ml` or `--features cli,ml` using Rust 1.88 or newer. 
 | `modnet.onnx` | RGB float [1,3,512,512] in [−1,1]. The first output is a 512 × 512 foreground alpha map. |
 
 `--track-solver ml-ba` combines keyframe inference with KLT. `--canvas-mode ml` uses MODNet. Missing models disable the corresponding GUI choice. CLI requests fall back to classical tracking or masking with a warning.
+
+Tested sources: `superpoint.onnx` and `superpoint_lightglue_fused_cpu.onnx` from [LightGlue-ONNX v1.0.0](https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0), and `onnx/model.onnx` from [Xenova/modnet](https://huggingface.co/Xenova/modnet) saved as `modnet.onnx`. Rename the LightGlue file to `lightglue_sp.onnx`, and rename its graph outputs `matches0` and `mscores0` to `matches` and `mscores` (for example with the `onnx` Python package). Despite its name, this matcher also runs on CUDA. Check each model's license before use.
+
+#### CUDA (NVIDIA GPUs)
+
+Teffy tries CUDA first and falls back to the CPU with a message. On Windows, put these in one folder and point `ORT_DYLIB_PATH` at the `onnxruntime.dll` in it:
+
+- the DLLs from the `onnxruntime-win-x64-gpu_cuda12` [ONNX Runtime release](https://github.com/microsoft/onnxruntime/releases)
+- the DLLs from NVIDIA's `nvidia-cuda-runtime-cu12`, `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` wheels on PyPI (a wheel is a zip archive)
+
+This was tested with ONNX Runtime 1.32.0 and an RTX 4070 Ti. A 150-frame 720×1280 export with `--track-solver ml-ba --canvas-mode ml` took about 5.5 s with CUDA and 15.5 s on a Ryzen 9 9950X CPU.
+
+| Variable | Effect |
+|---|---|
+| `TEFFY_ML_DEVICE=cpu` | Skip CUDA. |
+| `TEFFY_ML_THREADS=<n>` | ONNX Runtime threads. The default is 2 with CUDA. On CPU it is three eighths of the logical CPUs, from 2 to 12. |
 
 ### Experimental border fill
 

@@ -276,7 +276,7 @@ fn pano_choice<T: Copy + PartialEq>(
                             .on_disabled_hover_text(if cfg!(feature = "ml") {
                                 "Install ONNX models in the Teffy models directory."
                             } else {
-                                "Requires a build with --features ml and the ONNX models."
+                                "Requires a build with ML (the default) and the ONNX models."
                             });
                     });
                 }

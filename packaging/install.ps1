@@ -42,7 +42,8 @@ if (-not $SkipBuild) {
         # target-cpu=native gives the bilinear/accumulate kernels AVX2 on any
         # recent desktop CPU. Drop it if you ship the binary to other machines.
         $env:RUSTFLAGS = '-C target-cpu=x86-64-v2'
-        cargo build --release
+        # The plugin only does border fill, so it leaves out the default ML feature.
+        cargo build --release --no-default-features
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
     } finally {
         Pop-Location
