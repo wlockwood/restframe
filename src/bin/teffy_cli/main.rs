@@ -131,7 +131,7 @@ fn print_help() {
     println!("                             Default: ml-ba if the models and ONNX Runtime are installed, or else klt-ba");
     println!("    --projection <MODE>      auto (default), planar, cylindrical");
     println!("    --canvas-mode <MODE>     first-writer, medoid, motion-masked, ml");
-    println!("                             Default: ml if MODNet and ONNX Runtime are installed, or else first-writer.");
+    println!("                             Default: ml if MODNet and ONNX Runtime are installed, or else medoid.");
     println!("                             With affine-lk the default is always first-writer");
     println!("    --live-mode <MODE>       box (default), feathered, subject, viewfinder");
     println!("    --diagnostic <VIEW>      none (default), tracks, matte, seam");
@@ -406,8 +406,8 @@ fn parse_args() -> Result<CliArgs, String> {
         args.pano.solver = TrackSolver::KltRotationBa;
     }
     if args.pano.canvas == CanvasMode::Ml && !ml_available(true) {
-        eprintln!("ML masking requires a build with ML, ONNX Runtime and modnet.onnx. Using motion masking.");
-        args.pano.canvas = CanvasMode::MotionMasked;
+        eprintln!("ML masking requires a build with ML, ONNX Runtime and modnet.onnx. Using the medoid.");
+        args.pano.canvas = CanvasMode::Medoid;
     }
     if args.pano.solver == TrackSolver::AffineLk &&
         (args.pano.projection == teffy::panogif::Projection::Cylindrical || args.pano.mesh ||

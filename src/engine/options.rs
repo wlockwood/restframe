@@ -30,7 +30,7 @@ impl Default for PanoOptions {
 
 impl PanoOptions {
     /// What the CLI and GUI start from: ML tracking and masking where they can
-    /// run, or else KLT and the first view. `default()` stays the same on every
+    /// run, or else KLT and the medoid. `default()` stays the same on every
     /// machine.
     pub fn recommended() -> Self {
         Self {
@@ -42,7 +42,7 @@ impl PanoOptions {
             canvas: if ml_available(true) {
                 CanvasMode::Ml
             } else {
-                CanvasMode::FirstWriter
+                CanvasMode::Medoid
             },
             ..Self::default()
         }
