@@ -28,6 +28,27 @@ impl Default for PanoOptions {
     }
 }
 
+impl PanoOptions {
+    /// What the CLI and GUI start from: ML tracking and masking where they can
+    /// run, or else KLT and the first view. `default()` stays the same on every
+    /// machine.
+    pub fn recommended() -> Self {
+        Self {
+            solver: if ml_available(false) {
+                TrackSolver::SuperPointLightGlueBa
+            } else {
+                TrackSolver::KltRotationBa
+            },
+            canvas: if ml_available(true) {
+                CanvasMode::Ml
+            } else {
+                CanvasMode::FirstWriter
+            },
+            ..Self::default()
+        }
+    }
+}
+
 pub fn models_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("TEFFY_MODELS_DIR") {
         return Some(dir.into());
@@ -43,15 +64,23 @@ pub fn models_dir() -> Option<PathBuf> {
     Some(base.join("teffy/models"))
 }
 
+#[cfg(feature = "ml")]
+use crate::solver::ml::runtime_ready;
+#[cfg(not(feature = "ml"))]
+fn runtime_ready() -> bool {
+    false
+}
+
+/// Whether the models are installed and ONNX Runtime loads.
 pub fn ml_available(matte: bool) -> bool {
-    cfg!(feature = "ml")
-        && models_dir().is_some_and(|dir| {
-            if matte {
-                dir.join("modnet.onnx").is_file()
-            } else {
-                dir.join("superpoint.onnx").is_file() && dir.join("lightglue_sp.onnx").is_file()
-            }
-        })
+    let installed = models_dir().is_some_and(|dir| {
+        if matte {
+            dir.join("modnet.onnx").is_file()
+        } else {
+            dir.join("superpoint.onnx").is_file() && dir.join("lightglue_sp.onnx").is_file()
+        }
+    });
+    installed && runtime_ready()
 }
 
 pub type Choice<T> = (T, &'static str, &'static str);

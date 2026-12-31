@@ -127,17 +127,20 @@ fn print_help() {
     println!("PROCESSING OPTIONS:");
     println!("    --mode <MODE>            Processing mode (default: panogif)");
     println!("                             Choices: panogif, panorama (static consensus panorama)");
-    println!("    --track-solver <NAME>    affine-lk (default), klt-ba, dis-ba, sift-ba, ml-ba");
+    println!("    --track-solver <NAME>    affine-lk, klt-ba, dis-ba, sift-ba, ml-ba");
+    println!("                             Default: ml-ba if the models and ONNX Runtime are installed, or else klt-ba");
     println!("    --projection <MODE>      auto (default), planar, cylindrical");
-    println!("    --canvas-mode <MODE>     first-writer (default), medoid, motion-masked, ml");
+    println!("    --canvas-mode <MODE>     first-writer, medoid, motion-masked, ml");
+    println!("                             Default: ml if MODNet and ONNX Runtime are installed, or else first-writer.");
+    println!("                             With affine-lk the default is always first-writer");
     println!("    --live-mode <MODE>       box (default), feathered, subject, viewfinder");
     println!("    --diagnostic <VIEW>      none (default), tracks, matte, seam");
     println!("    --polish-to-canvas       Refine each frame against the revealed panorama");
     println!("    --mesh                   Local parallax correction (experimental)");
     println!("    --ml-models-dir <DIR>    Directory containing optional ONNX models");
-    println!("    --motion-mode <MODE>     Motion alignment mode (default: hybrid)");
+    println!("    --motion-mode <MODE>     Motion alignment mode (default: hybrid). Others select affine-lk");
     println!("                             Choices: hybrid, estimated, analytic");
-    println!("    --track-model <MODEL>    Photometric tracking model (default: auto)");
+    println!("    --track-model <MODEL>    Photometric tracking model (default: auto). Others select affine-lk");
     println!("                             Choices: auto, raw, local-contrast, gain-bias, static-prior");
     println!("    --exposure-equalize      Enable photometric exposure equalization (default)");
     println!("    --no-exposure-equalize   Disable exposure equalization");
@@ -170,6 +173,8 @@ fn parse_args() -> Result<CliArgs, String> {
     }
 
     let mut args = CliArgs::default();
+    let mut solver_given = false;
+    let mut canvas_given = false;
     let mut i = 0;
 
     while i < raw_args.len() {
@@ -291,9 +296,15 @@ fn parse_args() -> Result<CliArgs, String> {
                 i += 1;
                 let value = raw_args.get(i).ok_or_else(|| format!("{arg} requires a value"))?;
                 match arg.as_str() {
-                    "--track-solver" => args.pano.solver = choice(arg, value, SOLVERS)?,
+                    "--track-solver" => {
+                        args.pano.solver = choice(arg, value, SOLVERS)?;
+                        solver_given = true;
+                    }
                     "--projection" => args.pano.projection = choice(arg, value, PROJECTIONS)?,
-                    "--canvas-mode" => args.pano.canvas = choice(arg, value, CANVASES)?,
+                    "--canvas-mode" => {
+                        args.pano.canvas = choice(arg, value, CANVASES)?;
+                        canvas_given = true;
+                    }
                     "--live-mode" => args.pano.live = choice(arg, value, LIVE_MODES)?,
                     "--diagnostic" => args.pano.diagnostic = choice(arg, value, DIAGNOSTICS)?,
                     _ => args.models_dir = Some(value.into()),
@@ -378,12 +389,24 @@ fn parse_args() -> Result<CliArgs, String> {
         // Set once at CLI startup before any worker threads are launched.
         std::env::set_var("TEFFY_MODELS_DIR", dir);
     }
+    if args.mode == CliMode::PanoGif && !(solver_given && canvas_given) {
+        let recommended = PanoOptions::recommended();
+        if !solver_given {
+            // Only Affine LK has these options, so asking for one asks for it.
+            let affine = args.motion_mode != MotionMode::Hybrid || args.track_model != TrackModel::Auto;
+            args.pano.solver = if affine { TrackSolver::AffineLk } else { recommended.solver };
+        }
+        // Affine LK with the first view is the original planar result.
+        if !canvas_given && args.pano.solver != TrackSolver::AffineLk {
+            args.pano.canvas = recommended.canvas;
+        }
+    }
     if args.pano.solver == TrackSolver::SuperPointLightGlueBa && !ml_available(false) {
-        eprintln!("ML tracking requires a build with ML and the SuperPoint/LightGlue models. Using KLT.");
+        eprintln!("ML tracking requires a build with ML, ONNX Runtime and the SuperPoint/LightGlue models. Using KLT.");
         args.pano.solver = TrackSolver::KltRotationBa;
     }
     if args.pano.canvas == CanvasMode::Ml && !ml_available(true) {
-        eprintln!("ML masking requires a build with ML and modnet.onnx. Using motion masking.");
+        eprintln!("ML masking requires a build with ML, ONNX Runtime and modnet.onnx. Using motion masking.");
         args.pano.canvas = CanvasMode::MotionMasked;
     }
     if args.pano.solver == TrackSolver::AffineLk &&
@@ -805,6 +828,12 @@ fn run() -> i32 {
             }
             cancel_flag.store(true, Ordering::Relaxed);
         });
+    }
+
+    if args.mode == CliMode::PanoGif && !args.progress_json {
+        let solver = SOLVERS.iter().find(|choice| choice.0 == args.pano.solver).map_or("", |choice| choice.2);
+        let canvas = CANVASES.iter().find(|choice| choice.0 == args.pano.canvas).map_or("", |choice| choice.2);
+        println!("Camera tracking: {solver}. Canvas: {canvas}.");
     }
 
     teffy::priority::init_low_priority_rayon_pool();

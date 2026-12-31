@@ -277,7 +277,7 @@ fn pano_choice<T: Copy + PartialEq>(
                     ui.add_enabled_ui(available, |ui| {
                         ui.selectable_value(selected, value, title)
                             .on_disabled_hover_text(if cfg!(feature = "ml") {
-                                "Install ONNX models in the Teffy models directory."
+                                "Needs the ONNX models in the Teffy models directory, and ONNX Runtime. See the README."
                             } else {
                                 "Requires a build with ML (the default) and the ONNX models."
                             });
@@ -285,6 +285,10 @@ fn pano_choice<T: Copy + PartialEq>(
                 }
             });
     });
+}
+
+fn starting_params() -> GuiParams {
+    GuiParams { pano: PanoOptions::recommended(), ..GuiParams::default() }
 }
 
 fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
@@ -964,7 +968,7 @@ impl TeffyGuiApp {
 
         let demo_seq = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(960, 540, 60)));
 
-        let default_params = GuiParams::default();
+        let default_params = starting_params();
         let export_dir = saved.export_dir.unwrap_or_else(|| {
             std::env::current_dir().unwrap_or_default().join("output")
         });
@@ -3163,7 +3167,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                             // Preserve the mode: resetting parameters should not
                             // also throw the user out of Panogif.
                             let panogif = self.params.panogif;
-                            self.params = GuiParams::default();
+                            self.params = starting_params();
                             self.params.panogif = panogif;
                             changed = true;
                         }

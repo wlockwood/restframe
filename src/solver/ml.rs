@@ -7,32 +7,69 @@ use crate::{
 use ort::{session::Session, value::Tensor};
 use std::{collections::VecDeque, path::Path, sync::OnceLock};
 
-fn session(path: &Path) -> Option<Session> {
-    if !path.is_file() {
-        return None;
-    }
+/// Whether ONNX Runtime loads. Tried once, on the first call.
+pub(crate) fn runtime_ready() -> bool {
     // Explicit initialization is fallible, unlike implicit runtime loading.
     static READY: OnceLock<bool> = OnceLock::new();
-    if !*READY.get_or_init(|| {
-        let lib = std::env::var_os("ORT_DYLIB_PATH").unwrap_or_else(|| {
-            format!(
-                "{}onnxruntime{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            )
-            .into()
-        });
-        match ort::init_from(lib) {
+    *READY.get_or_init(|| {
+        let name = libloading::library_filename("onnxruntime");
+        let lib = std::env::var_os("ORT_DYLIB_PATH").filter(|path| !path.is_empty()).unwrap_or(name);
+        // `ort` looks beside the program first, so check the same file it will load.
+        let lib = std::env::current_exe().ok()
+            .and_then(|exe| Some(exe.parent()?.join(&lib)))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| lib.into());
+        let loaded = check_runtime(&lib)
+            .and_then(|()| ort::init_from(&lib).map_err(|e| e.to_string()));
+        match loaded {
             Ok(env) => {
                 env.commit();
                 true
             }
-            Err(e) => {
-                eprintln!("ONNX Runtime unavailable, using classical tracking and masking ({e})");
+            Err(reason) => {
+                eprintln!(
+                    "ONNX Runtime unavailable, using classical tracking and masking ({reason}). \
+                     Set ORT_DYLIB_PATH to version 1.{} or newer.",
+                    ort::MINOR_VERSION,
+                );
                 false
             }
         }
-    }) {
+    })
+}
+
+/// Whether `ort` will accept this library.
+///
+/// `ort` creates its errors through the runtime, so reporting that the runtime
+/// did not load tries to load it again and hangs. Windows ships an old
+/// onnxruntime.dll in System32, which makes that the usual case without
+/// `ORT_DYLIB_PATH`.
+fn check_runtime(path: &Path) -> Result<(), String> {
+    // SAFETY: loading runs the library's own start-up code, which `ort` would
+    // do anyway. The signature is ONNX Runtime's stable entry point, and the
+    // version string is static.
+    let version = unsafe {
+        let lib = libloading::Library::new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let base = lib.get::<unsafe extern "C" fn() -> *const ort::sys::OrtApiBase>(b"OrtGetApiBase")
+            .map_err(|_| format!("{} is not ONNX Runtime", path.display()))?();
+        if base.is_null() {
+            return Err(format!("{} has no API", path.display()));
+        }
+        let version = std::ffi::CStr::from_ptr(((*base).GetVersionString)()).to_string_lossy().into_owned();
+        // Unloading a runtime is not safe in general, and `ort` needs it next.
+        std::mem::forget(lib);
+        version
+    };
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
+    let found = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    if found < (1, ort::MINOR_VERSION) {
+        return Err(format!("{} is version {version}", path.display()));
+    }
+    Ok(())
+}
+
+fn session(path: &Path) -> Option<Session> {
+    if !path.is_file() || !runtime_ready() {
         return None;
     }
     // TEFFY_ML_DEVICE=cpu skips CUDA. A CPU-only runtime falls back on its own.
@@ -247,6 +284,13 @@ impl Matting {
         let (_, mask) = value.try_extract_tensor::<f32>().ok()?;
         ForegroundMask::new(SIDE, SIDE, mask.to_vec())
     }
+}
+
+#[test]
+fn an_unusable_runtime_is_an_error_rather_than_a_hang() {
+    assert!(check_runtime(Path::new("nonexistent_runtime")).is_err());
+    #[cfg(windows)]
+    assert!(check_runtime(Path::new("kernel32.dll")).unwrap_err().contains("is not ONNX Runtime"));
 }
 
 #[test]

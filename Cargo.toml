@@ -21,6 +21,11 @@ optional = true
 default-features = false
 features = ["std", "load-dynamic", "preload-dylibs", "api-20"]
 
+# Checks an ONNX Runtime library before `ort`, which hangs on one it rejects.
+[dependencies.libloading]
+version = "0.9"
+optional = true
+
 # Optional interop only. The hot math is a hand-rolled 3x3 f64 `Mat3` (see
 # `src/math.rs`): the warp needs an exact projective inverse and `#[inline]`
 # scalar ops with zero generic plumbing, and pinning a linear-algebra crate's
@@ -91,7 +96,7 @@ features = ["derive"]
 [features]
 # Build with `--no-default-features` for a minimal build without ML.
 default = ["ml"]
-ml = ["cli", "dep:ort"]
+ml = ["cli", "dep:ort", "dep:libloading"]
 glam-interop = ["dep:glam"]
 cli = ["dep:image", "dep:crossbeam-channel", "dep:ctrlc"]
 gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]

@@ -84,13 +84,13 @@ The standalone GUI (`teffy-gui`) provides a visual workbench for video processin
 
 ### Panogif controls
 
-Start with **Affine LK** for the original planar result. The **Track model** menu lets you compare photometric models. For a wide pan or a return pass, try **KLT + rotation BA**. The [native benchmark](tools/tracker_lab/README.md#native-panogif-camera-paths) compares coverage, timing and overlap on the fireworks clip. Poor tracking during a flash can still produce a convincing inlier count. Inspect stationary edges with the seam overlay.
+The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ONNX Runtime](#ml-models-and-gpu) are installed, and **KLT + rotation BA** otherwise. **Affine LK** gives the original planar result, and its **Track model** menu lets you compare photometric models. In the CLI, a `--motion-mode` or `--track-model` other than the default selects Affine LK, because only that solver uses them. The [native benchmark](tools/tracker_lab/README.md#native-panogif-camera-paths) compares coverage, timing and overlap on the fireworks clip. Poor tracking during a flash can still produce a convincing inlier count. Inspect stationary edges with the seam overlay.
 
 | Control | What to choose |
 |---|---|
 | Solver | KLT tracks corners over time. DIS uses a dense grid of patches. RootSIFT matches distinctive details across large jumps. All three fit a global camera path with bundle adjustment (BA). |
 | Projection | Auto uses a cylinder for rotation sweeps over 45° and follows the dominant pan direction. Affine LK and homography fallback use a plane. |
-| Canvas | First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
+| Canvas | The default is the ML mask when [MODNet and ONNX Runtime](#ml-models-and-gpu) are installed, and First view otherwise. With Affine LK, the CLI always defaults to First view. First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
 | Live frame | Full box preserves the frame. Feathered box softens its edges. Subject cutout and Subject + viewfinder work best with a clean plate. |
 | Overlay | Tracks shows accepted points in green and rejected points in red. Matte shows subject opacity. Seam difference amplifies misalignment and exposure changes. Overlays also appear in exports. |
 | Refine alignment | Optional translation refinement against the revealed background, capped at two pixels per axis. |
@@ -115,7 +115,7 @@ Run the same settings over many videos, one after another. A video that fails is
 In the GUI, choose **Batch videos…**, then **Add videos…** to select files or **Add folder…** for every video directly inside a folder. You can also drop files or a folder of videos on the window. The batch uses the settings from the main panel as they are when you start it.
 
 ```sh
-teffy-cli --video-dir footage --track-solver klt-ba
+teffy-cli --video-dir footage
 teffy-cli --videos a.mp4 b.mov --output-dir results --format gif
 ```
 
@@ -135,7 +135,7 @@ Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Suppl
 | `lightglue_sp.onnx` | Normalized float `kpts0`, `kpts1` [1,N,2] and float `desc0`, `desc1` [1,N,256]. Outputs int64 `matches` with two indices per row or a leading batch index, plus float `mscores` or `scores`. |
 | `modnet.onnx` | RGB float [1,3,512,512] in [−1,1]. The first output is a 512 × 512 foreground alpha map. |
 
-`--track-solver ml-ba` combines keyframe inference with KLT. `--canvas-mode ml` uses MODNet. Missing models disable the corresponding GUI choice. CLI requests fall back to classical tracking or masking with a warning.
+`--track-solver ml-ba` combines keyframe inference with KLT. `--canvas-mode ml` uses MODNet. Missing models disable the corresponding GUI choice. CLI requests fall back to classical tracking or masking with a warning. Both are on by default when installed. To turn them off, pass `--track-solver klt-ba --canvas-mode first-writer` or choose those in the GUI.
 
 Tested sources: `superpoint.onnx` and `superpoint_lightglue_fused_cpu.onnx` from [LightGlue-ONNX v1.0.0](https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0), and `onnx/model.onnx` from [Xenova/modnet](https://huggingface.co/Xenova/modnet) saved as `modnet.onnx`. Rename the LightGlue file to `lightglue_sp.onnx`, and rename its graph outputs `matches0` and `mscores0` to `matches` and `mscores` (for example with the `onnx` Python package). Despite its name, this matcher also runs on CUDA. Check each model's license before use.
 
