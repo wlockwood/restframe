@@ -6,6 +6,7 @@
 mod app;
 mod batch;
 mod tip_pictures;
+mod timeline_bar;
 mod tips;
 
 use app::TeffyGuiApp;

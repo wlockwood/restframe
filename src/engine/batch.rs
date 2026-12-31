@@ -12,15 +12,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::RecvTimeoutError;
+use rayon::prelude::*;
 
 use super::export::{
-    rename_with_retry, start_export_cancellable, ExportConfig, ExportFormat, PARTIAL_MARK,
+    rename_with_retry, start_export_timed, ExportConfig, ExportFormat, PARTIAL_MARK,
 };
 use super::pipeline::GuiParams;
 use super::sequence::{natural_cmp, MediaSequence};
-use super::video::VideoSequence;
+use super::timeline::Timeline;
+use super::timing::{video_plan, Workload};
+use super::video::{probe_video, VideoSequence};
 use crate::params::DebugView;
-use crate::progress::Progress;
+use crate::progress::{Progress, Stage};
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mov", "mkv", "avi", "webm", "m4v", "ts", "mts", "m2ts", "3gp", "mpg", "mpeg", "wmv",
@@ -63,10 +66,9 @@ pub enum Outcome {
 }
 
 pub enum BatchEvent {
-    /// Probing the video and unpacking its frames.
-    Preparing,
-    /// Sent when rendering starts, and then at least four times a second.
-    Rendering { timing: Arc<Progress>, written: usize, total: usize },
+    /// Sent when a video starts, and then about four times a second or more.
+    /// `total` is zero until its frames are unpacked.
+    Working { timing: Arc<Progress>, written: usize, total: usize },
     Finished(Outcome),
 }
 
@@ -191,14 +193,33 @@ pub fn plan(inputs: &[PathBuf], settings: &BatchSettings) -> Vec<BatchJob> {
     }).collect()
 }
 
+/// Measure the videos that will be processed, to lay out the progress bar.
+fn workloads(jobs: &[BatchJob], settings: &BatchSettings, cancel: &AtomicBool) -> Vec<Option<Workload>> {
+    jobs.par_iter().map(|job| {
+        let runs = job.problem.is_none() && (settings.overwrite || !job.output.exists());
+        if !runs || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        probe_video(&job.input).ok().map(|video| Workload::of_video(&video))
+    }).collect()
+}
+
 /// Process every job in order. A failure is reported and the next job starts.
+/// `timeline` follows the whole batch and can be read from another thread.
 pub fn run(
     jobs: &[BatchJob],
     settings: &BatchSettings,
     cancel: &Arc<AtomicBool>,
+    timeline: &Timeline,
     on_event: &mut dyn FnMut(usize, BatchEvent),
 ) {
-    for (index, job) in jobs.iter().enumerate() {
+    let plans: Vec<_> = workloads(jobs, settings, cancel).into_iter()
+        .map(|work| work.map(|work| (work.frames, video_plan(&settings.params, settings.format, &work))))
+        .collect();
+    timeline.plan(plans.iter().enumerate()
+        .filter_map(|(index, plan)| plan.clone().map(|(frames, plan)| (index, frames, plan)))
+        .collect());
+    for ((index, job), plan) in jobs.iter().enumerate().zip(plans) {
         let outcome = if cancel.load(Ordering::Relaxed) {
             Outcome::Cancelled
         } else if let Some(problem) = &job.problem {
@@ -206,8 +227,10 @@ pub fn run(
         } else if job.output.exists() && !settings.overwrite {
             Outcome::Skipped
         } else {
+            let timing = Arc::new(Progress::new(plan.map_or(Vec::new(), |(_, plan)| plan)));
+            timeline.begin(index, &timing);
             let work = std::panic::AssertUnwindSafe(|| {
-                process(job, settings, cancel, &mut |event| on_event(index, event))
+                process(job, settings, cancel, &timing, &mut |event| on_event(index, event))
             });
             match std::panic::catch_unwind(work) {
                 Ok(Ok(warning)) => Outcome::Done { warning },
@@ -216,6 +239,7 @@ pub fn run(
                 Err(_) => Outcome::Failed("Teffy hit an internal error on this video".into()),
             }
         };
+        timeline.end(index, matches!(outcome, Outcome::Done { .. }));
         on_event(index, BatchEvent::Finished(outcome));
     }
 }
@@ -224,9 +248,11 @@ fn process(
     job: &BatchJob,
     settings: &BatchSettings,
     cancel: &Arc<AtomicBool>,
+    timing: &Arc<Progress>,
     on_event: &mut dyn FnMut(BatchEvent),
 ) -> Result<Option<String>, String> {
-    on_event(BatchEvent::Preparing);
+    timing.enter(Stage::Decoding);
+    on_event(BatchEvent::Working { timing: Arc::clone(timing), written: 0, total: 0 });
     if !job.input.is_file() {
         return Err("File not found".into());
     }
@@ -246,7 +272,15 @@ fn process(
     check_disk()?;
     let mut video = VideoSequence::open(&job.input)?;
     let last_check = std::cell::Cell::new(Instant::now());
-    let warning = video.finish_extraction(&|| {
+    let last_report = std::cell::Cell::new(Instant::now());
+    let expected = Workload::of_video(&video.metadata).frames;
+    let report = std::cell::RefCell::new(&mut *on_event);
+    let warning = video.finish_extraction(&|unpacked| {
+        timing.set(Stage::Decoding, unpacked.min(expected), expected);
+        if last_report.get().elapsed() >= Duration::from_millis(250) {
+            last_report.set(Instant::now());
+            (report.borrow_mut())(BatchEvent::Working { timing: Arc::clone(timing), written: 0, total: 0 });
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
@@ -272,10 +306,12 @@ fn process(
         end_frame: total - 1,
         params,
     };
-    let handle = start_export_cancellable(Arc::new(MediaSequence::Video(video)), config, Arc::clone(cancel))?;
+    let handle = start_export_timed(
+        Arc::new(MediaSequence::Video(video)), config, Arc::clone(cancel), Arc::clone(timing),
+    )?;
     let mut written = 0;
     let result = loop {
-        on_event(BatchEvent::Rendering { timing: Arc::clone(&handle.timing), written, total });
+        on_event(BatchEvent::Working { timing: Arc::clone(timing), written, total });
         match handle.progress_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(progress) if progress.is_complete => break progress.error.map_or(Ok(()), Err),
             // Trimming for a loop exports fewer frames than the video has.
@@ -494,7 +530,7 @@ mod tests {
         assert!(jobs[0].exists);
         let run_all = |jobs: &[BatchJob], cancelled| {
             let mut outcomes = Vec::new();
-            run(jobs, &settings, &Arc::new(AtomicBool::new(cancelled)), &mut |index, event| {
+            run(jobs, &settings, &Arc::new(AtomicBool::new(cancelled)), &Timeline::default(), &mut |index, event| {
                 if let BatchEvent::Finished(outcome) = event {
                     outcomes.push((index, outcome));
                 }

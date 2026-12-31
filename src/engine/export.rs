@@ -1,7 +1,7 @@
 //! Batch export worker for saving processed videos and image sequences with retained audio.
 
 use crate::progress::{PhasePlan, Progress, Stage};
-use super::timing::{megapixel_ratio, render_plan};
+use super::timing::{export_phases, render_plan, Workload};
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -184,6 +184,16 @@ pub fn start_export_cancellable(
     config: ExportConfig,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<ExportHandle, String> {
+    start_export_timed(sequence, config, cancel_flag, Arc::new(Progress::new(Vec::new())))
+}
+
+/// Export as the last part of work that `timing` already covers.
+pub(super) fn start_export_timed(
+    sequence: Arc<MediaSequence>,
+    config: ExportConfig,
+    cancel_flag: Arc<AtomicBool>,
+    timing: Arc<Progress>,
+) -> Result<ExportHandle, String> {
     if !config.output_dir.exists() {
         fs::create_dir_all(&config.output_dir)
             .map_err(|e| format!("Failed to create output directory: {}", e))?;
@@ -192,7 +202,7 @@ pub fn start_export_cancellable(
     let cancel_flag_thread = Arc::clone(&cancel_flag);
     let (tx, rx) = crossbeam_channel::unbounded();
 
-    let timing = Arc::new(Progress::new(export_plan(&sequence, &config)));
+    timing.plan_ahead(export_plan(&sequence, &config));
     let worker_timing = Arc::clone(&timing);
     let encoded_frames = config.format.is_video().then(|| Arc::new(AtomicUsize::new(0)));
     let worker_frames = encoded_frames.clone();
@@ -214,23 +224,7 @@ pub fn start_export_cancellable(
 fn export_plan(sequence: &MediaSequence, config: &ExportConfig) -> Vec<PhasePlan> {
     let frames = config.end_frame.saturating_sub(config.start_frame) + 1;
     let mut plan = render_plan(&config.params, sequence, config.start_frame, frames);
-    let pixels = megapixel_ratio(sequence);
-    let write_seconds = match config.format {
-        ExportFormat::PngSequence => 0.0045,
-        ExportFormat::Mp4H264 => 0.0035,
-        ExportFormat::Gif => 0.030,
-        ExportFormat::Mp4H265 => 0.030,
-        _ => 0.015,
-    };
-    plan.push(PhasePlan::new(Stage::Writing, frames, write_seconds * pixels));
-    if config.format.is_video() {
-        let extra = match config.format {
-            ExportFormat::Gif => 0.015 * pixels,
-            ExportFormat::Mp4H265 => 0.006 * pixels,
-            _ => 0.001 * pixels,
-        };
-        plan.push(PhasePlan::new(Stage::Finalizing, 0, 0.090 + frames as f64 * extra));
-    }
+    plan.extend(export_phases(&config.params, config.format, &Workload::of(sequence), frames));
     plan
 }
 

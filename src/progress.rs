@@ -102,6 +102,8 @@ impl From<PhasePlan> for Phase {
 struct Run {
     phases: Vec<Phase>,
     start: Option<Instant>,
+    /// When the first phase began. Before that, the job waits for the worker.
+    first: Option<Instant>,
     active: Option<(usize, Instant)>,
     end: Option<Instant>,
     success: bool,
@@ -110,6 +112,7 @@ struct Run {
 impl Run {
     fn select(&mut self, stage: Stage, now: Instant) -> usize {
         self.start.get_or_insert(now);
+        self.first.get_or_insert(now);
         let index = self
             .phases
             .iter()
@@ -182,6 +185,8 @@ pub struct ProgressSnapshot {
     pub phases: Vec<PhaseProgress>,
     pub elapsed: Duration,
     pub remaining: Option<Duration>,
+    /// Part of `remaining` that is spent between phases.
+    pub overhead: Duration,
     pub finished: bool,
     pub success: bool,
 }
@@ -266,6 +271,23 @@ impl Progress {
         }
     }
 
+    /// The phases as planned so far.
+    pub(crate) fn plan(&self) -> Vec<PhasePlan> {
+        self.0.lock().unwrap().phases.iter().map(|phase| phase.plan).collect()
+    }
+
+    /// Add the phases of work that has just become known, or correct their
+    /// estimates if they were planned earlier.
+    pub fn plan_ahead(&self, plan: Vec<PhasePlan>) {
+        let mut run = self.0.lock().unwrap();
+        for next in plan {
+            match run.phases.iter_mut().find(|phase| phase.plan.stage == next.stage) {
+                Some(phase) => phase.plan = next,
+                None => run.phases.push(next.into()),
+            }
+        }
+    }
+
     pub fn estimate_preview_count(&self, remaining: usize) {
         let mut run = self.0.lock().unwrap();
         for phase in &mut run.phases {
@@ -320,6 +342,8 @@ impl Progress {
             })
             .collect();
         let elapsed = now.duration_since(start);
+        let working = run.first.map_or(Duration::ZERO, |first| now.saturating_duration_since(first));
+        let overhead = if finished { Duration::ZERO } else { preview_dispatch_time(&phases, working) };
         let remaining = if finished {
             run.success.then_some(Duration::ZERO)
         } else {
@@ -327,12 +351,13 @@ impl Progress {
                 .iter()
                 .filter(|p| !p.skipped)
                 .try_fold(Duration::ZERO, |sum, p| p.remaining.map(|time| sum + time))
-                .map(|work| work + preview_dispatch_time(&phases, elapsed))
+                .map(|work| work + overhead)
         };
         Some(ProgressSnapshot {
             phases,
             elapsed,
             remaining,
+            overhead,
             finished,
             success: run.success,
         })
@@ -505,6 +530,23 @@ mod tests {
         assert_eq!(run.phases[0].done, 9);
         assert_eq!(run.phases[0].total, 29);
         assert!(run.remaining.is_some());
+    }
+
+    #[test]
+    fn waiting_for_the_worker_is_not_a_cost_of_every_preview() {
+        let progress = Progress::new(vec![
+            PhasePlan::new(Stage::Rendering, 100, 0.001),
+            PhasePlan::new(Stage::Compressing, 100, 0.001),
+        ]);
+        std::thread::sleep(Duration::from_millis(200));
+        for _ in 0..5 {
+            progress.enter(Stage::Rendering);
+            progress.advance(Stage::Rendering);
+            progress.enter(Stage::Compressing);
+            progress.advance(Stage::Compressing);
+        }
+        // Spread over the frames, the wait would come to 3.8 seconds.
+        assert!(progress.snapshot().unwrap().overhead < Duration::from_secs(1));
     }
 
     #[test]

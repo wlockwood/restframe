@@ -289,14 +289,19 @@ impl VideoSequence {
     /// what the container claimed. Variable-rate clips rarely agree with
     /// ffprobe's count, and an unattended render should not guess.
     ///
-    /// `check` runs while waiting and can stop the wait with a reason. Returns a
-    /// warning when noticeably less was decoded than the container promises.
+    /// `check` gets the number of frames unpacked so far, and can stop the wait
+    /// with a reason. Returns a warning when noticeably less was decoded than the
+    /// container promises.
     pub fn finish_extraction(
         &mut self,
-        check: &dyn Fn() -> Result<(), String>,
+        check: &dyn Fn(usize) -> Result<(), String>,
     ) -> Result<Option<String>, String> {
+        let mut unpacked = 0;
         while !self.extraction_done.load(Ordering::Acquire) {
-            check()?;
+            while self.frame_path(unpacked).exists() {
+                unpacked += 1;
+            }
+            check(unpacked)?;
             thread::sleep(std::time::Duration::from_millis(50));
         }
         if let Some(reason) = self.extraction_error.lock().unwrap().take() {

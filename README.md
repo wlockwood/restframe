@@ -126,6 +126,7 @@ teffy-cli --videos a.mp4 b.mov --output-dir results --format gif
 
 - Results are named `<video>_teffy` and saved beside each video, or in the folder you choose. Image formats get a folder per video. If a folder has `a.mov` and `a.mp4`, the names become `a_mov_teffy` and `a_mp4_teffy`.
 - Videos that already have a result are skipped, so running a batch again retries only what failed. Teffy does not check which settings made a result. Use **Replace existing results** or `--overwrite` after changing them.
+- The progress bar gives each video a width in proportion to its frames. Green lines separate the videos, and orange lines separate the [phases of each](docs/progress-timing.md#progress-bar) by how long they usually take.
 - Folder scans leave out earlier `_teffy` results and do not look in subfolders.
 - Frames are unpacked to the temp folder, one video at a time, and deleted afterwards. Long or 4K videos can need tens of gigabytes. Set the `TMP` environment variable to use another drive (`TMPDIR` on Linux and macOS). On Windows a video fails if less than 2 GB is left.
 - The CLI exits with 1 if any video failed or the batch was cancelled. With `--progress-json`, each line has an `item` with the video's state, and only the last line has `is_complete` set.

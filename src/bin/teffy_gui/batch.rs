@@ -11,9 +11,11 @@ use teffy::engine::batch::{self, BatchEvent, BatchJob, BatchSettings, Outcome};
 use teffy::engine::export::ExportFormat;
 use teffy::engine::options::{CANVASES, SOLVERS};
 use teffy::engine::pipeline::GuiParams;
+use teffy::engine::timeline::Timeline;
 use teffy::progress::Progress;
 use teffy::solver::TrackSolver;
 
+use crate::timeline_bar::{new_bar_id, show_timeline};
 use crate::tips::{Tip, WithTip};
 use crate::app::{export_format_combo, reveal_in_file_manager, show_phase_rows, theme, time_text};
 
@@ -31,6 +33,8 @@ struct Run {
     worker: JoinHandle<()>,
     current: usize,
     timing: Option<Arc<Progress>>,
+    timeline: Arc<Timeline>,
+    bar: egui::Id,
 }
 
 pub struct BatchPanel {
@@ -133,15 +137,17 @@ impl BatchPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         let jobs = self.jobs.clone();
         let stop = Arc::clone(&cancel);
+        let timeline = Arc::new(Timeline::default());
+        let progress = Arc::clone(&timeline);
         let ctx = ctx.clone();
         let worker = std::thread::spawn(move || {
             teffy::priority::lower_current_thread_priority();
-            batch::run(&jobs, &settings, &stop, &mut |index, event| {
+            batch::run(&jobs, &settings, &stop, &progress, &mut |index, event| {
                 let _ = sender.send((index, event));
                 ctx.request_repaint();
             });
         });
-        self.run = Some(Run { events, cancel, worker, current: 0, timing: None });
+        self.run = Some(Run { events, cancel, worker, current: 0, timing: None, timeline, bar: new_bar_id() });
     }
 
     /// Take in what the worker has reported since the last frame.
@@ -152,13 +158,9 @@ impl BatchPanel {
                 Ok((index, event)) => {
                     run.current = index;
                     self.rows[index] = match event {
-                        BatchEvent::Preparing => {
-                            run.timing = None;
-                            Row::Preparing
-                        }
-                        BatchEvent::Rendering { timing, .. } => {
+                        BatchEvent::Working { timing, total, .. } => {
                             run.timing = Some(timing);
-                            Row::Rendering
+                            if total == 0 { Row::Preparing } else { Row::Rendering }
                         }
                         BatchEvent::Finished(outcome) => {
                             run.timing = None;
@@ -197,12 +199,7 @@ impl BatchPanel {
         if let Some(run) = &self.run {
             let cancelling = run.cancel.load(Ordering::Relaxed);
             let name = self.jobs.get(run.current).map_or(String::new(), |job| file_name(&job.input));
-            let snapshot = run.timing.as_ref().and_then(|timing| timing.snapshot());
-            let share = snapshot.as_ref().and_then(|run| {
-                let eta = run.remaining?.as_secs_f64();
-                let elapsed = run.elapsed.as_secs_f64();
-                Some(elapsed / (elapsed + eta).max(0.001))
-            }).unwrap_or(0.0);
+            let view = run.timeline.view();
             ui.horizontal_wrapped(|ui| {
                 let title = if cancelling {
                     "Cancelling batch".to_string()
@@ -211,13 +208,21 @@ impl BatchPanel {
                 };
                 ui.label(egui::RichText::new(title).strong());
                 ui.label(name);
-                if let Some(eta) = snapshot.and_then(|run| run.remaining).filter(|_| !cancelling) {
-                    ui.label(egui::RichText::new(format!("ETA {} for this video", time_text(eta))).monospace());
+                if let Some(view) = &view {
+                    let mut text = format!("{:.0}%", (view.position * 100.0).floor());
+                    if !cancelling {
+                        text += &format!(" · ETA {}", time_text(view.remaining));
+                    }
+                    ui.label(egui::RichText::new(text).monospace());
                 }
             });
-            let fraction = (finished as f64 + share.min(0.99)) / total.max(1) as f64;
-            ui.add(egui::ProgressBar::new(fraction as f32).show_percentage())
-                .tip("Share of the batch, counting every video equally.");
+            if let Some(view) = &view {
+                show_timeline(ui, run.bar, view, |job| self.jobs.get(job).map(|job| file_name(&job.input)));
+            } else {
+                ui.label(egui::RichText::new("Measuring the videos").color(theme::INK_MID));
+            }
+            // Frames are unpacked and counted without an event for each.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         } else if finished > 0 {
             let failed = self.count(|outcome| matches!(outcome, Outcome::Failed(_)));
             let mut parts = vec![format!("{} saved", self.count(|outcome| matches!(outcome, Outcome::Done { .. })))];

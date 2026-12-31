@@ -122,6 +122,11 @@ path = "examples/analyze_video.rs"
 required-features = ["gui"]
 
 [[example]]
+name = "batch_timing"
+path = "examples/batch_timing.rs"
+required-features = ["cli"]
+
+[[example]]
 name = "tracker_path_pipe"
 path = "examples/tracker_path_pipe.rs"
 required-features = ["cli"]

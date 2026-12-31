@@ -8,10 +8,14 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+use crossbeam_channel::RecvTimeoutError;
 
 use teffy::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
+use teffy::engine::timeline::Timeline;
 use teffy::engine::export::{
-    save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat,
+    save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat, ExportProgress,
 };
 use teffy::engine::pipeline::{
     ensure_pipeline_panorama, FrameBuffer, GuiParams, PipelineScratch,
@@ -536,31 +540,39 @@ fn emit_progress(
     is_complete: bool,
     error: Option<&str>,
 ) {
+    let share = if total > 0 { current as f64 / total as f64 } else { 0.0 };
+    emit_share(json_mode, share, current, total, fps, status, is_complete, error);
+}
+
+/// [`emit_progress`], for work that is more than its frames.
+#[allow(clippy::too_many_arguments)]
+fn emit_share(
+    json_mode: bool,
+    share: f64,
+    current: usize,
+    total: usize,
+    fps: f32,
+    status: &str,
+    is_complete: bool,
+    error: Option<&str>,
+) {
     if json_mode {
-        let frac = if total > 0 {
-            current as f64 / total as f64
-        } else {
-            0.0
-        };
         let err_json = match error {
             Some(e) => json_string(e),
             None => "null".to_string(),
         };
         println!(
             r#"{{"progress":{:.4},"current":{},"total":{},"fps":{:.2},"status":"{}","is_complete":{},"error":{}}}"#,
-            frac, current, total, fps, status, is_complete, err_json
+            share, current, total, fps, status, is_complete, err_json
         );
     } else if let Some(err) = error {
         eprintln!("[ERROR] {}", err);
     } else if is_complete {
         println!("[COMPLETE] Finished processing {}/{} frames ({:.1} fps)", current, total, fps);
     } else {
-        let pct = if total > 0 {
-            (current as f32 / total as f32 * 100.0) as usize
-        } else {
-            0
-        };
-        print!("\r[PROGRESS {:3}%] {}/{} frames ({:.1} fps) - {}    ", pct, current, total, fps, status);
+        let pct = (share * 100.0) as usize;
+        let line = format!("[PROGRESS {pct:3}%] {current}/{total} frames ({fps:.1} fps) - {status}");
+        print!("\r{line:<78}");
         let _ = io::stdout().flush();
     }
 }
@@ -721,7 +733,9 @@ fn run_batch(args: &CliArgs, cancel: &Arc<AtomicBool>) -> i32 {
     let count = jobs.len();
     let (mut done, mut skipped, mut failed, mut cancelled) = (0, 0, 0, 0);
     let mut shown = String::new();
-    batch::run(&jobs, &settings, cancel, &mut |index, event| {
+    let mut announced = None;
+    let timeline = Timeline::default();
+    batch::run(&jobs, &settings, cancel, &timeline, &mut |index, event| {
         let job = &jobs[index];
         let item_with = |state: &str, warning: Option<&str>| Some(format!(
             r#"{{"index":{},"count":{count},"state":"{state}","input":{},"output":{},"warning":{}}}"#,
@@ -729,23 +743,24 @@ fn run_batch(args: &CliArgs, cancel: &Arc<AtomicBool>) -> i32 {
             warning.map_or("null".into(), json_string),
         ));
         let item = |state: &str| item_with(state, None);
-        let base = index as f64 / count as f64;
+        let view = timeline.view();
+        let position = view.as_ref().map_or(0.0, |view| view.position);
         let label = format!("[{}/{count}]", index + 1);
         match event {
-            BatchEvent::Preparing => {
+            BatchEvent::Working { .. } if announced != Some(index) => {
+                announced = Some(index);
                 shown.clear();
                 if json {
-                    emit_batch_json(base, 0, 0, "Preparing", item("preparing"), None);
+                    emit_batch_json(position, 0, 0, "Preparing", item("preparing"), None);
                 } else {
                     println!("{label} {}", job.input.display());
                 }
             }
-            BatchEvent::Rendering { timing, written, total } => {
+            BatchEvent::Working { timing, written, total } => {
                 let run = timing.snapshot();
                 let phase = run.as_ref().and_then(|run| run.phases.iter().find(|phase| phase.active));
                 let status = phase.map_or("Rendering", |phase| phase.stage.label());
-                let share = written as f64 / total.max(1) as f64;
-                let line = match phase.filter(|phase| written == 0 && phase.total > 0) {
+                let mut line = match phase.filter(|phase| written == 0 && phase.total > 0) {
                     Some(phase) => format!("{status} {}/{}", phase.done, phase.total),
                     None => format!("{status} {written}/{total} frames"),
                 };
@@ -753,13 +768,17 @@ fn run_batch(args: &CliArgs, cancel: &Arc<AtomicBool>) -> i32 {
                 if line == shown {
                     return;
                 }
+                shown.clone_from(&line);
                 if json {
-                    emit_batch_json(base + share / count as f64, written, total, status, item("rendering"), None);
+                    emit_batch_json(position, written, total, status, item(if total == 0 { "preparing" } else { "rendering" }), None);
                 } else {
-                    print!("\r{line:<60}");
+                    if let Some(view) = &view {
+                        let left = view.remaining.as_secs();
+                        line += &format!(" · batch {:.0}%, {}:{:02} left", (position * 100.0).floor(), left / 60, left % 60);
+                    }
+                    print!("\r{line:<78}");
                     let _ = io::stdout().flush();
                 }
-                shown = line;
             }
             BatchEvent::Finished(outcome) => {
                 let mut warned = None;
@@ -784,7 +803,7 @@ fn run_batch(args: &CliArgs, cancel: &Arc<AtomicBool>) -> i32 {
                     }
                 };
                 if json {
-                    emit_batch_json((index + 1) as f64 / count as f64, 0, 0, state, item_with(state, warned.as_deref()), error.as_deref());
+                    emit_batch_json(position, 0, 0, state, item_with(state, warned.as_deref()), error.as_deref());
                 } else {
                     if !shown.is_empty() {
                         println!();
@@ -931,38 +950,42 @@ fn run() -> i32 {
                 }
             };
 
+            let timeline = Timeline::follow(&handle.timing);
+            let mut progress = ExportProgress { current: 0, total: total_frames, fps: 0.0, is_complete: false, error: None };
+            let mut shown = None;
             loop {
-                let Ok(progress) = handle.progress_rx.recv() else {
-                    handle.wait();
-                    emit_progress(args.progress_json, 0, total_frames, 0.0, "Failed", true, Some("Export worker stopped unexpectedly"));
-                    return 1;
-                };
+                match handle.progress_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(update) => progress = update,
+                    // Tracking takes a while before the first frame is written.
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        handle.wait();
+                        emit_progress(args.progress_json, 0, total_frames, 0.0, "Failed", true, Some("Export worker stopped unexpectedly"));
+                        return 1;
+                    }
+                }
+                let ExportProgress { current, total, fps, .. } = progress;
                 if let Some(err) = &progress.error {
-                    emit_progress(
-                        args.progress_json,
-                        progress.current,
-                        progress.total,
-                        progress.fps,
-                        "Error",
-                        true,
-                        Some(err),
-                    );
+                    emit_progress(args.progress_json, current, total, fps, "Error", true, Some(err));
                     handle.wait();
                     return 1;
                 }
-
-                emit_progress(
-                    args.progress_json,
-                    progress.current,
-                    progress.total,
-                    progress.fps,
-                    if progress.is_complete { "Complete" } else { "Rendering" },
-                    progress.is_complete,
-                    None,
-                );
-
                 if progress.is_complete {
+                    emit_progress(args.progress_json, current, total, fps, "Complete", true, None);
                     break;
+                }
+                let (position, left) = timeline.view().map_or((0.0, 0), |view| (view.position, view.remaining.as_secs()));
+                let phase = handle.timing.snapshot()
+                    .and_then(|run| run.phases.iter().find(|phase| phase.active).map(|phase| phase.stage.label()))
+                    .unwrap_or("Rendering");
+                if shown != Some((position, current, phase)) {
+                    shown = Some((position, current, phase));
+                    let status = if args.progress_json {
+                        phase.into()
+                    } else {
+                        format!("{phase}, {}:{:02} left", left / 60, left % 60)
+                    };
+                    emit_share(args.progress_json, position, current, total, fps, &status, false, None);
                 }
             }
             handle.wait();

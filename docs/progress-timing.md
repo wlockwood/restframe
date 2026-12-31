@@ -4,6 +4,58 @@ Teffy shows phase progress and total wall time in the Preview and Pre-render pan
 
 The export status strip remains visible when you return to the settings sidebar. For video, the frame count comes from FFmpeg output, and the estimate also accounts for queued frames and closing the container.
 
+## Progress bar
+
+Batches, single exports, Pre-render and Preview use the same bar (`engine::timeline`). It is laid out before the work starts:
+
+- Each video gets a width in proportion to its frames. Thick green lines separate the videos.
+- Each video is divided by the share of time its phases usually take. Thin orange lines separate the phases, and are left out where they would be too close to tell apart.
+- Only completed work moves the bar, so it never moves back. A phase that takes longer than usual moves it more slowly.
+- In a batch, the videos still waiting are divided again after each video, by what the phases really took.
+- A single job has no green lines. Phases that turn out not to be needed, such as tracking that is already cached, count as finished.
+- The time left is a separate estimate. It corrects the usual times with the finished videos and the pace of the current one.
+
+Rest the mouse on the bar, or on a phase in the list above it, to read what that phase does.
+
+Because width follows frames, a batch bar moves more slowly through high-resolution videos.
+
+### Benchmark
+
+The usual times in `engine::timing` come from six videos, processed one at a time on the computer described below, with an RTX 4070 Ti for the ML runs:
+
+| Source | Frames | Canvas |
+| --- | ---: | ---: |
+| 1080 × 1920 | 1072 | 1286 × 3392 |
+| 1080 × 1440 | 361 | 1814 × 3432 |
+| 1080 × 1920 | 412 | 1742 × 4324 |
+| 1080 × 720 | 159 | 3000 × 768 |
+| 368 × 656 | 1332 | 772 × 748 |
+| 720 × 1280 (fireworks) | 442 | 1328 × 2098 |
+
+ML tracking and masking to H.264, and KLT with the medoid to GIF, ran on all six. DIS with First view to H.265, SIFT with the motion mask to ProRes, and Affine LK with the medoid to PNG ran on four. Share of the total time over all six videos:
+
+| Phase | ML to H.264 | KLT to GIF |
+| --- | ---: | ---: |
+| Decode source video | 5% | 2% |
+| Track camera | 10% | 4% |
+| Match revisits | 20% | 3% |
+| Optimize camera path | 11% | 3% |
+| Build panorama | 27% | 5% |
+| Render and write frames | 26% | 29% |
+| Finalize export | 1% | 54% |
+
+Matching revisits depends most on the picture. It took 6 to 50 ms per frame with the ML solver. JPEG and TIFF sequences were not measured.
+
+With the resulting estimates, the ML batch was run again. The bar never moved back in 527 samples, its largest step in half a second was 0.9%, and it stood still for at most 2 seconds. The first estimate was 256 s and the batch took 269 s. This is the same footage the estimates came from, so expect larger errors on other videos. GIF estimates are less certain: a batch of two took 52 s against a first estimate of 79 s.
+
+To measure other videos or settings:
+
+```sh
+cargo run --release --example batch_timing -- <output folder> ml-ba ml mp4 a.mp4 b.mp4
+```
+
+## Previews and single exports
+
 The reference run used a Ryzen 9 9950X on Windows. It pre-rendered 24 frames from a 36-frame 960 × 540 procedural clip and a 60-frame 720 × 1280 portrait excerpt of the local fireworks footage. Each solve used the entire excerpt for tracking, and the exported range contained 24 frames. The reference excerpt began at 0 seconds. A second excerpt beginning at 7 seconds was used to check the calibrated estimates.
 
 Reference measurements included:

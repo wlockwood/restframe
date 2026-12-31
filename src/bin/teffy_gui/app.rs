@@ -194,56 +194,73 @@ pub(crate) fn show_phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnap
         .default_open(true)
         .show(ui, |ui| {
             for phase in &run.phases {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(phase.stage.label()).small());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let status = if phase.skipped {
-                            "Skipped".into()
-                        } else if phase.complete {
-                            time_text(phase.elapsed)
-                        } else if run.finished {
-                            format!("{} elapsed", time_text(phase.elapsed))
-                        } else {
-                            let eta = phase.remaining.map(time_text).unwrap_or_else(|| "estimating".into());
-                            format!("{} · ETA {eta}", time_text(phase.elapsed))
-                        };
-                        ui.label(egui::RichText::new(status).small().color(theme::INK_MID));
-                    });
-                });
-                if !phase.skipped && phase.total > 0 {
-                    let ratio = phase.done as f32 / phase.total as f32;
-                    ui.add(egui::ProgressBar::new(ratio.clamp(0.0, 1.0))
-                        .desired_height(10.0)
-                        .text(format!("{} / {}", phase.done, phase.total)));
-                } else if phase.active {
-                    ui.spinner();
-                }
+                ui.scope(|ui| {
+                    // Selectable text would keep the tooltip from showing.
+                    ui.style_mut().interaction.selectable_labels = false;
+                    show_phase_row(ui, phase, run.finished);
+                }).response.tip(crate::tips::stage_text(phase.stage));
             }
         })
         .header_response
         .tip("The steps of the current job and how long each takes. Click to show or hide them.");
 }
 
-fn show_phase_progress(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
+fn show_phase_row(ui: &mut egui::Ui, phase: &PhaseProgress, finished: bool) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(phase.stage.label()).small());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let status = if phase.skipped {
+                "Skipped".into()
+            } else if phase.complete {
+                time_text(phase.elapsed)
+            } else if finished {
+                format!("{} elapsed", time_text(phase.elapsed))
+            } else {
+                let eta = phase.remaining.map(time_text).unwrap_or_else(|| "estimating".into());
+                format!("{} · ETA {eta}", time_text(phase.elapsed))
+            };
+            ui.label(egui::RichText::new(status).small().color(theme::INK_MID));
+        });
+    });
+    if !phase.skipped && phase.total > 0 {
+        let ratio = phase.done as f32 / phase.total as f32;
+        ui.add(egui::ProgressBar::new(ratio.clamp(0.0, 1.0))
+            .desired_height(10.0)
+            .text(format!("{} / {}", phase.done, phase.total)));
+    } else if phase.active {
+        ui.spinner();
+    }
+}
+
+fn show_phase_progress(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot, job: &TrackedJob) {
     show_phase_rows(ui, title, run);
     ui.separator();
+    let view = job.timeline.view();
     let status = if run.finished {
         if run.success { "Complete".into() } else { "Stopped".into() }
     } else {
-        match run.remaining {
-            Some(eta) => format!("ETA {}", time_text(eta)),
-            None => "ETA estimating".into(),
-        }
+        view.as_ref().map_or_else(|| "ETA estimating".into(), |view| format!("ETA {}", time_text(view.remaining)))
     };
     ui.label(egui::RichText::new(format!("Total {} elapsed · {status}", time_text(run.elapsed))).strong());
-    if let Some(eta) = run.remaining {
-        let fraction = if run.finished {
-            1.0
-        } else {
-            (run.elapsed.as_secs_f64() / (run.elapsed + eta).as_secs_f64().max(0.001)) as f32
-        };
-        ui.add(egui::ProgressBar::new(fraction).desired_height(8.0))
-            .tip("Estimated fraction of total work time.");
+    if let Some(view) = &view {
+        job.show_bar(ui, view);
+    }
+}
+
+/// A run and the bar that follows it.
+struct TrackedJob {
+    timing: Arc<Progress>,
+    timeline: Timeline,
+    bar: egui::Id,
+}
+
+impl TrackedJob {
+    fn new(timing: &Arc<Progress>) -> Self {
+        Self { timing: Arc::clone(timing), timeline: Timeline::follow(timing), bar: new_bar_id() }
+    }
+
+    fn show_bar(&self, ui: &mut egui::Ui, view: &TimelineView) {
+        show_timeline(ui, self.bar, view, |_| None);
     }
 }
 
@@ -257,8 +274,10 @@ fn format_fps(fps: f32) -> String {
 
 use teffy::engine::options::*;
 use teffy::panogif::{CanvasMode, Diagnostic, LiveCompositeMode};
-use teffy::progress::{PhasePlan, Progress, ProgressSnapshot, Stage};
-use teffy::engine::timing::{megapixel_ratio, preview_compression_plan, render_plan};
+use teffy::progress::{PhasePlan, PhaseProgress, Progress, ProgressSnapshot, Stage};
+use teffy::engine::timeline::{Timeline, TimelineView};
+use teffy::engine::timing::{megapixel_ratio, preview_compression_plan, render_plan, unpack_seconds};
+use crate::timeline_bar::{new_bar_id, show_timeline};
 use teffy::solver::TrackSolver;
 
 /// A labeled menu. `explain` gives the tooltip of each option.
@@ -894,7 +913,7 @@ struct ExportRun {
     filename: String,
     folder: PathBuf,
     total: usize,
-    timing: Arc<Progress>,
+    progress: TrackedJob,
 }
 
 pub struct TeffyGuiApp {
@@ -966,6 +985,8 @@ pub struct TeffyGuiApp {
     render_rx: Receiver<RenderResponse>,
     progress: Option<Arc<Progress>>,
     pre_render_progress: Option<Arc<Progress>>,
+    /// The bar for whichever of those two is on show.
+    shown_job: Option<TrackedJob>,
     active_render: Option<(RenderTarget, bool)>,
     preview_cache: PreviewCache,
     preview_cache_params: GuiParams,
@@ -1102,6 +1123,7 @@ impl TeffyGuiApp {
             render_rx: resp_rx,
             progress: None,
             pre_render_progress: None,
+            shown_job: None,
             active_render: None,
             preview_cache: PreviewCache::default(),
             preview_cache_params: default_params,
@@ -1367,7 +1389,7 @@ impl TeffyGuiApp {
                         match start_export(Arc::clone(seq), config) {
                             Ok(handle) => {
                                 self.export_run = Some(ExportRun {
-                                    filename, folder, total, timing: Arc::clone(&handle.timing),
+                                    filename, folder, total, progress: TrackedJob::new(&handle.timing),
                                 });
                                 self.export_handle = Some(handle);
                                 self.export_progress = None;
@@ -1408,7 +1430,7 @@ impl TeffyGuiApp {
         let Some(job) = &self.export_run else {
             return;
         };
-        let Some(run) = job.timing.snapshot() else {
+        let Some((run, view)) = job.progress.timing.snapshot().zip(job.progress.timeline.view()) else {
             return;
         };
         let written = status.map_or(0, |status| status.current);
@@ -1439,26 +1461,16 @@ impl TeffyGuiApp {
                 };
                 ui.label(frames);
             }
-            let remaining = run.remaining.map(time_text).unwrap_or_else(|| "estimating".into());
             let elapsed = time_text(run.elapsed);
             let time = if running && !cancelling {
-                format!("{elapsed} elapsed · ETA {remaining}")
+                format!("{:.0}% · {elapsed} elapsed · ETA {}", (view.position * 100.0).floor(), time_text(view.remaining))
             } else {
                 format!("{elapsed} elapsed")
             };
             ui.label(egui::RichText::new(time).monospace());
         });
         if running || complete {
-            let fraction = if complete {
-                1.0
-            } else if let Some(eta) = run.remaining {
-                (run.elapsed.as_secs_f64() / (run.elapsed + eta).as_secs_f64().max(0.001)) as f32
-            } else {
-                written as f32 / total.max(1) as f32
-            };
-            let fraction = if running { fraction.clamp(0.0, 0.99) } else { fraction };
-            ui.add(egui::ProgressBar::new(fraction).show_percentage())
-                .tip("Estimated overall export progress, including tracking and finalizing.");
+            job.progress.show_bar(ui, &view);
         }
         if show_phases {
             show_phase_rows(ui, "Export phases", &run);
@@ -2746,7 +2758,7 @@ impl TeffyGuiApp {
                                 if let Some((decoded, total, false)) = sequence.extraction_status() {
                                     let remaining = total.saturating_sub(decoded);
                                     let pixels = megapixel_ratio(sequence);
-                                    plan.insert(0, PhasePlan::new(Stage::Decoding, remaining, 0.006 * pixels));
+                                    plan.insert(0, PhasePlan::new(Stage::Decoding, remaining, unpack_seconds(pixels)));
                                     self.decode_wait = Some((decoded, Instant::now()));
                                 }
                                 plan.push(preview_compression_plan(&self.params, frames));
@@ -2890,8 +2902,11 @@ impl TeffyGuiApp {
                     }
                     return;
                 }
-                let timing = self.pre_render_progress.as_ref().or(self.progress.as_ref())
-                    .and_then(|progress| progress.snapshot());
+                let current = self.pre_render_progress.as_ref().or(self.progress.as_ref());
+                if !matches!((&self.shown_job, current), (Some(job), Some(progress)) if Arc::ptr_eq(&job.timing, progress)) {
+                    self.shown_job = current.map(TrackedJob::new);
+                }
+                let timing = current.and_then(|progress| progress.snapshot());
                 if let Some(run) = timing.filter(|run| self.pre_render_progress.is_some()
                     || (run.phases.len() > 1 && run.elapsed.as_millis() >= 250))
                 {
@@ -2902,7 +2917,9 @@ impl TeffyGuiApp {
                     } else {
                         "Preview progress"
                     };
-                    show_phase_progress(ui, title, &run);
+                    if let Some(job) = &self.shown_job {
+                        show_phase_progress(ui, title, &run, job);
+                    }
                     ui.add_space(8.0);
                 }
                 let cost_line = self.cost_summary();
@@ -3751,6 +3768,68 @@ mod tests {
         hover.app.batch.add(std::slice::from_ref(&folder));
         hover.check("Batch");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Rest the mouse on each phase of a job and read what comes up.
+    #[cfg(debug_assertions)]
+    fn check_phase_tooltips(place: &str, stages: &[Stage], start: impl Fn(&mut TeffyGuiApp, Arc<Progress>)) {
+        let mut hover = Hover::new();
+        let progress = Arc::new(Progress::new(stages.iter().map(|&stage| PhasePlan::new(stage, 100, 0.01)).collect()));
+        progress.set(stages[0], 40, 100);
+        start(&mut hover.app, progress);
+        // Selectable text is a widget of its own, and must not hide the tooltip.
+        let text_in = |output: &egui::FullOutput| -> Vec<(String, egui::Rect)> {
+            output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        hover.frame(vec![]);
+        let shown = text_in(&hover.frame(vec![]));
+        let mut read = |at: egui::Pos2| {
+            hover.frame(vec![egui::Event::PointerMoved(egui::pos2(-50.0, -50.0))]);
+            hover.frame(vec![egui::Event::PointerMoved(at)]);
+            hover.frame(vec![]);
+            text_in(&hover.frame(vec![])).into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        for &stage in stages {
+            let expected = crate::tips::stage_text(stage);
+            let name = shown.iter().find(|(text, _)| text == stage.label())
+                .unwrap_or_else(|| panic!("{place}: no row for {stage:?} in {shown:?}")).1;
+            let line = shown.iter().filter(|(text, rect)| text.contains("ETA") && (rect.center().y - name.center().y).abs() < 6.0)
+                .map(|(_, rect)| *rect).next().unwrap_or_else(|| panic!("{place}: no time for {stage:?}"));
+            let spots = [
+                ("name", name.center()),
+                ("time", line.center()),
+                ("gap", egui::pos2((name.right() + line.left()) / 2.0, name.center().y)),
+                ("bar", egui::pos2(name.center().x, name.bottom() + 9.0)),
+            ];
+            for (spot, at) in spots {
+                let found = read(at);
+                assert!(found.iter().any(|text| text == expected), "{place}: the {spot} of {stage:?} shows {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn every_phase_of_a_single_video_is_explained() {
+        let setup = [
+            Stage::Decoding, Stage::Reading, Stage::Tracking, Stage::Revisits, Stage::Optimizing,
+            Stage::Exposure, Stage::Panorama, Stage::Subject,
+        ];
+        let preview = [&setup[..], &[Stage::Rendering, Stage::Compressing]].concat();
+        check_phase_tooltips("Preview", &preview, |app, progress| app.progress = Some(progress));
+        check_phase_tooltips("Pre-render", &preview, |app, progress| app.pre_render_progress = Some(progress));
+        let export = [&setup[..], &[Stage::Looping, Stage::Rendering, Stage::Writing, Stage::Finalizing]].concat();
+        check_phase_tooltips("Export", &export, |app, progress| {
+            app.show_export_panel = true;
+            app.export_progress = Some(ExportProgress { current: 0, total: 100, fps: 0.0, is_complete: false, error: None });
+            app.export_run = Some(ExportRun {
+                filename: "clip.mp4".into(), folder: PathBuf::new(), total: 100, progress: TrackedJob::new(&progress),
+            });
+        });
     }
 
     #[test]
