@@ -14,6 +14,10 @@ pub struct PanoOptions {
     pub diagnostic: Diagnostic,
     pub mesh: bool,
     pub polish: bool,
+    /// Show only the part of the canvas the subject passes through.
+    pub crop_subject: bool,
+    /// Space around the subject when cropping, as a multiple of its size.
+    pub crop_room: f32,
 }
 
 impl Default for PanoOptions {
@@ -27,6 +31,8 @@ impl Default for PanoOptions {
             diagnostic: Diagnostic::None,
             mesh: false,
             polish: false,
+            crop_subject: false,
+            crop_room: 0.25,
         }
     }
 }

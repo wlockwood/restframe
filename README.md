@@ -92,12 +92,15 @@ The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ON
 | Projection | Auto uses a cylinder for rotation sweeps over 45° and follows the dominant pan direction. Affine LK and homography fallback use a plane. |
 | Canvas | The default is the ML mask when [MODNet and ONNX Runtime](#ml-models-and-gpu) are installed, and Medoid otherwise. With Affine LK, the CLI always defaults to First view. First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
 | Whole panorama from the start | Shows the finished canvas on every frame and plays the current frame over it. Off by default, so the canvas is revealed as the camera moves. In the CLI, pass `--full-canvas`. |
+| Crop to the subject | Shows only the part of the canvas the subject passes through. The crop covers the whole shot and does not move. Off by default. **Breathing room** sets the space on each side as a percentage of the subject's size in one frame, so it means the same at any resolution. Lower is tighter. The default is 25%. In the CLI, pass `--crop-to-subject` or `--crop-room 40`. |
 | Live frame | Full box preserves the frame. Feathered box softens its edges. Subject cutout and Subject + viewfinder work best with a clean plate. |
 | Overlay | Tracks shows accepted points in green and rejected points in red. Matte shows subject opacity. Seam difference amplifies misalignment and exposure changes. Overlays also appear in exports. |
 | Refine alignment | Optional translation refinement against the revealed background, capped at two pixels per axis. |
 | Correct parallax | Experimental 16 × 9 mesh for small local shifts. Strong depth changes and occlusions can still leave seams. |
 
 Camera analysis uses the entire shot, including frames outside the export range. Unsupported poses leave the accumulated background visible. Split unrelated shots before processing. The canvas has a 2 GiB limit. Clean plates sample up to 31 evenly spaced frames within a separate 192 MiB source cache. Every reachable frame contributes to reveal timing. If the background is never visible, a real observed color remains.
+
+The subject is whatever moves against the still scene, which works for people, animals, vehicles or fireworks. If MODNet is installed, its people mask is also used, and it finds a person who holds still. If several things move, the crop keeps the largest areas of movement. If nothing stands out, Teffy says so and shows the whole canvas.
 
 ### CLI example
 

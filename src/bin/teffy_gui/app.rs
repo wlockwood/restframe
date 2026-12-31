@@ -11,7 +11,7 @@ use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use rayon::prelude::*;
 
 use teffy::engine::export::{start_export, ExportConfig, ExportFormat, ExportHandle, ExportProgress};
-use teffy::engine::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, PanogifStats, PipelineScratch};
+use teffy::engine::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, PanogifStats, PipelineScratch, SubjectCrop};
 use teffy::tracking::TrackModel;
 use teffy::engine::sequence::{ImageSequence, MediaSequence};
 use teffy::engine::video::VideoSequence;
@@ -330,6 +330,18 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
         });
         ui.checkbox(&mut params.pano.full_canvas, "Show the whole panorama from the start")
             .on_hover_text("Show the finished panorama from the first frame. When off, it fills in as the camera moves.");
+        ui.checkbox(&mut params.pano.crop_subject, "Crop to the subject")
+            .on_hover_text("Trim the panorama to the area the moving subject passes through. The crop stays put for the whole clip.");
+        if params.pano.crop_subject {
+            ui.horizontal(|ui| {
+                let tip = "How much space to leave around the subject, compared with its size. Lower is tighter.";
+                ui.add_sized([82.0, 20.0], egui::Label::new("Breathing room")).on_hover_text(tip);
+                let mut percent = params.pano.crop_room * 100.0;
+                if ui.add(egui::Slider::new(&mut percent, 0.0..=300.0).step_by(5.0).suffix("%")).on_hover_text(tip).changed() {
+                    params.pano.crop_room = percent / 100.0;
+                }
+            });
+        }
         ui.checkbox(&mut params.pano.polish, "Refine alignment against the canvas")
             .on_hover_text("Correct small seams by matching each frame to the revealed background. Limits adjustments to two pixels.");
         ui.checkbox(&mut params.panogif_exposure, "Match exposure across the canvas");
@@ -1152,6 +1164,8 @@ impl TeffyGuiApp {
             if let Some(seq) = &self.sequence {
                 if self.params.panogif {
                     let label = match self.panogif_stats {
+                        Some(PanogifStats { crop: SubjectCrop::Cropped { w, h }, .. }) =>
+                            format!("Progressive panorama, cropped to the subject — {w} × {h} px"),
                         Some(stats) => format!(
                             "Progressive panorama canvas — {} × {} px",
                             stats.canvas_w, stats.canvas_h
@@ -2757,6 +2771,16 @@ impl TeffyGuiApp {
                                         .strong()
                                 )
                                 .on_hover_text("Total pixel width and height of the accumulated global panorama canvas");
+
+                                match stats.crop {
+                                    SubjectCrop::Off => {}
+                                    SubjectCrop::Cropped { w, h } => {
+                                        ui.label(format!("Cropped to {w} × {h} px")).on_hover_text("The size of the part that is shown and exported.");
+                                    }
+                                    SubjectCrop::NotFound => {
+                                        ui.colored_label(theme::WARN, "No subject stood out from the scene. Showing the whole panorama.");
+                                    }
+                                }
 
                                 let mb = stats.memory_bytes as f64 / (1024.0 * 1024.0);
                                 ui.label(format!("Memory Usage: {:.1} MB / 2,048 MB (2 GB ceiling)", mb))

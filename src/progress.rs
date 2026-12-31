@@ -12,6 +12,7 @@ pub enum Stage {
     Optimizing,
     Exposure,
     Panorama,
+    Subject,
     Rendering,
     Compressing,
     Writing,
@@ -28,6 +29,7 @@ impl Stage {
             Self::Optimizing => "Optimize camera path",
             Self::Exposure => "Match exposure",
             Self::Panorama => "Build panorama",
+            Self::Subject => "Find subject",
             Self::Rendering => "Render frames",
             Self::Compressing => "Compress previews",
             Self::Writing => "Write frames",
@@ -45,6 +47,7 @@ impl Stage {
                 | Self::Optimizing
                 | Self::Exposure
                 | Self::Panorama
+                | Self::Subject
         )
     }
 }

@@ -134,6 +134,9 @@ fn print_help() {
     println!("                             Default: ml if MODNet and ONNX Runtime are installed, or else medoid.");
     println!("                             With affine-lk the default is always first-writer");
     println!("    --full-canvas            Show the whole panorama from the first frame instead of revealing it");
+    println!("    --crop-to-subject        Show only the part of the panorama the subject passes through");
+    println!("    --crop-room <PERCENT>    Space around the subject, as a percentage of its size (default: 25).");
+    println!("                             Lower is tighter. Turns on --crop-to-subject");
     println!("    --live-mode <MODE>       box (default), feathered, subject, viewfinder");
     println!("    --diagnostic <VIEW>      none (default), tracks, matte, seam");
     println!("    --polish-to-canvas       Refine each frame against the revealed panorama");
@@ -293,6 +296,15 @@ fn parse_args() -> Result<CliArgs, String> {
             "--polish-to-canvas" => args.pano.polish = true,
             "--mesh" => args.pano.mesh = true,
             "--full-canvas" => args.pano.full_canvas = true,
+            "--crop-to-subject" => args.pano.crop_subject = true,
+            "--crop-room" => {
+                i += 1;
+                let percent = raw_args.get(i).and_then(|v| v.trim_end_matches('%').parse::<f32>().ok())
+                    .filter(|p| (0.0..=1000.0).contains(p))
+                    .ok_or("--crop-room requires a percentage from 0 to 1000")?;
+                args.pano.crop_subject = true;
+                args.pano.crop_room = percent / 100.0;
+            }
             "--track-solver" | "--projection" | "--canvas-mode" | "--live-mode"
             | "--diagnostic" | "--ml-models-dir" => {
                 i += 1;

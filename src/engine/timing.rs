@@ -69,6 +69,10 @@ pub fn render_plan(
             background_frames,
             background_seconds * pixels,
         ));
+        if projected && params.pano.crop_subject {
+            let samples = source_frames.min(crate::panogif::SUBJECT_SAMPLES);
+            plan.push(PhasePlan::new(Stage::Subject, samples, 0.010 * pixels));
+        }
         if projected {
             render_seconds = 0.0025;
         }

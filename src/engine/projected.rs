@@ -1,12 +1,13 @@
 //! Cached whole-shot tracking and rendering for Panogif.
 use super::pipeline::{
-    FrameBuffer, FrameSource, GuiParams, PanogifStats, PipelineScratch, TrackFrame,
+    FrameBuffer, FrameSource, GuiParams, PanogifStats, PipelineScratch, SubjectCrop, TrackFrame,
 };
 use crate::math::Mat3;
 use crate::panogif::{
     CanvasMode, CleanPlate, Diagnostic, LiveCompositeMode, PlateFrame, ProjectedPlan, Projection,
-    PANOGIF_BUDGET_CELLS,
+    SubjectExtent, PANOGIF_BUDGET_CELLS,
 };
+use crate::ofx::OfxRectI;
 use crate::params::MotionMode;
 use crate::photometric::TransferFn;
 use crate::progress::Stage;
@@ -35,6 +36,8 @@ pub(super) struct Shot {
     key: SolveKey,
     path: CameraPath,
     plate: Option<(PlateKey, CleanPlate)>,
+    /// Where the subject goes on `plate`, once a crop has asked for it.
+    subject: Option<Option<SubjectExtent>>,
     unsupported: usize,
     anchor: usize,
     pub stats: Option<PanogifStats>,
@@ -45,6 +48,7 @@ pub(super) fn legacy(p: &GuiParams) -> bool {
         && !p.pano.polish
         && p.pano.canvas == CanvasMode::FirstWriter
         && !p.pano.full_canvas
+        && !p.pano.crop_subject
         && p.pano.live == LiveCompositeMode::FullBox
         && p.pano.diagnostic == Diagnostic::None
 }
@@ -144,6 +148,7 @@ pub(super) fn render(
             key,
             path,
             plate: None,
+            subject: None,
             unsupported: 0,
             anchor: lo,
             stats: None,
@@ -162,6 +167,7 @@ pub(super) fn render(
     };
     if !shot.plate.as_ref().is_some_and(|p| p.0 == plate_key) {
         shot.plate = None;
+        shot.subject = None;
         let progress = &scratch.progress;
         progress.set(Stage::Panorama, 0, hi - lo + 1);
         let build_plan = if opts.mesh {
@@ -210,8 +216,47 @@ pub(super) fn render(
     scratch.progress.reuse(&[Stage::Panorama]);
     let plate = &shot.plate.as_ref()?.1;
     let plan = &plate.plan;
+    if opts.crop_subject && shot.subject.is_none() {
+        let progress = &scratch.progress;
+        progress.enter(Stage::Subject);
+        #[cfg(feature = "ml")]
+        let mut matting = (opts.canvas != CanvasMode::Ml && super::options::ml_available(true))
+            .then(|| solver::ml::Matting::new(&super::options::models_dir()?))
+            .flatten();
+        let subject = plate.find_subject(|n| {
+            if cancelled() {
+                return None;
+            }
+            let pixels = source.get_frame((n + lo) as isize)?;
+            #[cfg(feature = "ml")]
+            let matte = matting.as_mut().and_then(|m| m.mask(&pixels));
+            #[cfg(not(feature = "ml"))]
+            let matte = None;
+            progress.advance(Stage::Subject);
+            Some(PlateFrame { pixels, matte })
+        });
+        if cancelled() {
+            return None;
+        }
+        shot.subject = Some(subject);
+    }
+    scratch.progress.reuse(&[Stage::Subject]);
     scratch.progress.enter(Stage::Rendering);
-    let mut dst = FrameBuffer::new(plan.w as u32, plan.h as u32);
+    let (area, crop) = match shot.subject.flatten().filter(|_| opts.crop_subject) {
+        Some(subject) => {
+            let area = subject.crop(opts.crop_room, (plan.w, plan.h));
+            let (w, h) = (area.width() as usize, area.height() as usize);
+            (area, SubjectCrop::Cropped { w, h })
+        }
+        None => (
+            OfxRectI { x1: 0, y1: 0, x2: plan.w as i32, y2: plan.h as i32 },
+            if opts.crop_subject { SubjectCrop::NotFound } else { SubjectCrop::Off },
+        ),
+    };
+    let mut dst = FrameBuffer::new(area.width() as u32, area.height() as u32);
+    // The plate draws the part of the canvas that the destination covers.
+    let mut writer = dst.writer();
+    writer.bounds = area;
     let bg = match params.panogif_bg_mode {
         1 => [0.12, 0.12, 0.14, 1.0],
         2 => [0.; 4],
@@ -220,7 +265,7 @@ pub(super) fn render(
     let n = index - lo;
     let revealed = if opts.full_canvas { hi - lo } else { n };
     plate.render(
-        &dst.writer(),
+        &writer,
         n,
         revealed,
         (params.panogif_show_live
@@ -245,6 +290,7 @@ pub(super) fn render(
         unsupported: shot.unsupported,
         missing_pose: plan.frames[n].is_none(),
         projection: plan.projection,
+        crop,
         run_lo: lo as i64,
         run_hi: hi as i64,
         through: Some((lo + revealed) as i64),
@@ -331,5 +377,55 @@ mod tests {
         render_frame(2, &source, &params, &mut scratch).unwrap();
         assert_eq!(source.reads.get(), reads + 8);
         assert_eq!(source.tracks.get(), 4);
+    }
+
+    /// A still scene that a red square crosses.
+    struct Walk;
+
+    impl FrameSource for Walk {
+        fn source_len(&self) -> usize {
+            8
+        }
+        fn get_frame(&self, i: isize) -> Option<Arc<FrameBuffer>> {
+            let mut fb = FrameBuffer::new(160, 96);
+            for (k, pixel) in fb.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (k % 160, k / 160);
+                let l = (50 + (x / 8 * 37 + y / 8 * 53) % 90) as u8;
+                let left = 30 + 8 * i as usize;
+                let hit = (left..left + 12).contains(&x) && (40..60).contains(&y);
+                *pixel = if hit { [230, 20, 20, 255] } else { [l, l, l, 255] };
+            }
+            Some(Arc::new(fb))
+        }
+        fn get_track_frame(&self, i: isize) -> Option<Arc<TrackFrame>> {
+            self.get_frame(i).map(|f| Arc::new(tracking_image(&f)))
+        }
+    }
+
+    #[test]
+    fn cropping_to_the_subject_shows_that_part_of_the_canvas() {
+        let mut params = GuiParams::default();
+        params.pano.solver = TrackSolver::KltRotationBa;
+        params.pano.canvas = CanvasMode::Medoid;
+        let mut scratch = PipelineScratch::default();
+        let full = render_frame(5, &Walk, &params, &mut scratch).unwrap();
+        assert_eq!(scratch.panogif_stats().unwrap().crop, SubjectCrop::Off);
+        params.pano.crop_subject = true;
+        let mut widths = Vec::new();
+        for room in [0.0, 0.5, 50.0] {
+            params.pano.crop_room = room;
+            let cut = render_frame(5, &Walk, &params, &mut scratch).unwrap();
+            let (w, h) = (cut.width as usize, cut.height as usize);
+            assert_eq!(scratch.panogif_stats().unwrap().crop, SubjectCrop::Cropped { w, h });
+            let extent = scratch.shot.as_ref().unwrap().subject.unwrap().unwrap();
+            let area = extent.crop(room, (full.width as usize, full.height as usize));
+            for y in 0..h {
+                let from = ((y + area.y1 as usize) * full.width as usize + area.x1 as usize) * 4;
+                assert_eq!(cut.data[y * w * 4..][..w * 4], full.data[from..][..w * 4]);
+            }
+            widths.push(w);
+        }
+        assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
+        assert_eq!(widths[2], full.width as usize);
     }
 }

@@ -853,6 +853,10 @@ mod clean;
 #[cfg(feature = "cli")]
 mod projection;
 #[cfg(feature = "cli")]
+mod subject;
+#[cfg(feature = "cli")]
 pub use clean::{CanvasMode, CleanPlate, Diagnostic, ForegroundMask, LiveCompositeMode, PlateFrame};
 #[cfg(feature = "cli")]
 pub use projection::{ProjectedPlan, Projection};
+#[cfg(feature = "cli")]
+pub use subject::{SubjectExtent, SUBJECT_SAMPLES};

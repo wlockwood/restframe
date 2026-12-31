@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
-use super::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, PipelineScratch};
+use super::pipeline::{
+    render_frame_cancellable, FrameBuffer, GuiParams, PipelineScratch, SubjectCrop,
+};
 use super::sequence::MediaSequence;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -281,6 +283,9 @@ fn run_export(
             if config.params.pano.projection == crate::panogif::Projection::Cylindrical &&
                 stats.projection == crate::panogif::Projection::Planar {
                 eprintln!("Rotation fit unavailable. Using planar projection.");
+            }
+            if stats.crop == SubjectCrop::NotFound {
+                eprintln!("No subject stood out from the scene. Exporting the whole panorama.");
             }
         }
         Some(frame)

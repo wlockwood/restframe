@@ -306,6 +306,18 @@ pub struct PanogifStats {
     pub unsupported: usize,
     pub missing_pose: bool,
     pub projection: panogif::Projection,
+    pub crop: SubjectCrop,
+}
+
+/// The outcome of [`PanoOptions::crop_subject`](super::options::PanoOptions::crop_subject).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SubjectCrop {
+    #[default]
+    Off,
+    /// Nothing stood out, so the whole canvas is shown.
+    NotFound,
+    /// Size of the output.
+    Cropped { w: usize, h: usize },
 }
 
 impl PipelineScratch {
@@ -328,6 +340,7 @@ impl PipelineScratch {
             unsupported: 0,
             missing_pose: false,
             projection: panogif::Projection::Planar,
+            crop: SubjectCrop::Off,
         })
     }
 

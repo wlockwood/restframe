@@ -162,7 +162,7 @@ impl ForegroundMask {
     }
 
     #[inline]
-    fn at(&self, point: Vec2, bounds: OfxRectI) -> f32 {
+    pub(super) fn at(&self, point: Vec2, bounds: OfxRectI) -> f32 {
         let x = ((point.x - f64::from(bounds.x1)) * self.w as f64 / f64::from(bounds.width())
             - 0.5)
             .clamp(0.0, (self.w - 1) as f64);
@@ -190,9 +190,9 @@ pub struct CleanPlate {
     color: Vec<Rgba>,
     first_seen: Vec<u32>,
     covered: Vec<usize>,
-    photo: Vec<Correction>,
-    matte: Vec<Option<ForegroundMask>>,
-    ml_matte: Vec<bool>,
+    pub(super) photo: Vec<Correction>,
+    pub(super) matte: Vec<Option<ForegroundMask>>,
+    pub(super) ml_matte: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -205,13 +205,13 @@ fn points(table: &[Vec<(f32, f32)>], frame: usize) -> &[(f32, f32)] {
     table.get(frame).map(Vec::as_slice).unwrap_or(&[])
 }
 
-fn source_color(src: &ImageView<'_, u8>, p: Vec2) -> Option<Rgba> {
+pub(super) fn source_color(src: &ImageView<'_, u8>, p: Vec2) -> Option<Rgba> {
     src.contains_footprint(p.x, p.y, 0.0)
         .then(|| src.sample_bilinear(p.x, p.y))
         .filter(|c| c[3] > 0.0)
 }
 
-fn motion_difference(a: Rgba, b: Rgba) -> f32 {
+pub(super) fn motion_difference(a: Rgba, b: Rgba) -> f32 {
     let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
     let luma = (0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2]).abs();
     let chroma = (d[0] - d[1]).abs().max((d[2] - d[1]).abs());
