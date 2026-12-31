@@ -72,6 +72,7 @@ impl Level {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn sample(&self, x: f64, y: f64) -> f32 {
         let fx = x - 0.5;
@@ -95,13 +96,26 @@ impl Level {
         top + (bot - top) * v
     }
 
+    /// Unclamped bilinear sample for coordinates already validated by [`Level::inside`].
     #[inline]
-    fn weight_at(&self, idx: usize) -> f32 {
-        if self.weight.is_empty() {
-            1.0
-        } else {
-            self.weight[idx]
-        }
+    fn sample_interior(&self, x: f64, y: f64) -> f32 {
+        let fx = x - 0.5;
+        let fy = y - 0.5;
+        let x0 = fx.floor();
+        let y0 = fy.floor();
+        let u = (fx - x0) as f32;
+        let v = (fy - y0) as f32;
+        let xi = x0 as usize;
+        let yi = y0 as usize;
+        let r0 = yi * self.w;
+        let r1 = r0 + self.w;
+        let a = self.img[r0 + xi];
+        let b = self.img[r0 + xi + 1];
+        let c = self.img[r1 + xi];
+        let d = self.img[r1 + xi + 1];
+        let top = a + (b - a) * u;
+        let bot = c + (d - c) * u;
+        top + (bot - top) * v
     }
 
     #[inline]
@@ -114,6 +128,25 @@ impl Level {
 ///
 /// Buffers are retained between renders (`Scratch` owns the pyramids) and only
 /// ever grown, so a steady-state render allocates nothing here.
+/// Full-resolution pixels per level-0 pixel, for a `width` x `height` frame whose
+/// longer edge is aligned at `target`.
+///
+/// Measured on the longer edge so a portrait frame is solved at the same
+/// resolution as the same frame on its side. Measured on width, a 720x1280 clip
+/// was not decimated at all and cost four times its landscape twin per solve.
+///
+/// Public because the frame extractor uses it to size a tracking copy: rendering
+/// at exactly this resolution means level 0 is the image, so the camera path is
+/// solved on identical pixels to before while the decode shrinks.
+pub fn align_decimation(width: usize, height: usize, target: usize) -> usize {
+    let long_edge = width.max(height);
+    let mut decim = 1usize;
+    while target > 0 && long_edge / (decim * 2) >= target {
+        decim *= 2;
+    }
+    decim
+}
+
 pub struct Pyramid {
     pub levels: Vec<Level>,
     /// Full-resolution source pixels per level-0 pixel (a power of two).
@@ -143,13 +176,14 @@ impl Pyramid {
 
     /// Decimate `rect` of `view` into a luma pyramid.
     ///
-    /// `target_width` sets the level-0 resolution; the decimation factor is
-    /// rounded to a power of two so every reduction is an exact box filter.
+    /// `target` sets the level-0 resolution along the longer edge; the
+    /// decimation factor is rounded to a power of two so every reduction is an
+    /// exact box filter. See [`align_decimation`].
     pub fn build<C: Component>(
         &mut self,
         view: &ImageView<'_, C>,
         rect: OfxRectI,
-        target_width: usize,
+        target: usize,
         max_levels: usize,
     ) -> bool {
         let rw = rect.width() as usize;
@@ -159,10 +193,7 @@ impl Pyramid {
             return false;
         }
 
-        let mut decim = 1usize;
-        while rw / (decim * 2) >= target_width {
-            decim *= 2;
-        }
+        let decim = align_decimation(rw, rh, target);
         self.decim = decim as f64;
         self.origin = (rect.x1 as f64, rect.y1 as f64);
 
@@ -216,6 +247,83 @@ impl Pyramid {
         }
 
         // --- Remaining levels: 2x2 box reduction.
+        self.build_coarser_levels(n);
+        true
+    }
+
+    /// Build a luma pyramid directly from a 1-channel 8-bit greyscale slice,
+    /// avoiding RGBA replication and per-pixel `luma()` dot products.
+    pub fn build_luma8(
+        &mut self,
+        luma: &[u8],
+        rw: usize,
+        rh: usize,
+        target_width: usize,
+        max_levels: usize,
+    ) -> bool {
+        if rw < 8 || rh < 8 || luma.len() < rw * rh {
+            self.levels.clear();
+            return false;
+        }
+
+        let decim = align_decimation(rw, rh, target_width);
+        self.decim = decim as f64;
+        self.origin = (0.0, 0.0);
+
+        let w0 = rw / decim;
+        let h0 = rh / decim;
+
+        let mut n = 1;
+        while n < max_levels && (w0 >> n) >= MIN_LEVEL_DIM && (h0 >> n) >= MIN_LEVEL_DIM {
+            n += 1;
+        }
+        if self.levels.len() < n {
+            self.levels.resize_with(n, Level::new);
+        }
+        self.levels.truncate(n);
+
+        {
+            let l0 = &mut self.levels[0];
+            l0.w = w0;
+            l0.h = h0;
+            l0.img.clear();
+            l0.img.resize(w0 * h0, 0.0);
+            if decim == 1 {
+                const INV255: f32 = 1.0 / 255.0;
+                l0.img
+                    .par_iter_mut()
+                    .zip(luma[..w0 * h0].par_iter())
+                    .for_each(|(o, &g)| {
+                        *o = g as f32 * INV255;
+                    });
+            } else {
+                let step = (decim / 2).max(1);
+                let inv = 0.25 / 255.0;
+                l0.img
+                    .par_chunks_mut(w0)
+                    .enumerate()
+                    .for_each(|(jy, row)| {
+                        let y0 = jy * decim;
+                        let r0 = y0 * rw;
+                        let r1 = (y0 + step) * rw;
+                        for (jx, o) in row.iter_mut().enumerate() {
+                            let x0 = jx * decim;
+                            let x1 = x0 + step;
+                            let sum = luma[r0 + x0] as u32
+                                + luma[r0 + x1] as u32
+                                + luma[r1 + x0] as u32
+                                + luma[r1 + x1] as u32;
+                            *o = sum as f32 * inv;
+                        }
+                    });
+            }
+        }
+
+        self.build_coarser_levels(n);
+        true
+    }
+
+    fn build_coarser_levels(&mut self, n: usize) {
         for l in 1..n {
             let (prev, cur) = self.levels.split_at_mut(l);
             let src = &prev[l - 1];
@@ -239,7 +347,6 @@ impl Pyramid {
                     }
                 });
         }
-        true
     }
 
     /// Precompute steepest-descent images and the 6x6 Gauss-Newton Hessian for
@@ -532,53 +639,122 @@ pub fn estimate_affine_with(
 /// One Gauss-Newton right-hand-side accumulation.
 ///
 /// Returns `(b, inlier_count, sum_of_squared_error)`.
-/// Separable box blur, via per-row and per-column prefix sums.
+/// Separable box blur via a parallel row prefix pass and a row-major
+/// vertical sliding-window pass (no per-column heap allocations or serial transpose).
 fn box_blur(src: &[f32], w: usize, h: usize, r: usize, tmp: &mut Vec<f32>, out: &mut Vec<f32>) {
     tmp.clear();
     tmp.resize(w * h, 0.0);
     out.clear();
     out.resize(w * h, 0.0);
+    if w == 0 || h == 0 {
+        return;
+    }
 
+    // Horizontal pass: O(1) running window per pixel, zero allocations per row.
     tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let src_row = &src[y * w..(y + 1) * w];
-        let mut acc = 0.0f64;
-        let mut pre = Vec::with_capacity(w + 1);
-        pre.push(0.0f64);
-        for v in src_row {
-            acc += *v as f64;
-            pre.push(acc);
+        let mut sum = 0.0f64;
+        let init_end = (r + 1).min(w);
+        for &v in &src_row[..init_end] {
+            sum += v as f64;
         }
-        for (x, o) in row.iter_mut().enumerate() {
-            let a = x.saturating_sub(r);
-            let b = (x + r + 1).min(w);
-            *o = ((pre[b] - pre[a]) / (b - a) as f64) as f32;
+        let mut count = init_end;
+        for x in 0..w {
+            if x > 0 {
+                let add_x = x + r;
+                if add_x < w {
+                    sum += src_row[add_x] as f64;
+                    count += 1;
+                }
+                if x > r {
+                    sum -= src_row[x - r - 1] as f64;
+                    count -= 1;
+                }
+            }
+            row[x] = (sum / count as f64) as f32;
         }
     });
 
-    // Column pass, parallel over column blocks so the writes stay disjoint.
-    let cols: Vec<usize> = (0..w).collect();
-    let results: Vec<(usize, Vec<f32>)> = cols
-        .par_iter()
-        .map(|&x| {
-            let mut pre = Vec::with_capacity(h + 1);
-            let mut acc = 0.0f64;
-            pre.push(0.0f64);
-            for y in 0..h {
-                acc += tmp[y * w + x] as f64;
-                pre.push(acc);
+    // Vertical pass: row-major sliding window over `tmp` (cache-friendly).
+    // Parallelised in horizontal row bands when the image is tall enough.
+    const BAND_ROWS: usize = 64;
+    if h >= BAND_ROWS * 2 {
+        out.par_chunks_mut(BAND_ROWS * w)
+            .enumerate()
+            .for_each(|(band_idx, band_out)| {
+                let y_start = band_idx * BAND_ROWS;
+                let band_h = band_out.len() / w;
+                let mut col_sum = vec![0.0f64; w];
+                let init_lo = y_start.saturating_sub(r);
+                let init_hi = (y_start + r + 1).min(h);
+                for yy in init_lo..init_hi {
+                    let t_row = &tmp[yy * w..(yy + 1) * w];
+                    for x in 0..w {
+                        col_sum[x] += t_row[x] as f64;
+                    }
+                }
+                let mut count = init_hi - init_lo;
+                for local_y in 0..band_h {
+                    let y = y_start + local_y;
+                    if local_y > 0 {
+                        let add_y = y + r;
+                        if add_y < h {
+                            let t_row = &tmp[add_y * w..(add_y + 1) * w];
+                            for x in 0..w {
+                                col_sum[x] += t_row[x] as f64;
+                            }
+                            count += 1;
+                        }
+                        if y > r {
+                            let sub_y = y - r - 1;
+                            let t_row = &tmp[sub_y * w..(sub_y + 1) * w];
+                            for x in 0..w {
+                                col_sum[x] -= t_row[x] as f64;
+                            }
+                            count -= 1;
+                        }
+                    }
+                    let inv = 1.0 / count as f64;
+                    let dst_row = &mut band_out[local_y * w..(local_y + 1) * w];
+                    for x in 0..w {
+                        dst_row[x] = (col_sum[x] * inv) as f32;
+                    }
+                }
+            });
+    } else {
+        let mut col_sum = vec![0.0f64; w];
+        let init_hi = (r + 1).min(h);
+        for yy in 0..init_hi {
+            let t_row = &tmp[yy * w..(yy + 1) * w];
+            for x in 0..w {
+                col_sum[x] += t_row[x] as f64;
             }
-            let mut col = Vec::with_capacity(h);
-            for y in 0..h {
-                let a = y.saturating_sub(r);
-                let b = (y + r + 1).min(h);
-                col.push(((pre[b] - pre[a]) / (b - a) as f64) as f32);
+        }
+        let mut count = init_hi;
+        for y in 0..h {
+            if y > 0 {
+                let add_y = y + r;
+                if add_y < h {
+                    let t_row = &tmp[add_y * w..(add_y + 1) * w];
+                    for x in 0..w {
+                        col_sum[x] += t_row[x] as f64;
+                    }
+                    count += 1;
+                }
+                if y > r {
+                    let sub_y = y - r - 1;
+                    let t_row = &tmp[sub_y * w..(sub_y + 1) * w];
+                    for x in 0..w {
+                        col_sum[x] -= t_row[x] as f64;
+                    }
+                    count -= 1;
+                }
             }
-            (x, col)
-        })
-        .collect();
-    for (x, col) in results {
-        for (y, v) in col.into_iter().enumerate() {
-            out[y * w + x] = v;
+            let inv = 1.0 / count as f64;
+            let dst_row = &mut out[y * w..(y + 1) * w];
+            for x in 0..w {
+                dst_row[x] = (col_sum[x] * inv) as f32;
+            }
         }
     }
 }
@@ -620,35 +796,56 @@ fn local_contrast(img: &mut [f32], w: usize, h: usize, radius: usize) {
 /// divide it out of the residual. It keeps the original texture, so it does not
 /// trade away contrast in genuinely flat regions.
 fn estimate_gain_bias(t: &Level, i: &Level, wl: &Mat3) -> (f32, f32) {
+    let stride = if t.w >= 32 && t.h >= 32 { 2usize } else { 1usize };
+    let affine = wl.is_affine();
+    let (m00, m01, m02) = (wl.m[0][0], wl.m[0][1], wl.m[0][2]);
+    let (m10, m11, m12) = (wl.m[1][0], wl.m[1][1], wl.m[1][2]);
+    let dx_step = m00 * stride as f64;
+    let dy_step = m10 * stride as f64;
+    let has_weights = !t.weight.is_empty();
+
     let row = |y: usize| -> (f64, f64, f64, f64, f64) {
         let (mut n, mut st, mut ss, mut stt, mut sts) = (0.0f64, 0.0, 0.0, 0.0, 0.0);
         let fy = y as f64 + 0.5;
         let base = y * t.w;
-        for x in 0..t.w {
-            let p = wl.transform_point(v2(x as f64 + 0.5, fy));
-            if !i.inside(p.x, p.y) {
-                continue;
+        let mut px = m00 * 0.5 + m01 * fy + m02;
+        let mut py = m10 * 0.5 + m11 * fy + m12;
+        let mut x = 0usize;
+        while x < t.w {
+            let (sx, sy) = if affine {
+                (px, py)
+            } else {
+                let p = wl.transform_point(v2(x as f64 + 0.5, fy));
+                (p.x, p.y)
+            };
+            px += dx_step;
+            py += dy_step;
+            if i.inside(sx, sy) && (!has_weights || t.weight[base + x] > 0.0) {
+                let tv = t.img[base + x] as f64;
+                let sv = i.sample_interior(sx, sy) as f64;
+                n += 1.0;
+                st += tv;
+                ss += sv;
+                stt += tv * tv;
+                sts += tv * sv;
             }
-            if t.weight_at(base + x) <= 0.0 {
-                continue;
-            }
-            let tv = t.img[base + x] as f64;
-            let sv = i.sample(p.x, p.y) as f64;
-            n += 1.0;
-            st += tv;
-            ss += sv;
-            stt += tv * tv;
-            sts += tv * sv;
+            x += stride;
         }
         (n, st, ss, stt, sts)
     };
     let combine = |a: (f64, f64, f64, f64, f64), b: (f64, f64, f64, f64, f64)| {
         (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4)
     };
-    let (n, st, ss, stt, sts) = if t.w * t.h >= PARALLEL_THRESHOLD {
-        (0..t.h).into_par_iter().map(row).reduce(|| (0.0, 0.0, 0.0, 0.0, 0.0), combine)
+    let n_rows = t.h.div_ceil(stride);
+    let (n, st, ss, stt, sts) = if (t.w / stride) * n_rows >= PARALLEL_THRESHOLD {
+        (0..n_rows)
+            .into_par_iter()
+            .map(|ry| row(ry * stride))
+            .reduce(|| (0.0, 0.0, 0.0, 0.0, 0.0), combine)
     } else {
-        (0..t.h).map(row).fold((0.0, 0.0, 0.0, 0.0, 0.0), combine)
+        (0..n_rows)
+            .map(|ry| row(ry * stride))
+            .fold((0.0, 0.0, 0.0, 0.0, 0.0), combine)
     };
 
     if n < 64.0 {
@@ -673,36 +870,83 @@ fn estimate_gain_bias(t: &Level, i: &Level, wl: &Mat3) -> (f32, f32) {
 
 fn accumulate(t: &Level, i: &Level, wl: &Mat3, gb: (f32, f32)) -> ([f64; 6], usize, f32) {
     let (alpha, beta) = gb;
+    let affine = wl.is_affine();
+    let (m00, m01, m02) = (wl.m[0][0], wl.m[0][1], wl.m[0][2]);
+    let (m10, m11, m12) = (wl.m[1][0], wl.m[1][1], wl.m[1][2]);
+    let has_weights = !t.weight.is_empty();
+
     let row_kernel = |y: usize| -> ([f64; 6], usize, f32) {
         let mut b = [0.0f64; 6];
         let mut n = 0usize;
         let mut sse = 0.0f32;
         let fy = y as f64 + 0.5;
         let base = y * t.w;
-        for x in 0..t.w {
-            let p = wl.transform_point(v2(x as f64 + 0.5, fy));
-            if !i.inside(p.x, p.y) {
-                continue;
+        let mut px = m00 * 0.5 + m01 * fy + m02;
+        let mut py = m10 * 0.5 + m11 * fy + m12;
+
+        if !has_weights {
+            for x in 0..t.w {
+                let (sx, sy) = if affine {
+                    (px, py)
+                } else {
+                    let p = wl.transform_point(v2(x as f64 + 0.5, fy));
+                    (p.x, p.y)
+                };
+                px += m00;
+                py += m10;
+                if !i.inside(sx, sy) {
+                    continue;
+                }
+                let samp = i.sample_interior(sx, sy);
+                let t_val = t.img[base + x];
+                if samp <= 0.004 && t_val <= 0.004 {
+                    continue;
+                }
+                let err = samp - (alpha * t_val + beta);
+                if err.abs() > OUTLIER_REJECT {
+                    continue;
+                }
+                sse += err * err;
+                n += 1;
+                let e = err.clamp(-RESIDUAL_CLIP, RESIDUAL_CLIP) as f64;
+                let sd = &t.sd[base + x];
+                for k in 0..6 {
+                    b[k] += sd[k] as f64 * e;
+                }
             }
-            let wgt = t.weight_at(base + x);
-            if wgt <= 0.0 {
-                continue;
-            }
-            let samp = i.sample(p.x, p.y);
-            let t_val = t.img[base + x];
-            if samp <= 0.004 && t_val <= 0.004 {
-                continue;
-            }
-            let err = samp - (alpha * t_val + beta);
-            if err.abs() > OUTLIER_REJECT {
-                continue;
-            }
-            sse += wgt * err * err;
-            n += 1;
-            let e = (err.clamp(-RESIDUAL_CLIP, RESIDUAL_CLIP) * wgt) as f64;
-            let sd = &t.sd[base + x];
-            for k in 0..6 {
-                b[k] += sd[k] as f64 * e;
+        } else {
+            for x in 0..t.w {
+                let (sx, sy) = if affine {
+                    (px, py)
+                } else {
+                    let p = wl.transform_point(v2(x as f64 + 0.5, fy));
+                    (p.x, p.y)
+                };
+                px += m00;
+                py += m10;
+                if !i.inside(sx, sy) {
+                    continue;
+                }
+                let wgt = t.weight[base + x];
+                if wgt <= 0.0 {
+                    continue;
+                }
+                let samp = i.sample_interior(sx, sy);
+                let t_val = t.img[base + x];
+                if samp <= 0.004 && t_val <= 0.004 {
+                    continue;
+                }
+                let err = samp - (alpha * t_val + beta);
+                if err.abs() > OUTLIER_REJECT {
+                    continue;
+                }
+                sse += wgt * err * err;
+                n += 1;
+                let e = (err.clamp(-RESIDUAL_CLIP, RESIDUAL_CLIP) * wgt) as f64;
+                let sd = &t.sd[base + x];
+                for k in 0..6 {
+                    b[k] += sd[k] as f64 * e;
+                }
             }
         }
         (b, n, sse)
@@ -732,6 +976,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decimation_ignores_orientation() {
+        // Landscape is what it always was.
+        assert_eq!(align_decimation(1280, 720, 480), 2);
+        assert_eq!(align_decimation(1920, 1080, 480), 4);
+        assert_eq!(align_decimation(3840, 2160, 480), 8);
+        // Portrait matches its landscape twin.
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            assert_eq!(align_decimation(h, w, 480), align_decimation(w, h, 480));
+        }
+        // An extracted tracking copy must not be decimated a second time.
+        assert_eq!(align_decimation(360, 640, 480), 1);
+        assert_eq!(align_decimation(270, 480, 480), 1);
+        assert_eq!(align_decimation(720, 1280, 0), 1);
+    }
+
+    #[test]
     fn level_sample_clamps_bounds() {
         let mut level = Level::new();
         level.w = 2;
@@ -750,5 +1010,60 @@ mod tests {
         assert!((level.sample(-0.5, 0.5) - 10.0).abs() < 1e-6);
         // Sample beyond right/bottom: must clamp to bottom-right pixel value (40.0)
         assert!((level.sample(10.0, 10.0) - 40.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn box_blur_matches_naive() {
+        let (w, h, r) = (45usize, 150usize, 3usize);
+        let src: Vec<f32> = (0..w * h).map(|i| ((i * 37) % 101) as f32 / 100.0).collect();
+        let (mut tmp, mut got) = (Vec::new(), Vec::new());
+        box_blur(&src, w, h, r, &mut tmp, &mut got);
+
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = 0.0f64;
+                let mut cnt = 0usize;
+                for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                    for xx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                        sum += src[yy * w + xx] as f64;
+                        cnt += 1;
+                    }
+                }
+                let want = (sum / cnt as f64) as f32;
+                assert!(
+                    (got[y * w + x] - want).abs() < 1e-5,
+                    "mismatch at ({x},{y}): got {} want {want}",
+                    got[y * w + x]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_luma8_matches_rgba_build() {
+        let (w, h) = (96usize, 64usize);
+        let luma: Vec<u8> = (0..w * h).map(|i| ((i * 53) % 256) as u8).collect();
+        let mut rgba = vec![0u8; w * h * 4];
+        for (i, &g) in luma.iter().enumerate() {
+            rgba[i * 4] = g;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = g;
+            rgba[i * 4 + 3] = 255;
+        }
+        let rect = OfxRectI { x1: 0, y1: 0, x2: w as i32, y2: h as i32 };
+        let view = unsafe { ImageView::<u8>::new(rgba.as_ptr(), (w * 4) as isize, rect) }.unwrap();
+
+        let mut p1 = Pyramid::new();
+        let mut p2 = Pyramid::new();
+        assert!(p1.build(&view, rect, 48, 3));
+        assert!(p2.build_luma8(&luma, w, h, 48, 3));
+        assert_eq!(p1.depth(), p2.depth());
+        for l in 0..p1.depth() {
+            assert_eq!(p1.levels[l].w, p2.levels[l].w);
+            assert_eq!(p1.levels[l].h, p2.levels[l].h);
+            for (a, b) in p1.levels[l].img.iter().zip(p2.levels[l].img.iter()) {
+                assert!((a - b).abs() < 1e-5, "level {l}: {a} vs {b}");
+            }
+        }
     }
 }

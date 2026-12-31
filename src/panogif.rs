@@ -53,6 +53,10 @@ use crate::trajectory::{FrameIx, Trajectory};
 /// 20 bytes per cell, so this is a 2 GB ceiling on the canvas itself.
 pub const PANOGIF_BUDGET_CELLS: usize = (2 << 30) / 20;
 
+/// Single-axis safety cap so extreme 1D pans never create unallocatable or
+/// un-exportable ribbons even when total cell count fits the budget.
+pub const MAX_CANVAS_DIM: usize = 32768;
+
 /// Sentinel for a cell no frame has claimed.
 pub const NO_WRITER: u32 = u32::MAX;
 
@@ -166,7 +170,9 @@ pub fn plan_all(
         return None;
     }
 
-    // Scale to fit rather than dropping frames — see the module note.
+    // Scale to fit both total cell budget and single-axis cap rather than
+    // dropping frames — see the module note. Compute via sqrt so huge
+    // dimensions cannot overflow `raw_w * raw_h` to infinity.
     let dims = |s: f64| -> (usize, usize) {
         (
             (raw_w * s).ceil().max(1.0) as usize,
@@ -175,25 +181,53 @@ pub fn plan_all(
     };
 
     let area = raw_w * raw_h;
-    let mut scale = if area > budget as f64 {
-        (budget as f64 / area).sqrt()
+    let mut scale = if area.is_finite() {
+        if area > budget as f64 {
+            (budget as f64 / area).sqrt()
+        } else {
+            1.0
+        }
     } else {
-        1.0
+        ((budget as f64).sqrt() / (raw_w.sqrt() * raw_h.sqrt())).min(1.0)
     };
+
+    let max_dim = MAX_CANVAS_DIM as f64;
+    if raw_w * scale > max_dim {
+        scale = scale.min(max_dim / raw_w);
+    }
+    if raw_h * scale > max_dim {
+        scale = scale.min(max_dim / raw_h);
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+
     let (mut w, mut h) = dims(scale);
 
-    // Rounding each axis up can push the product back over the budget, so
-    // converge on the real answer instead of trusting the closed form.
+    // Rounding each axis up can push the product back over the budget or axis
+    // cap, so converge on the real answer instead of trusting the closed form.
     let mut tries = 0;
-    while w.saturating_mul(h) > budget {
+    while w > MAX_CANVAS_DIM || h > MAX_CANVAS_DIM || w.saturating_mul(h) > budget {
         if tries >= 32 || scale <= f64::EPSILON {
             return None;
         }
-        scale *= (budget as f64 / (w as f64 * h as f64)).sqrt().min(0.999);
+        let area_factor = if w.saturating_mul(h) > budget {
+            (budget as f64 / (w as f64 * h as f64)).sqrt()
+        } else {
+            1.0
+        };
+        let dim_factor = (max_dim / w.max(h) as f64).min(1.0);
+        scale *= area_factor.min(dim_factor).min(0.999);
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
         let next = dims(scale);
         w = next.0;
         h = next.1;
         tries += 1;
+    }
+    if w == 0 || h == 0 {
+        return None;
     }
 
     Some(PanoGifPlan {
@@ -213,6 +247,8 @@ pub struct PanoGif {
     color: Vec<Rgba>,
     /// Which frame claimed each cell, as a slot index, or [`NO_WRITER`].
     writer: Vec<u32>,
+    /// Number of cells currently claimed, kept in sync for O(1) `coverage()`.
+    claimed_cells: usize,
     /// Highest frame folded in so far.
     through: Option<FrameIx>,
 }
@@ -229,6 +265,7 @@ impl PanoGif {
             plan: None,
             color: Vec::new(),
             writer: Vec::new(),
+            claimed_cells: 0,
             through: None,
         }
     }
@@ -242,13 +279,13 @@ impl PanoGif {
         self.through
     }
 
-    /// Fraction of cells that have been claimed.
+    /// Fraction of cells that have been claimed. O(1).
+    #[inline]
     pub fn coverage(&self) -> f64 {
         if self.writer.is_empty() {
             return 0.0;
         }
-        let claimed = self.writer.par_iter().filter(|&&x| x != NO_WRITER).count();
-        claimed as f64 / self.writer.len() as f64
+        self.claimed_cells as f64 / self.writer.len() as f64
     }
 
     /// Adopt `plan`, reallocating and clearing only if the layout changed.
@@ -262,6 +299,7 @@ impl PanoGif {
         self.color.resize(plan.cells(), [0.0; 4]);
         self.writer.clear();
         self.writer.resize(plan.cells(), NO_WRITER);
+        self.claimed_cells = 0;
         self.through = None;
         self.plan = Some(plan);
         true
@@ -270,6 +308,7 @@ impl PanoGif {
     pub fn clear(&mut self) {
         self.color.iter_mut().for_each(|c| *c = [0.0; 4]);
         self.writer.iter_mut().for_each(|w| *w = NO_WRITER);
+        self.claimed_cells = 0;
         self.through = None;
     }
 
@@ -315,6 +354,11 @@ impl PanoGif {
             return 0;
         }
 
+        let photo_lut = photo.bake_lut();
+        let affine = cell_to_src.is_affine();
+        let (m00, m01, m02) = (cell_to_src.m[0][0], cell_to_src.m[0][1], cell_to_src.m[0][2]);
+        let (m10, m11, m12) = (cell_to_src.m[1][0], cell_to_src.m[1][1], cell_to_src.m[1][2]);
+
         let claimed: usize = self.color[min_row * w..max_row * w]
             .par_chunks_mut(w)
             .zip(self.writer[min_row * w..max_row * w].par_chunks_mut(w))
@@ -322,22 +366,35 @@ impl PanoGif {
             .map(|(r_offset, (colors, writers))| {
                 let row = min_row + r_offset;
                 let cy = row as f64 + 0.5;
+                let mut px = m00 * (min_col as f64 + 0.5) + m01 * cy + m02;
+                let mut py = m10 * (min_col as f64 + 0.5) + m11 * cy + m12;
                 let mut hits = 0usize;
                 for (col_offset, (cell, mark)) in colors[min_col..max_col]
                     .iter_mut()
                     .zip(writers[min_col..max_col].iter_mut())
                     .enumerate()
                 {
+                    let (sx, sy) = if affine {
+                        (px, py)
+                    } else {
+                        let col = min_col + col_offset;
+                        let p = cell_to_src.transform_point(v2(col as f64 + 0.5, cy));
+                        (p.x, p.y)
+                    };
+                    px += m00;
+                    py += m10;
                     if *mark != NO_WRITER {
                         continue;
                     }
-                    let col = min_col + col_offset;
-                    let p = cell_to_src.transform_point(v2(col as f64 + 0.5, cy));
-                    if !src.contains_footprint(p.x, p.y, inset) {
+                    if !src.contains_footprint(sx, sy, inset) {
                         continue;
                     }
-                    let c = src.sample_bilinear(p.x, p.y);
-                    *cell = if photo.is_noop() { c } else { photo.apply(&c) };
+                    let c = src.sample_bilinear(sx, sy);
+                    *cell = if photo_lut.is_noop() {
+                        c
+                    } else {
+                        photo_lut.apply(&c)
+                    };
                     *mark = slot;
                     hits += 1;
                 }
@@ -345,6 +402,7 @@ impl PanoGif {
             })
             .sum();
 
+        self.claimed_cells += claimed;
         self.through = Some(self.through.map_or(n, |t| t.max(n)));
         claimed
     }
@@ -368,15 +426,21 @@ impl PanoGif {
         }
         let keep = plan.slot(n).unwrap_or(u32::MAX - 1);
 
-        self.color
+        let cleared: usize = self
+            .color
             .par_iter_mut()
             .zip(self.writer.par_iter_mut())
-            .for_each(|(c, w)| {
+            .map(|(c, w)| {
                 if *w != NO_WRITER && *w > keep {
                     *w = NO_WRITER;
                     *c = [0.0; 4];
+                    1usize
+                } else {
+                    0usize
                 }
-            });
+            })
+            .sum();
+        self.claimed_cells = self.claimed_cells.saturating_sub(cleared);
         self.through = Some(n);
     }
 
@@ -434,20 +498,37 @@ pub fn render<C: Component>(
     let w = win.width() as usize;
     let h = win.height() as usize;
 
+    let live_lut = live.as_ref().map(|l| l.photo.bake_lut());
+    let live_affine = live.as_ref().is_some_and(|l| l.canvas_to_src.is_affine());
+
     (0..h).into_par_iter().for_each(|row| {
         let y = win.y1 + row as i32;
         // SAFETY: `row` is unique to this rayon task, so this is the only live
         // borrow of scanline `y`.
         let out = unsafe { dst.row(y, win.x1, win.x2) };
         let cy = y as f64 + 0.5;
+        let in_y = y >= 0 && (y as usize) < plan.h;
+        let row_base = if in_y { (y as usize) * plan.w } else { 0 };
+
+        let (mut px, mut py, m00, m10) = if let Some(l) = &live {
+            let m = &l.canvas_to_src.m;
+            let x_start = win.x1 as f64 + 0.5;
+            (
+                m[0][0] * x_start + m[0][1] * cy + m[0][2],
+                m[1][0] * x_start + m[1][1] * cy + m[1][2],
+                m[0][0],
+                m[1][0],
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
 
         for col in 0..w {
             let x = win.x1 + col as i32;
-            let cx = x as f64 + 0.5;
 
             // Direct cell lookup helper
-            let canvas_bg = if x >= 0 && y >= 0 && (x as usize) < plan.w && (y as usize) < plan.h {
-                let i = (y as usize) * plan.w + (x as usize);
+            let canvas_bg = if in_y && x >= 0 && (x as usize) < plan.w {
+                let i = row_base + (x as usize);
                 if canvas.writer[i] != NO_WRITER {
                     canvas.color[i]
                 } else {
@@ -459,10 +540,20 @@ pub fn render<C: Component>(
 
             // The live frame is on top wherever it reaches.
             if let Some(l) = &live {
-                let p = l.canvas_to_src.transform_point(v2(cx, cy));
-                if l.view.contains_footprint(p.x, p.y, 0.0) {
-                    let c = l.view.sample_bilinear(p.x, p.y);
-                    let c = if l.photo.is_noop() { c } else { l.photo.apply(&c) };
+                let (sx, sy) = if live_affine {
+                    (px, py)
+                } else {
+                    let p = l.canvas_to_src.transform_point(v2(x as f64 + 0.5, cy));
+                    (p.x, p.y)
+                };
+                px += m00;
+                py += m10;
+                if l.view.contains_footprint(sx, sy, 0.0) {
+                    let c = l.view.sample_bilinear(sx, sy);
+                    let c = match &live_lut {
+                        Some(lut) if !lut.is_noop() => lut.apply(&c),
+                        _ => c,
+                    };
                     if c[3] >= 1.0 {
                         store_rgba(out, col, &c);
                     } else {
@@ -695,5 +786,64 @@ mod tests {
 
         // Empty window check does not crash or write anything
         render(&writer, rect(0, 0), &g, None, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn extreme_pan_bounds_do_not_overflow_or_exceed_axis_cap() {
+        let mut t = Trajectory::new(16);
+        t.insert(
+            0,
+            Link {
+                warp: Mat3::translation(1e160, 1e160),
+                confidence: 1.0,
+            },
+            0,
+        );
+        if let Some(p) = plan_all(&t, 0, 0, 1, rect(100, 100), PANOGIF_BUDGET_CELLS) {
+            assert!(p.scale.is_finite() && p.scale > 0.0);
+            assert!(p.w > 0 && p.w <= MAX_CANVAS_DIM);
+            assert!(p.h > 0 && p.h <= MAX_CANVAS_DIM);
+            assert!(p.cells() <= PANOGIF_BUDGET_CELLS);
+        }
+
+        // Huge 1D ribbon fits cell budget without scaling, so axis cap must engage.
+        let mut t1d = Trajectory::new(16);
+        t1d.insert(
+            0,
+            Link {
+                warp: Mat3::translation(200_000.0, 0.0),
+                confidence: 1.0,
+            },
+            0,
+        );
+        let p = plan_all(&t1d, 0, 0, 1, rect(100, 10), PANOGIF_BUDGET_CELLS).unwrap();
+        assert!(p.scale.is_finite() && p.scale > 0.0 && p.scale < 1.0);
+        assert!(p.w <= MAX_CANVAS_DIM && p.h <= MAX_CANVAS_DIM);
+        assert!(p.cells() <= PANOGIF_BUDGET_CELLS);
+    }
+
+    #[test]
+    fn incremental_coverage_matches_exact_count() {
+        let t = panning_traj(5, 6.0);
+        let plan = plan_all(&t, 0, 0, 4, rect(20, 10), PANOGIF_BUDGET_CELLS).unwrap();
+        let mut g = PanoGif::new();
+        g.reset_to(plan);
+        let exact = |pg: &PanoGif| -> f64 {
+            pg.writer.iter().filter(|&&w| w != NO_WRITER).count() as f64 / pg.writer.len() as f64
+        };
+        assert_eq!(g.coverage(), 0.0);
+
+        let data = solid(20, 10, 0.5);
+        for n in 0..=4i64 {
+            let c = t.chain(n, 0).unwrap();
+            g.fold_under(n, &view(&data, 20, 10), c.warp, 0.5, &Correction::NONE);
+            assert!((g.coverage() - exact(&g)).abs() < 1e-12);
+        }
+        g.rewind_to(2);
+        assert!((g.coverage() - exact(&g)).abs() < 1e-12);
+        g.rewind_to(0);
+        assert!((g.coverage() - exact(&g)).abs() < 1e-12);
+        g.clear();
+        assert_eq!(g.coverage(), 0.0);
     }
 }

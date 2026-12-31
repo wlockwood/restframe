@@ -36,8 +36,8 @@ pub struct Scratch {
     /// Set by `resolve` for pixels no source could cover; consumed by the
     /// diffusion fill.
     pub residual: Vec<u8>,
-    /// Frame-sized float staging buffer for the diffusion fill.
-    pub diffuse: Vec<crate::image::Rgba>,
+    /// Reusable pyramid buffers for the diffusion fill.
+    pub diffuse: crate::infill::DiffuseScratch,
 
     /// Luma pyramid of the current frame, with steepest-descent images and the
     /// precomputed Hessian.
@@ -62,7 +62,7 @@ impl Scratch {
             row_start: Vec::new(),
             stack: Vec::new(),
             residual: Vec::new(),
-            diffuse: Vec::new(),
+            diffuse: crate::infill::DiffuseScratch::default(),
             template: Pyramid::new(),
             probe: Pyramid::new(),
             roll: Pyramid::new(),

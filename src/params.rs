@@ -79,7 +79,7 @@ pub enum FallbackFill {
     Diffuse = 3,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DebugView {
     Off = 0,
     /// Native = source, filled = green, unfilled = magenta.

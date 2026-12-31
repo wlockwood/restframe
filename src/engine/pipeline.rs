@@ -6,8 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rayon::prelude::*;
-use crate::image::{ImageView, RowWriter};
+use crate::image::{Component, ImageView, RowWriter};
 use crate::math::{v2, Mat3, Vec2};
 use crate::motion::{estimate_affine, Pyramid};
 use crate::infill;
@@ -36,12 +35,17 @@ const ALIGN_LEVELS: usize = 4;
 const MIN_INLIER_RATIO: f32 = 0.10;
 const MAX_DETECTED_HOLE_FRACTION: f64 = 0.90;
 
-/// In-memory RGBA float image buffer (`[0.0, 1.0]` normalized).
+/// In-memory RGBA8 image buffer (4 bytes per pixel).
+///
+/// Every core kernel (`ImageView<C>`, `warp`, `panorama`, `panogif`,
+/// `photometric`, `motion`) is already generic over `C: Component`, so keeping
+/// 8-bit video and image-sequence frames in `u8` quarters RAM usage and memory
+/// bandwidth while matching the display and export byte format directly.
 #[derive(Clone)]
 pub struct FrameBuffer {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<f32>, // 4 floats per pixel (RGBA)
+    pub data: Vec<u8>, // 4 bytes per pixel (RGBA8)
 }
 
 impl FrameBuffer {
@@ -50,31 +54,33 @@ impl FrameBuffer {
         Self {
             width,
             height,
-            data: vec![0.0; size],
+            data: vec![0; size],
         }
     }
 
     pub fn from_rgba8(width: u32, height: u32, rgba8: &[u8]) -> Self {
         let mut fb = Self::new(width, height);
         let n = (width as usize) * (height as usize) * 4;
-        let src = &rgba8[..n.min(rgba8.len())];
-        for (f, &b) in fb.data.iter_mut().zip(src.iter()) {
-            *f = b as f32 / 255.0;
-        }
+        let copy_len = n.min(rgba8.len());
+        fb.data[..copy_len].copy_from_slice(&rgba8[..copy_len]);
         fb
     }
 
+    pub fn from_rgba8_vec(width: u32, height: u32, mut data: Vec<u8>) -> Self {
+        let n = (width as usize) * (height as usize) * 4;
+        if data.len() != n {
+            data.resize(n, 0);
+        }
+        Self { width, height, data }
+    }
+
+    #[inline]
+    pub fn as_rgba8(&self) -> &[u8] {
+        &self.data
+    }
+
     pub fn to_rgba8(&self) -> Vec<u8> {
-        let n = (self.width as usize) * (self.height as usize) * 4;
-        let mut out = vec![0u8; n];
-        out.par_chunks_mut(4096)
-            .zip(self.data.par_chunks(4096))
-            .for_each(|(out_chunk, in_chunk)| {
-                for (b, &f) in out_chunk.iter_mut().zip(in_chunk.iter()) {
-                    *b = (f.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                }
-            });
-        out
+        self.data.clone()
     }
 
     #[inline]
@@ -89,17 +95,17 @@ impl FrameBuffer {
 
     #[inline]
     pub fn row_bytes(&self) -> isize {
-        self.width as isize * 4 * std::mem::size_of::<f32>() as isize
+        self.width as isize * 4
     }
 
-    pub fn view(&self) -> ImageView<'_, f32> {
+    pub fn view(&self) -> ImageView<'_, u8> {
         unsafe {
             ImageView::new(self.data.as_ptr(), self.row_bytes(), self.rect())
                 .expect("Valid frame buffer view")
         }
     }
 
-    pub fn writer(&mut self) -> RowWriter<f32> {
+    pub fn writer(&mut self) -> RowWriter<u8> {
         let rect = self.rect();
         let row_bytes = self.row_bytes();
         unsafe {
@@ -109,7 +115,47 @@ impl FrameBuffer {
     }
 }
 
-/// Pipeline Parameter settings.
+/// One frame at camera-path-solving resolution, stored as 1-channel 8-bit luma.
+///
+/// The solver only ever looks at luma at roughly `ALIGN_BASE_WIDTH`. Storing
+/// 1 byte per pixel instead of replicated RGBA8 quarters track cache memory and
+/// feeds `Pyramid::build_luma8` directly with zero dot products.
+pub struct TrackFrame {
+    pub width: u32,
+    pub height: u32,
+    /// 8-bit greyscale, row-major (`width * height`).
+    pub luma: Vec<u8>,
+    /// Full-resolution pixels per tracking pixel. Warps solved here are lifted
+    /// with `tracking::track_to_full`.
+    pub scale: f64,
+}
+
+impl TrackFrame {
+    #[inline]
+    pub fn rect(&self) -> OfxRectI {
+        OfxRectI {
+            x1: 0,
+            y1: 0,
+            x2: self.width as i32,
+            y2: self.height as i32,
+        }
+    }
+
+    /// Expand to RGBA8 solely for the rare 16-pair `probe_track_model` scoring
+    /// step where `estimate_gain` takes an `ImageView<'_, u8>`.
+    pub fn to_rgba8(&self) -> Vec<u8> {
+        let mut rgba = vec![0u8; (self.width as usize) * (self.height as usize) * 4];
+        for (i, &g) in self.luma.iter().enumerate() {
+            let o = i * 4;
+            rgba[o] = g;
+            rgba[o + 1] = g;
+            rgba[o + 2] = g;
+            rgba[o + 3] = 255;
+        }
+        rgba
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct GuiParams {
     pub transform_mode: TransformMode,
@@ -162,7 +208,10 @@ impl Default for GuiParams {
     fn default() -> Self {
         Self {
             transform_mode: TransformMode::ApplyHere,
-            rotation_degrees: 5.0,
+            // Zero. A tilt is a fine thing for the demo clip to show off and a
+            // bad thing for "Reset to defaults" to apply to someone's footage;
+            // the GUI's demo loader sets its own angle instead.
+            rotation_degrees: 0.0,
             scale: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -201,7 +250,7 @@ pub struct PipelineScratch {
     pub accum: Vec<Accum>,
     pub stack: Vec<u32>,
     pub residual: Vec<u8>,
-    pub diffuse: Vec<crate::image::Rgba>,
+    pub diffuse: infill::DiffuseScratch,
     pub dt: DtScratch,
     pub template: Pyramid,
     pub probe: Pyramid,
@@ -227,10 +276,11 @@ pub struct PipelineScratch {
     pub last_pano_span: i32,
     pub last_pano_ghost: f32,
     pub last_pano_transform: Option<TransformMode>,
+    pub last_pano_match_exposure: bool,
 
     pub cached_frame_idx: Option<usize>,
     pub cached_geom: Option<(TransformMode, i64, i64, i64, i64, i64, i64)>,
-    pub cached_temporal: Option<(i32, bool, i64, i64)>,
+    pub cached_temporal: Option<(i32, bool, i64, i64, bool, i64, TrackModel, MotionMode, bool)>,
     pub cached_n_holes: usize,
 }
 
@@ -286,6 +336,14 @@ pub trait FrameSource {
     /// Total frames available. Panogif needs the whole run up front to size a
     /// canvas that will not change dimensions as the shot pans.
     fn source_len(&self) -> usize;
+
+    /// A frame at solving resolution, when the source can supply one.
+    ///
+    /// Defaulted so sources without a tracking copy — image sequences, the demo
+    /// generator — keep working on full-resolution frames unchanged.
+    fn get_track_frame(&self, _index: isize) -> Option<Arc<TrackFrame>> {
+        None
+    }
 }
 
 const MIN_LINK_INLIERS: f32 = 0.35;
@@ -363,27 +421,70 @@ fn probe_track_model(
         if is_cancelled(cancel) {
             return;
         }
-        let (Some(a), Some(b)) = (source.get_frame(n), source.get_frame(n + 1)) else {
-            continue;
+        // Probe on the tracking copy as well, so the choice is measured on the
+        // same signal it will be used with. Scoring stays a like-for-like
+        // comparison because every candidate is judged in the same space.
+        let track = match (source.get_track_frame(n), source.get_track_frame(n + 1)) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
         };
-        let rect = a.rect();
+        let track_rgba = track.as_ref().map(|(a, b)| {
+            let a_rgba = a.to_rgba8();
+            let b_rgba = b.to_rgba8();
+            (a_rgba, b_rgba, a.rect(), b.rect())
+        });
         for candidate in TrackModel::CANDIDATES {
-            let PipelineScratch { roll, probe, .. } = scratch;
-            if !build_pair(roll, probe, &a, &b, candidate, None, true) {
-                scratch.auto_track.record(candidate, None);
-                continue;
-            }
-            let scored = tracking::solve_and_score(
-                candidate,
-                &scratch.roll,
-                &scratch.probe,
-                Mat3::IDENTITY,
-                &a.view(),
-                &b.view(),
-                rect,
-                TransferFn::Bt709,
-                true,
-            );
+            let built = match &track {
+                Some((a, b)) => {
+                    let PipelineScratch { roll, probe, .. } = scratch;
+                    build_track_pair(roll, probe, a, b, candidate, true)
+                }
+                None => false,
+            };
+            let scored = if built {
+                let (a_rgba, b_rgba, a_rect, b_rect) = track_rgba.as_ref().unwrap();
+                let a_view = unsafe {
+                    ImageView::<u8>::new(a_rgba.as_ptr(), a_rect.width() as isize * 4, *a_rect)
+                        .expect("Valid track rgba view")
+                };
+                let b_view = unsafe {
+                    ImageView::<u8>::new(b_rgba.as_ptr(), b_rect.width() as isize * 4, *b_rect)
+                        .expect("Valid track rgba view")
+                };
+                tracking::solve_and_score(
+                    candidate,
+                    &scratch.roll,
+                    &scratch.probe,
+                    Mat3::IDENTITY,
+                    &a_view,
+                    &b_view,
+                    *a_rect,
+                    TransferFn::Bt709,
+                    true,
+                )
+            } else {
+                let (Some(fa), Some(fb)) = (source.get_frame(n), source.get_frame(n + 1)) else {
+                    scratch.auto_track.record(candidate, None);
+                    continue;
+                };
+                let rect = fa.rect();
+                let PipelineScratch { roll, probe, .. } = scratch;
+                if !build_pair(roll, probe, &fa, &fb, candidate, None, true) {
+                    scratch.auto_track.record(candidate, None);
+                    continue;
+                }
+                tracking::solve_and_score(
+                    candidate,
+                    &scratch.roll,
+                    &scratch.probe,
+                    Mat3::IDENTITY,
+                    &fa.view(),
+                    &fb.view(),
+                    rect,
+                    TransferFn::Bt709,
+                    true,
+                )
+            };
             scratch
                 .auto_track
                 .record(candidate, scored.map(|(_, _, sc)| sc));
@@ -401,16 +502,61 @@ fn probe_track_model(
     }
 }
 
+/// Which frame `PipelineScratch::roll` holds part-way through a link walk, and
+/// whether it was built from the tracking copy or the delivery frame. The two
+/// are in different coordinates, so a pyramid of one cannot stand in for the
+/// other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rolled {
+    frame: isize,
+    tracked: bool,
+}
+
+/// Build one side of a link solve under `model`.
+///
+/// Template and input are prepared identically, which is what lets the input of
+/// one solve serve as the template of the next.
+fn build_link_side<C: Component>(
+    pyr: &mut Pyramid,
+    view: &ImageView<'_, C>,
+    rect: OfxRectI,
+    model: TrackModel,
+) -> bool {
+    if !pyr.build(view, rect, ALIGN_BASE_WIDTH, ALIGN_LEVELS) {
+        return false;
+    }
+    tracking::prepare(pyr, model, view, None);
+    true
+}
+
+/// Build one side of a link solve directly from a 1-channel `TrackFrame`.
+fn build_track_side(pyr: &mut Pyramid, t: &TrackFrame, model: TrackModel) -> bool {
+    if !pyr.build_luma8(&t.luma, t.width as usize, t.height as usize, ALIGN_BASE_WIDTH, ALIGN_LEVELS)
+    {
+        return false;
+    }
+    if model.normalizes() {
+        pyr.normalize_local(tracking::LOCAL_CONTRAST_RADIUS);
+    }
+    pyr.clear_weight();
+    true
+}
+
 /// Solve one consecutive pair under the model in force.
 ///
 /// The model is settled before this is ever called — see [`probe_track_model`] —
 /// so there is one solve per pair and the cached links are all from the same
 /// model.
+///
+/// With `reuse_roll` the template is taken from `scratch.roll` as it stands
+/// instead of being rebuilt. On success the input has been moved into
+/// `scratch.roll`, ready to be the next pair's template.
 fn solve_link(
     scratch: &mut PipelineScratch,
-    t_fb: &FrameBuffer,
-    i_fb: &FrameBuffer,
+    full: Option<(&FrameBuffer, &FrameBuffer)>,
+    track: Option<(&TrackFrame, &TrackFrame)>,
     model: TrackModel,
+    reuse_roll: bool,
 ) -> Option<(Mat3, f32)> {
     let effective = if model == TrackModel::Auto {
         scratch.auto_track.chosen().unwrap_or(TrackModel::Raw)
@@ -418,11 +564,57 @@ fn solve_link(
         model
     };
     let PipelineScratch { roll, probe, .. } = scratch;
-    if !build_pair(roll, probe, t_fb, i_fb, effective, None, false) {
-        return None;
-    }
+
+    // Solve on the tracking copy when the source has one. It is the same pixels
+    // level 0 would have decimated to, so the solve is unchanged; the warp comes
+    // back in that copy's coordinates and has to be lifted.
+    let scale = if let Some((t, i)) = track {
+        if !reuse_roll && !build_track_side(roll, t, effective) {
+            return None;
+        }
+        if !build_track_side(probe, i, effective) {
+            return None;
+        }
+        t.scale
+    } else {
+        let (t, i) = full?;
+        if !reuse_roll && !build_link_side(roll, &t.view(), t.rect(), effective) {
+            return None;
+        }
+        if !build_link_side(probe, &i.view(), i.rect(), effective) {
+            return None;
+        }
+        1.0
+    };
+
+    // Done here rather than after the swap below, so the last frame of a walk
+    // never pays for gradients nothing will use.
+    roll.prepare_template();
     let a = crate::motion::estimate_affine_with(roll, probe, Mat3::IDENTITY, effective.align_opts());
-    Some((a.warp, a.inlier_ratio))
+    std::mem::swap(roll, probe);
+    Some((tracking::track_to_full(a.warp, scale), a.inlier_ratio))
+}
+
+/// Build a template/input pair from solving-resolution frames.
+fn build_track_pair(
+    template: &mut Pyramid,
+    input: &mut Pyramid,
+    t: &TrackFrame,
+    i: &TrackFrame,
+    model: TrackModel,
+    input_as_template: bool,
+) -> bool {
+    if !build_track_side(template, t, model) {
+        return false;
+    }
+    if !build_track_side(input, i, model) {
+        return false;
+    }
+    template.prepare_template();
+    if input_as_template {
+        input.prepare_template();
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -484,6 +676,7 @@ fn ensure_pipeline_links(
 
         if let Some(start_n) = missing_start {
             let mut dead_from: Option<isize> = None;
+            let mut rolled: Option<Rolled> = None;
             for n in (lo..=start_n).rev() {
                 if is_cancelled(cancel) {
                     return;
@@ -495,15 +688,36 @@ fn ensure_pipeline_links(
                     }
                     continue;
                 }
-                let (Some(curr_fb), Some(next_fb)) = (source.get_frame(n), source.get_frame(n + 1)) else {
+                // Prefer the solving-resolution copy, and when it exists do not
+                // touch the delivery frames at all — decoding both would make
+                // the tracking copy pure overhead instead of a saving.
+                let tb = source.get_track_frame(n);
+                let ta = source.get_track_frame(n + 1);
+                let tracked = ta.is_some() && tb.is_some();
+                let reuse = rolled == Some(Rolled { frame: n + 1, tracked });
+                let solved = match (&ta, &tb) {
+                    (Some(a), Some(b)) => solve_link(
+                        scratch,
+                        None,
+                        Some((a.as_ref(), b.as_ref())),
+                        track_model,
+                        reuse,
+                    ),
+                    _ => {
+                        let (Some(curr_fb), Some(next_fb)) =
+                            (source.get_frame(n), source.get_frame(n + 1))
+                        else {
+                            dead_from = Some(n);
+                            break;
+                        };
+                        solve_link(scratch, Some((&next_fb, &curr_fb)), None, track_model, reuse)
+                    }
+                };
+                let Some((warp, inl)) = solved else {
                     dead_from = Some(n);
                     break;
                 };
-                let Some((warp, inl)) = solve_link(scratch, &next_fb, &curr_fb, track_model)
-                else {
-                    dead_from = Some(n);
-                    break;
-                };
+                rolled = Some(Rolled { frame: n, tracked });
                 if inl < MIN_LINK_INLIERS {
                     dead_from = Some(n);
                     break;
@@ -539,6 +753,7 @@ fn ensure_pipeline_links(
 
         if let Some(start_n) = missing_start {
             let mut dead_from: Option<isize> = None;
+            let mut rolled: Option<Rolled> = None;
             for n in start_n..hi {
                 if is_cancelled(cancel) {
                     return;
@@ -550,15 +765,33 @@ fn ensure_pipeline_links(
                     }
                     continue;
                 }
-                let (Some(curr_fb), Some(next_fb)) = (source.get_frame(n), source.get_frame(n + 1)) else {
+                let ta = source.get_track_frame(n);
+                let tb = source.get_track_frame(n + 1);
+                let tracked = ta.is_some() && tb.is_some();
+                let reuse = rolled == Some(Rolled { frame: n, tracked });
+                let solved = match (&ta, &tb) {
+                    (Some(a), Some(b)) => solve_link(
+                        scratch,
+                        None,
+                        Some((a.as_ref(), b.as_ref())),
+                        track_model,
+                        reuse,
+                    ),
+                    _ => {
+                        let (Some(curr_fb), Some(next_fb)) =
+                            (source.get_frame(n), source.get_frame(n + 1))
+                        else {
+                            dead_from = Some(n);
+                            break;
+                        };
+                        solve_link(scratch, Some((&curr_fb, &next_fb)), None, track_model, reuse)
+                    }
+                };
+                let Some((warp, inl)) = solved else {
                     dead_from = Some(n);
                     break;
                 };
-                let Some((warp, inl)) = solve_link(scratch, &curr_fb, &next_fb, track_model)
-                else {
-                    dead_from = Some(n);
-                    break;
-                };
+                rolled = Some(Rolled { frame: n + 1, tracked });
                 if inl < MIN_LINK_INLIERS {
                     dead_from = Some(n);
                     break;
@@ -668,8 +901,8 @@ const EXPOSURE_STRIDE: usize = 8;
 const MAX_EXPOSURE_RATIO: f32 = 16.0;
 
 fn measure_exposure(
-    from: &ImageView<'_, f32>,
-    to: &ImageView<'_, f32>,
+    from: &ImageView<'_, u8>,
+    to: &ImageView<'_, u8>,
     from_to_to: Mat3,
     enabled: bool,
 ) -> Correction {
@@ -713,6 +946,8 @@ pub fn ensure_photo_links(
         stride: 8,
         ..Default::default()
     };
+    // Reuse the previous step's `n + 1` frame as `n` to halve cache lookups.
+    let mut prev: Option<(i64, Arc<FrameBuffer>)> = None;
     for n in lo..hi {
         if scratch.photo.has(n) {
             continue;
@@ -722,10 +957,20 @@ pub fn ensure_photo_links(
         }
         let Some(link) = scratch.traj.chain(n, n + 1) else {
             scratch.photo.insert(n, PhotoLink::UNKNOWN, lo);
+            prev = None;
             continue;
         };
-        let (Some(a), Some(b)) = (source.get_frame(n as isize), source.get_frame(n as isize + 1))
-        else {
+        let a = match prev.take() {
+            Some((idx, fb)) if idx == n => fb,
+            _ => match source.get_frame(n as isize) {
+                Some(fb) => fb,
+                None => {
+                    scratch.photo.insert(n, PhotoLink::UNKNOWN, lo);
+                    continue;
+                }
+            },
+        };
+        let Some(b) = source.get_frame(n as isize + 1) else {
             scratch.photo.insert(n, PhotoLink::UNKNOWN, lo);
             continue;
         };
@@ -733,6 +978,7 @@ pub fn ensure_photo_links(
         scratch
             .photo
             .insert(n, fit.map_or(PhotoLink::UNKNOWN, |f| f.link), lo);
+        prev = Some((n + 1, b));
     }
 }
 
@@ -919,11 +1165,13 @@ pub fn render_frame_cancellable(
     if scratch.last_pano_span != params.pano_span
         || scratch.last_pano_ghost != params.ghost_threshold
         || scratch.last_pano_transform != Some(params.transform_mode)
+        || scratch.last_pano_match_exposure != params.match_exposure
     {
         scratch.panorama = Panorama::new();
         scratch.last_pano_span = params.pano_span;
         scratch.last_pano_ghost = params.ghost_threshold;
         scratch.last_pano_transform = Some(params.transform_mode);
+        scratch.last_pano_match_exposure = params.match_exposure;
     }
 
     let pivot = Vec2 {
@@ -942,6 +1190,12 @@ pub fn render_frame_cancellable(
     };
     let canvas_to_src_now = m_now.inverse();
 
+    let pano_needed = params.pano_span > 0
+        && (params.border_source > 0.0
+            || params.debug == DebugView::BorderOrigin
+            || params.debug == DebugView::TemporalDepth);
+    let want_nearest = params.border_source < 1.0 || !pano_needed;
+
     let geom_key = (
         params.transform_mode,
         (params.rotation_degrees * 1000.0) as i64,
@@ -956,14 +1210,23 @@ pub fn render_frame_cancellable(
         params.use_future,
         (params.temporal_decay * 1000.0) as i64,
         (params.ghost_threshold * 1000.0) as i64,
+        params.match_exposure,
+        (params.nearest_priority * 1000.0) as i64,
+        params.track_model,
+        params.motion_mode,
+        want_nearest,
     );
 
     let can_reuse_accum = scratch.cached_frame_idx == Some(current_index)
         && scratch.cached_geom == Some(geom_key)
         && scratch.cached_temporal == Some(temp_key);
 
-    let n_holes = if can_reuse_accum {
-        scratch.cached_n_holes
+    let (n_holes, pano_ready) = if can_reuse_accum {
+        let h = scratch.cached_n_holes;
+        let pr = h > 0
+            && pano_needed
+            && ensure_pipeline_panorama(source, current_index as isize, win, scratch, params, cancel);
+        (h, pr)
     } else {
         if is_cancelled(cancel) {
             return None;
@@ -993,6 +1256,7 @@ pub fn render_frame_cancellable(
         let holes_count = scratch.holes.len();
         scratch.ensure_holes(holes_count);
 
+        let mut pano_ready = false;
         if holes_count > 0 {
             let PipelineScratch { mask, off, dt, .. } = scratch;
             let _ = distance_transform_with_scratch(
@@ -1028,7 +1292,16 @@ pub fn render_frame_cancellable(
                 return None;
             }
 
-            let template_ready = if params.motion_mode == MotionMode::Estimated {
+            // Build panorama before streaming so pure-consensus mode skips the
+            // per-frame search loop altogether.
+            pano_ready = pano_needed
+                && ensure_pipeline_panorama(source, current_index as isize, win, scratch, params, cancel);
+            if is_cancelled(cancel) {
+                return None;
+            }
+
+            let run_streaming = params.border_source < 1.0 || !pano_ready;
+            let template_ready = if run_streaming && params.motion_mode == MotionMode::Estimated {
                 let ok = scratch.template.build(&src_view, win, ALIGN_BASE_WIDTH, ALIGN_LEVELS);
                 if ok {
                     scratch.template.prepare_template();
@@ -1038,7 +1311,7 @@ pub fn render_frame_cancellable(
                 false
             };
 
-            if params.temporal_window > 0 {
+            if run_streaming && params.temporal_window > 0 {
                 let PipelineScratch {
                     holes,
                     accum,
@@ -1133,7 +1406,7 @@ pub fn render_frame_cancellable(
         scratch.cached_geom = Some(geom_key);
         scratch.cached_temporal = Some(temp_key);
         scratch.cached_n_holes = holes_count;
-        holes_count
+        (holes_count, pano_ready)
     };
 
     if n_holes == 0 {
@@ -1174,7 +1447,6 @@ pub fn render_frame_cancellable(
         return None;
     }
 
-    let pano_ready = ensure_pipeline_panorama(source, current_index as isize, win, scratch, params, cancel);
     let pano_src = if pano_ready {
         scratch
             .panorama
@@ -1231,8 +1503,8 @@ pub fn render_frame_cancellable(
             residual,
         );
 
-        if params.debug == DebugView::Off {
-            infill::diffuse_into(&dst_writer, win, residual, diffuse);
+        if params.debug == DebugView::Off && params.fallback == FallbackFill::Diffuse {
+            infill::diffuse_into_with_scratch(&dst_writer, win, residual, diffuse);
         }
     }
 
@@ -1247,4 +1519,116 @@ pub fn render_frame(
     scratch: &mut PipelineScratch,
 ) -> Option<FrameBuffer> {
     render_frame_cancellable(current_index, source, params, scratch, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::sequence::ImageSequence;
+    use crate::motion::estimate_affine_with;
+
+    const LEN: usize = 9;
+
+    /// The synthetic clip, optionally with a half-size tracking copy.
+    struct Clip {
+        seq: ImageSequence,
+        track: bool,
+    }
+
+    impl Clip {
+        fn new(track: bool) -> Clip {
+            Clip { seq: ImageSequence::synthetic_demo(160, 240, LEN), track }
+        }
+    }
+
+    impl FrameSource for Clip {
+        fn source_len(&self) -> usize {
+            LEN
+        }
+        fn get_frame(&self, i: isize) -> Option<Arc<FrameBuffer>> {
+            usize::try_from(i).ok().and_then(|i| self.seq.get_or_load(i))
+        }
+        fn get_track_frame(&self, i: isize) -> Option<Arc<TrackFrame>> {
+            if !self.track {
+                return None;
+            }
+            let fb = self.get_frame(i)?;
+            let (w, h) = (fb.width / 2, fb.height / 2);
+            let mut luma = Vec::with_capacity((w * h) as usize);
+            let view = fb.view();
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    luma.push((crate::math::luma(&view.pixel(x * 2, y * 2)) * 255.0 + 0.5) as u8);
+                }
+            }
+            Some(Arc::new(TrackFrame { width: w, height: h, luma, scale: 2.0 }))
+        }
+    }
+
+    /// `W(a -> b)` from pyramids built fresh for this pair alone.
+    fn fresh(src: &Clip, a: isize, b: isize, model: TrackModel) -> Mat3 {
+        let (mut t, mut i) = (Pyramid::new(), Pyramid::new());
+        let scale = if src.track {
+            let (fa, fb) = (src.get_track_frame(a).unwrap(), src.get_track_frame(b).unwrap());
+            assert!(build_track_side(&mut t, &fa, model));
+            assert!(build_track_side(&mut i, &fb, model));
+            fa.scale
+        } else {
+            let (fa, fb) = (src.get_frame(a).unwrap(), src.get_frame(b).unwrap());
+            assert!(build_link_side(&mut t, &fa.view(), fa.rect(), model));
+            assert!(build_link_side(&mut i, &fb.view(), fb.rect(), model));
+            1.0
+        };
+        t.prepare_template();
+        let a = estimate_affine_with(&t, &i, Mat3::IDENTITY, model.align_opts());
+        tracking::track_to_full(a.warp, scale)
+    }
+
+    fn assert_walk_matches_fresh(src: &Clip, model: TrackModel, presolved: Option<i64>) {
+        let (reference, last) = (4isize, LEN as isize - 1);
+        let mut scratch = PipelineScratch { track_effective: Some(model), ..Default::default() };
+        if let Some(n) = presolved {
+            let link = Link { warp: Mat3::IDENTITY, confidence: 1.0 };
+            scratch.traj.insert(n, link, reference as i64);
+        }
+        ensure_pipeline_links(src, reference, 0, last, &mut scratch, MotionMode::Hybrid, model, None);
+
+        let rect = src.get_frame(0).unwrap().rect();
+        for n in 0..last {
+            if presolved == Some(n as i64) {
+                continue;
+            }
+            // The backward walk solves the pair the other way and inverts it.
+            let want = if n < reference {
+                fresh(src, n + 1, n, model).inverse()
+            } else {
+                fresh(src, n, n + 1, model)
+            };
+            let got = scratch.traj.get(n as i64).expect("link was solved");
+            assert!(got.confidence > 0.0, "{} link {n} did not solve", model.name());
+            let off = tracking::cycle_error(got.warp, want.inverse(), rect);
+            assert!(off < 1e-3, "{} link {n} is off by {off} px", model.name());
+        }
+    }
+
+    /// Carrying the pyramid from one link to the next is an optimisation, so it
+    /// has to give the links a fresh pair of pyramids would.
+    #[test]
+    fn rolled_pyramids_give_the_same_links() {
+        for track in [false, true] {
+            let src = Clip::new(track);
+            for model in [TrackModel::Raw, TrackModel::LocalContrast, TrackModel::GainBias] {
+                assert_walk_matches_fresh(&src, model, None);
+            }
+        }
+    }
+
+    /// Stepping over an already-solved link leaves the wrong frame in `roll`.
+    #[test]
+    fn a_skipped_link_does_not_reuse_a_stale_pyramid() {
+        let src = Clip::new(false);
+        for presolved in [2, 5] {
+            assert_walk_matches_fresh(&src, TrackModel::Raw, Some(presolved));
+        }
+    }
 }

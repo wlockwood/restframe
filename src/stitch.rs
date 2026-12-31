@@ -135,6 +135,12 @@ impl Accum {
     /// further away. That is what stops the fill being assembled out of frame
     /// edges, and it is why this is one pass rather than two.
     ///
+    /// `edge_w` and `recency` are separate because they answer different
+    /// questions. Ownership is about how well the contributor *saw* the pixel,
+    /// which is `edge_w` alone; `recency` only scales how much the sample counts
+    /// in an average. Folding the two together makes every frame of a decayed
+    /// window look like a grazing one, so nothing is ever strongly owned.
+    ///
     /// Returns `true` when the pixel became strongly owned as a result, which is
     /// what the driver counts to decide it has fetched enough frames.
     #[inline]
@@ -142,10 +148,16 @@ impl Accum {
         &mut self,
         color: &Rgba,
         edge_w: f32,
+        recency: f32,
         ghost_threshold: f32,
         first_writer: f32,
     ) -> bool {
-        if edge_w <= 0.0 || !edge_w.is_finite() || !color.iter().all(|c| c.is_finite()) {
+        let weight = edge_w * recency;
+        if edge_w <= 0.0
+            || weight <= 0.0
+            || !weight.is_finite()
+            || !color.iter().all(|c| c.is_finite())
+        {
             return false;
         }
         let l = luma(color);
@@ -162,12 +174,12 @@ impl Accum {
             // the consensus this pixel is judged against should be the frame the
             // pixel is actually made of.
             self.sum = [
-                color[0] * edge_w,
-                color[1] * edge_w,
-                color[2] * edge_w,
-                color[3] * edge_w,
+                color[0] * weight,
+                color[1] * weight,
+                color[2] * weight,
+                color[3] * weight,
             ];
-            self.weight = edge_w;
+            self.weight = weight;
             self.anchor = l;
             self.layers = 1;
             self.flags = if strong { OWNED_STRONGLY } else { 0 };
@@ -178,7 +190,7 @@ impl Accum {
         if (l - self.anchor).abs() > ghost_threshold {
             return false;
         }
-        let w = edge_w * (1.0 - first_writer.clamp(0.0, 1.0));
+        let w = weight * (1.0 - first_writer.clamp(0.0, 1.0));
         if w > 0.0 {
             for (sm, c) in self.sum.iter_mut().zip(color.iter()) {
                 *sm += c * w;
@@ -234,10 +246,22 @@ impl DtScratch {
         let n = w * h;
         if self.col_sites.len() < n {
             self.col_sites.resize(n, -1);
+        }
+        if self.col_dist_sq.len() < n {
             self.col_dist_sq.resize(n, i32::MAX);
-            self.v.resize((w + 1) * h, 0);
-            self.z.resize((w + 2) * h, 0.0);
+        }
+        let v_len = (w + 1) * h;
+        if self.v.len() < v_len {
+            self.v.resize(v_len, 0);
+        }
+        let z_len = (w + 2) * h;
+        if self.z.len() < z_len {
+            self.z.resize(z_len, 0.0);
+        }
+        if self.last_y.len() < w {
             self.last_y.resize(w, -1);
+        }
+        if self.next_y.len() < w {
             self.next_y.resize(w, -1);
         }
     }
@@ -290,57 +314,71 @@ pub fn distance_transform_with_scratch(
     scratch.ensure(w, h);
     let col_sites = &mut scratch.col_sites[..w * h];
     let col_dist_sq = &mut scratch.col_dist_sq[..w * h];
-    let last_y = &mut scratch.last_y[..w];
-    let next_y = &mut scratch.next_y[..w];
     let v_scratch = &mut scratch.v[..(w + 1) * h];
     let z_scratch = &mut scratch.z[..(w + 2) * h];
 
-    last_y.fill(-1);
-    for y in 0..h {
-        let row_mask = &mask[y * w..(y + 1) * w];
-        let row_sites = &mut col_sites[y * w..(y + 1) * w];
-        for x in 0..w {
-            if row_mask[x] == NATIVE {
-                last_y[x] = y as i32;
-            }
-            row_sites[x] = last_y[x] as i16;
-        }
-    }
+    // Pass 1: parallel vertical sweeps in cache-friendly 64-column strips.
+    const STRIP_W: usize = 64;
+    let num_strips = w.div_ceil(STRIP_W);
+    let col_sites_addr = col_sites.as_mut_ptr() as usize;
+    let col_dist_addr = col_dist_sq.as_mut_ptr() as usize;
+    (0..num_strips).into_par_iter().for_each(|strip| {
+        let x0 = strip * STRIP_W;
+        let sw = (w - x0).min(STRIP_W);
+        let mut last_y = [-1i32; STRIP_W];
+        let mut next_y = [-1i32; STRIP_W];
+        let cs_ptr = col_sites_addr as *mut i16;
+        let cd_ptr = col_dist_addr as *mut i32;
 
-    next_y.fill(-1);
-    for y in (0..h).rev() {
-        let row_mask = &mask[y * w..(y + 1) * w];
-        let row_sites = &mut col_sites[y * w..(y + 1) * w];
-        let row_dist = &mut col_dist_sq[y * w..(y + 1) * w];
-        for x in 0..w {
-            if row_mask[x] == NATIVE {
-                next_y[x] = y as i32;
-            }
-            let prev_y = row_sites[x] as i32;
-            let n_y = next_y[x];
-            let best = match (prev_y >= 0, n_y >= 0) {
-                (true, true) => {
-                    let d_prev = (y as i32 - prev_y).abs();
-                    let d_next = (n_y - y as i32).abs();
-                    if d_prev <= d_next {
-                        prev_y
-                    } else {
-                        n_y
-                    }
+        for y in 0..h {
+            let row_base = y * w + x0;
+            let row_mask = &mask[row_base..row_base + sw];
+            // SAFETY: each strip owns disjoint columns `[x0, x0 + sw)` in every row.
+            let row_sites = unsafe { std::slice::from_raw_parts_mut(cs_ptr.add(row_base), sw) };
+            for x in 0..sw {
+                if row_mask[x] == NATIVE {
+                    last_y[x] = y as i32;
                 }
-                (true, false) => prev_y,
-                (false, true) => n_y,
-                (false, false) => -1,
-            };
-            row_sites[x] = best as i16;
-            if best >= 0 {
-                let dy = y as i32 - best;
-                row_dist[x] = dy * dy;
-            } else {
-                row_dist[x] = i32::MAX;
+                row_sites[x] = last_y[x] as i16;
             }
         }
-    }
+
+        for y in (0..h).rev() {
+            let row_base = y * w + x0;
+            let row_mask = &mask[row_base..row_base + sw];
+            // SAFETY: disjoint column strip, as above.
+            let row_sites = unsafe { std::slice::from_raw_parts_mut(cs_ptr.add(row_base), sw) };
+            let row_dist = unsafe { std::slice::from_raw_parts_mut(cd_ptr.add(row_base), sw) };
+            for x in 0..sw {
+                if row_mask[x] == NATIVE {
+                    next_y[x] = y as i32;
+                }
+                let prev_y = row_sites[x] as i32;
+                let n_y = next_y[x];
+                let best = match (prev_y >= 0, n_y >= 0) {
+                    (true, true) => {
+                        let d_prev = y as i32 - prev_y;
+                        let d_next = n_y - y as i32;
+                        if d_prev <= d_next {
+                            prev_y
+                        } else {
+                            n_y
+                        }
+                    }
+                    (true, false) => prev_y,
+                    (false, true) => n_y,
+                    (false, false) => -1,
+                };
+                row_sites[x] = best as i16;
+                if best >= 0 {
+                    let dy = y as i32 - best;
+                    row_dist[x] = dy * dy;
+                } else {
+                    row_dist[x] = i32::MAX;
+                }
+            }
+        }
+    });
 
     // Pass 2: Felzenszwalb-Huttenlocher 1D parabolic envelope along rows in parallel.
     off.par_chunks_mut(w)
@@ -451,13 +489,13 @@ pub fn build_hole_list(mask: &[u8], holes: &mut Vec<u32>) {
         }
         return;
     }
-    let chunk_size = 4096;
+    let chunk_size = 65536;
     let local_holes: Vec<Vec<u32>> = mask
         .par_chunks(chunk_size)
         .enumerate()
         .map(|(chunk_idx, chunk)| {
             let base = (chunk_idx * chunk_size) as u32;
-            let mut list = Vec::with_capacity(chunk.len() / 4);
+            let mut list = Vec::new();
             for (i, &m) in chunk.iter().enumerate() {
                 if m == HOLE {
                     list.push(base + i as u32);
@@ -575,12 +613,12 @@ mod tests {
     fn the_nearest_frame_that_saw_it_owns_it() {
         let mut a = Accum::EMPTY;
         // Nearest frame, seen with room to spare.
-        assert!(a.offer_nearest(&rgba(0.8), 1.0, 1.0, 1.0));
+        assert!(a.offer_nearest(&rgba(0.8), 1.0, 1.0, 1.0, 1.0));
         assert!(a.owned_strongly());
         // Two further frames, both disagreeing. At full priority they cannot
         // move it.
-        a.offer_nearest(&rgba(0.2), 1.0, 1.0, 1.0);
-        a.offer_nearest(&rgba(0.2), 1.0, 1.0, 1.0);
+        a.offer_nearest(&rgba(0.2), 1.0, 1.0, 1.0, 1.0);
+        a.offer_nearest(&rgba(0.2), 1.0, 1.0, 1.0, 1.0);
         assert!((a.resolved()[0] - 0.8).abs() < 1e-6);
         assert_eq!(a.layers, 3);
     }
@@ -588,16 +626,16 @@ mod tests {
     #[test]
     fn zero_priority_is_the_old_flat_average() {
         let mut a = Accum::EMPTY;
-        a.offer_nearest(&rgba(0.8), 1.0, 1.0, 0.0);
-        a.offer_nearest(&rgba(0.4), 1.0, 1.0, 0.0);
+        a.offer_nearest(&rgba(0.8), 1.0, 1.0, 1.0, 0.0);
+        a.offer_nearest(&rgba(0.4), 1.0, 1.0, 1.0, 0.0);
         assert!((a.resolved()[0] - 0.6).abs() < 1e-6);
     }
 
     #[test]
     fn priority_between_the_two_leans_on_the_owner() {
         let mut a = Accum::EMPTY;
-        a.offer_nearest(&rgba(1.0), 1.0, 1.0, 0.75);
-        a.offer_nearest(&rgba(0.0), 1.0, 1.0, 0.75);
+        a.offer_nearest(&rgba(1.0), 1.0, 1.0, 1.0, 0.75);
+        a.offer_nearest(&rgba(0.0), 1.0, 1.0, 1.0, 0.75);
         // Owner keeps weight 1, the later frame contributes 0.25.
         assert!((a.resolved()[0] - 0.8).abs() < 1e-6);
     }
@@ -609,10 +647,10 @@ mod tests {
     fn a_confident_sample_takes_over_from_a_grazing_one() {
         let mut a = Accum::EMPTY;
         // Nearest frame, but the sample sits right at its border.
-        assert!(!a.offer_nearest(&rgba(0.2), 0.1, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(0.2), 0.1, 1.0, 1.0, 1.0));
         assert!(!a.owned_strongly());
         // A further frame saw it well inside: it takes ownership outright.
-        assert!(a.offer_nearest(&rgba(0.9), 1.0, 1.0, 1.0));
+        assert!(a.offer_nearest(&rgba(0.9), 1.0, 1.0, 1.0, 1.0));
         assert!(a.owned_strongly());
         assert!((a.resolved()[0] - 0.9).abs() < 1e-6);
     }
@@ -620,9 +658,9 @@ mod tests {
     #[test]
     fn a_strong_owner_is_never_displaced() {
         let mut a = Accum::EMPTY;
-        assert!(a.offer_nearest(&rgba(0.9), 1.0, 1.0, 1.0));
+        assert!(a.offer_nearest(&rgba(0.9), 1.0, 1.0, 1.0, 1.0));
         // Another equally confident sample arrives later; ownership stands.
-        assert!(!a.offer_nearest(&rgba(0.1), 1.0, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(0.1), 1.0, 1.0, 1.0, 1.0));
         assert!((a.resolved()[0] - 0.9).abs() < 1e-6);
     }
 
@@ -631,16 +669,16 @@ mod tests {
     #[test]
     fn takeover_reseats_the_ghost_anchor() {
         let mut a = Accum::EMPTY;
-        a.offer_nearest(&rgba(0.2), 0.1, 0.05, 1.0); // weak owner, anchor 0.2
-        a.offer_nearest(&rgba(0.9), 1.0, 0.05, 1.0); // takes over, anchor 0.9
+        a.offer_nearest(&rgba(0.2), 0.1, 1.0, 0.05, 1.0); // weak owner, anchor 0.2
+        a.offer_nearest(&rgba(0.9), 1.0, 1.0, 0.05, 1.0); // takes over, anchor 0.9
         assert_eq!(a.layers, 1);
 
         // Agrees with the new owner: accepted as a refinement.
-        a.offer_nearest(&rgba(0.88), 1.0, 0.05, 0.0);
+        a.offer_nearest(&rgba(0.88), 1.0, 1.0, 0.05, 0.0);
         assert_eq!(a.layers, 2);
 
         // Agrees only with the anchor the displaced owner had: refused.
-        a.offer_nearest(&rgba(0.21), 1.0, 0.05, 0.0);
+        a.offer_nearest(&rgba(0.21), 1.0, 1.0, 0.05, 0.0);
         assert_eq!(a.layers, 2);
         assert!(a.resolved()[0] > 0.85);
     }
@@ -648,9 +686,9 @@ mod tests {
     #[test]
     fn a_refinement_that_disagrees_is_still_refused() {
         let mut a = Accum::EMPTY;
-        a.offer_nearest(&rgba(0.5), 1.0, 0.05, 0.5);
+        a.offer_nearest(&rgba(0.5), 1.0, 1.0, 0.05, 0.5);
         // Far outside the ghost threshold: a moving object, not this background.
-        assert!(!a.offer_nearest(&rgba(0.95), 1.0, 0.05, 0.5));
+        assert!(!a.offer_nearest(&rgba(0.95), 1.0, 1.0, 0.05, 0.5));
         assert_eq!(a.layers, 1);
         assert!((a.resolved()[0] - 0.5).abs() < 1e-6);
     }
@@ -660,17 +698,38 @@ mod tests {
         // What the driver counts to decide it has fetched enough frames: a hole
         // held only by a grazing sample is not yet covered.
         let mut a = Accum::EMPTY;
-        assert!(!a.offer_nearest(&rgba(0.5), 0.3, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(0.5), 0.3, 1.0, 1.0, 1.0));
         assert!(a.is_filled());
         assert!(!a.owned_strongly());
+    }
+
+    /// Recency scales a sample's vote. It must not decide whether the frame saw
+    /// the pixel well, or any decay below 1 makes strong ownership unreachable.
+    #[test]
+    fn recency_does_not_weaken_ownership() {
+        let mut a = Accum::EMPTY;
+        // The nearest frame only grazes the pixel...
+        assert!(!a.offer_nearest(&rgba(0.2), 0.1, 0.85, 1.0, 1.0));
+        // ...so an older frame that saw it properly takes over, decay and all.
+        assert!(a.offer_nearest(&rgba(0.9), 1.0, 0.2, 1.0, 1.0));
+        assert!(a.owned_strongly());
+        assert!((a.resolved()[0] - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn recency_still_weights_the_average() {
+        let mut a = Accum::EMPTY;
+        a.offer_nearest(&rgba(1.0), 1.0, 1.0, 1.0, 0.0);
+        a.offer_nearest(&rgba(0.0), 1.0, 0.25, 1.0, 0.0);
+        assert!((a.resolved()[0] - 0.8).abs() < 1e-6);
     }
 
     #[test]
     fn nonsense_samples_are_ignored() {
         let mut a = Accum::EMPTY;
-        assert!(!a.offer_nearest(&rgba(0.5), 0.0, 1.0, 1.0));
-        assert!(!a.offer_nearest(&rgba(f32::NAN), 1.0, 1.0, 1.0));
-        assert!(!a.offer_nearest(&rgba(0.5), f32::INFINITY, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(0.5), 0.0, 1.0, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(f32::NAN), 1.0, 1.0, 1.0, 1.0));
+        assert!(!a.offer_nearest(&rgba(0.5), f32::INFINITY, 1.0, 1.0, 1.0));
         assert_eq!(a.layers, 0);
         assert!(!a.is_filled());
     }
@@ -790,5 +849,20 @@ mod tests {
         a_half.offer_weighted(&[0.8, 0.8, 0.8, 1.0], 1.0, 1.0, 0.5);
         assert_eq!(a_half.layers, 2);
         assert!((a_half.resolved()[0] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dt_scratch_handles_portrait_to_landscape_same_area() {
+        let mut scratch = DtScratch::default();
+        let mut mask_p = vec![HOLE; 100 * 200];
+        mask_p[50] = NATIVE;
+        let mut off_p = vec![[0i16; 2]; 100 * 200];
+        assert!(distance_transform_with_scratch(&mask_p, 100, 200, &mut off_p, &mut scratch));
+
+        // Same area (20_000), wider width (200 > 100): must grow `last_y`, `next_y`, `v`, `z`.
+        let mut mask_l = vec![HOLE; 200 * 100];
+        mask_l[100] = NATIVE;
+        let mut off_l = vec![[0i16; 2]; 200 * 100];
+        assert!(distance_transform_with_scratch(&mask_l, 200, 100, &mut off_l, &mut scratch));
     }
 }

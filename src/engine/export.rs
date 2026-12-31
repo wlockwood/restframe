@@ -112,6 +112,7 @@ pub fn start_export(
     let (tx, rx) = crossbeam_channel::unbounded();
 
     thread::spawn(move || {
+        crate::priority::lower_current_thread_priority();
         run_export_thread(sequence, config, cancel_flag_thread, tx);
     });
 
@@ -168,6 +169,7 @@ pub fn run_export_thread(
             .join(format!("{}.{}", config.filename, config.format.extension()));
 
         let mut cmd = Command::new("ffmpeg");
+        crate::priority::configure_background_command(&mut cmd);
         cmd.arg("-y")
             .arg("-f")
             .arg("rawvideo")
@@ -332,8 +334,7 @@ pub fn run_export_thread(
 
         if let Some(child) = &mut ffmpeg_child {
             if let Some(stdin) = child.stdin.as_mut() {
-                let bytes = out_fb.to_rgba8();
-                if let Err(e) = stdin.write_all(&bytes) {
+                if let Err(e) = stdin.write_all(out_fb.as_rgba8()) {
                     let _ = progress_tx.send(ExportProgress {
                         current: processed,
                         total,

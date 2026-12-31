@@ -45,12 +45,32 @@ struct Level {
     h: usize,
 }
 
+/// Reusable heap buffers for the pull-push diffusion fill so steady-state
+/// renders allocate nothing.
+#[derive(Default)]
+pub struct DiffuseScratch {
+    color: Vec<Rgba>,
+    known: Vec<u8>,
+    levels: Vec<Level>,
+}
+
 /// Fill every pixel where `known[i] == 0`, using the pixels where it is nonzero.
 ///
 /// `color` is read and written in place; known pixels are left exactly as they
 /// were. Returns `false` when nothing is known and there is therefore nothing to
 /// interpolate from, in which case `color` is untouched.
 pub fn diffuse_fill(color: &mut [Rgba], known: &[u8], w: usize, h: usize) -> bool {
+    let mut levels = Vec::new();
+    diffuse_fill_with_scratch(color, known, w, h, &mut levels)
+}
+
+fn diffuse_fill_with_scratch(
+    color: &mut [Rgba],
+    known: &[u8],
+    w: usize,
+    h: usize,
+    levels: &mut Vec<Level>,
+) -> bool {
     debug_assert_eq!(color.len(), w * h);
     debug_assert_eq!(known.len(), w * h);
     if w == 0 || h == 0 {
@@ -64,34 +84,69 @@ pub fn diffuse_fill(color: &mut [Rgba], known: &[u8], w: usize, h: usize) -> boo
     }
 
     // Level 0 carries the known pixels at full coverage.
-    let mut levels: Vec<Level> = Vec::new();
-    let base = Level {
-        color: color
-            .par_iter()
-            .zip(known.par_iter())
-            .map(|(c, &k)| if k != 0 { *c } else { [0.0; 4] })
-            .collect(),
-        weight: known
-            .par_iter()
-            .map(|&k| if k != 0 { 1.0f32 } else { 0.0 })
-            .collect(),
-        w,
-        h,
-    };
-    levels.push(base);
+    if levels.is_empty() {
+        levels.push(Level {
+            color: Vec::new(),
+            weight: Vec::new(),
+            w: 0,
+            h: 0,
+        });
+    }
+    {
+        let base = &mut levels[0];
+        base.w = w;
+        base.h = h;
+        base.color.clear();
+        base.color.resize(w * h, [0.0; 4]);
+        base.weight.clear();
+        base.weight.resize(w * h, 0.0);
+        base.color
+            .par_iter_mut()
+            .zip(base.weight.par_iter_mut())
+            .zip(color.par_iter().zip(known.par_iter()))
+            .for_each(|((dc, dw), (sc, &k))| {
+                if k != 0 {
+                    *dc = *sc;
+                    *dw = 1.0;
+                } else {
+                    *dc = [0.0; 4];
+                    *dw = 0.0;
+                }
+            });
+    }
 
     // ---- pull ----------------------------------------------------------
-    while levels.last().is_some_and(|l| l.w > 1 || l.h > 1) {
-        let fine = levels.last().unwrap();
-        let cw = fine.w.div_ceil(2).max(1);
-        let ch = fine.h.div_ceil(2).max(1);
+    let mut depth = 1usize;
+    loop {
+        let (fw, fh) = (levels[depth - 1].w, levels[depth - 1].h);
+        if fw <= 1 && fh <= 1 {
+            break;
+        }
+        let cw = fw.div_ceil(2).max(1);
+        let ch = fh.div_ceil(2).max(1);
+        if levels.len() <= depth {
+            levels.push(Level {
+                color: Vec::new(),
+                weight: Vec::new(),
+                w: 0,
+                h: 0,
+            });
+        }
 
-        let mut c_color = vec![[0.0f32; 4]; cw * ch];
-        let mut c_weight = vec![0.0f32; cw * ch];
+        let (lower, upper) = levels.split_at_mut(depth);
+        let fine = &lower[depth - 1];
+        let coarse = &mut upper[0];
+        coarse.w = cw;
+        coarse.h = ch;
+        coarse.color.clear();
+        coarse.color.resize(cw * ch, [0.0; 4]);
+        coarse.weight.clear();
+        coarse.weight.resize(cw * ch, 0.0);
 
-        c_color
+        coarse
+            .color
             .par_chunks_mut(cw)
-            .zip(c_weight.par_chunks_mut(cw))
+            .zip(coarse.weight.par_chunks_mut(cw))
             .enumerate()
             .for_each(|(cy, (rc, rw))| {
                 for cx in 0..cw {
@@ -130,16 +185,11 @@ pub fn diffuse_fill(color: &mut [Rgba], known: &[u8], w: usize, h: usize) -> boo
                 }
             });
 
-        levels.push(Level {
-            color: c_color,
-            weight: c_weight,
-            w: cw,
-            h: ch,
-        });
+        depth += 1;
     }
 
     // ---- push ----------------------------------------------------------
-    for l in (0..levels.len() - 1).rev() {
+    for l in (0..depth - 1).rev() {
         let (lower, upper) = levels.split_at_mut(l + 1);
         let fine = &mut lower[l];
         let coarse = &upper[0];
@@ -215,38 +265,45 @@ pub fn diffuse_fill(color: &mut [Rgba], known: &[u8], w: usize, h: usize) -> boo
     true
 }
 
-/// Diffuse the pixels `residual` marks, in place, in a destination image.
+/// Diffuse the pixels `residual` marks, in place, in a destination image,
+/// reusing `scratch` across frames.
 ///
 /// The known pixels are everything else already written there — native footage
 /// and successful reconstruction alike — so the fill continues whatever the
 /// frame actually contains rather than only the boundary ring.
 ///
 /// Returns `false` when there is nothing marked, or nothing to interpolate from.
-pub fn diffuse_into<C: Component>(
+pub fn diffuse_into_with_scratch<C: Component>(
     dst: &RowWriter<C>,
     win: OfxRectI,
     residual: &[u8],
-    scratch: &mut Vec<Rgba>,
+    scratch: &mut DiffuseScratch,
 ) -> bool {
     let w = win.width() as usize;
     let h = win.height() as usize;
-    if w == 0 || h == 0 || !residual.par_iter().any(|&r| r != 0) {
+    if w == 0 || h == 0 || residual.is_empty() || !residual.par_iter().any(|&r| r != 0) {
         return false;
     }
 
-    scratch.clear();
-    scratch.resize(w * h, [0.0; 4]);
+    let n = w * h;
+    scratch.color.clear();
+    scratch.color.resize(n, [0.0; 4]);
+    scratch.known.clear();
+    scratch.known.resize(n, 0);
 
     // Read the frame back out. Each row index is visited once, so the row
     // borrows are disjoint.
     scratch
+        .color
         .par_chunks_mut(w)
+        .zip(scratch.known.par_chunks_mut(w))
         .enumerate()
-        .for_each(|(row, out)| {
+        .for_each(|(row, (out, known_row))| {
             let y = win.y1 + row as i32;
+            let res_row = &residual[row * w..(row + 1) * w];
             // SAFETY: `row` is unique to this task.
             let src = unsafe { dst.row(y, win.x1, win.x2) };
-            for (col, px) in out.iter_mut().enumerate() {
+            for (col, (px, k)) in out.iter_mut().zip(known_row.iter_mut()).enumerate() {
                 let o = col * COMPS;
                 *px = [
                     src[o].to_f32(),
@@ -254,26 +311,44 @@ pub fn diffuse_into<C: Component>(
                     src[o + 2].to_f32(),
                     src[o + 3].to_f32(),
                 ];
+                *k = u8::from(res_row[col] == 0);
             }
         });
 
-    let known: Vec<u8> = residual.par_iter().map(|&r| u8::from(r == 0)).collect();
-    if !diffuse_fill(scratch, &known, w, h) {
+    if !diffuse_fill_with_scratch(&mut scratch.color, &scratch.known, w, h, &mut scratch.levels) {
         return false;
     }
 
-    scratch.par_chunks(w).enumerate().for_each(|(row, src)| {
+    scratch.color.par_chunks(w).enumerate().for_each(|(row, src)| {
         let y = win.y1 + row as i32;
+        let res_row = &residual[row * w..(row + 1) * w];
         // SAFETY: as above.
         let out = unsafe { dst.row(y, win.x1, win.x2) };
         for (col, px) in src.iter().enumerate() {
-            if residual[row * w + col] != 0 {
+            if res_row[col] != 0 {
                 store_rgba(out, col, px);
             }
         }
     });
 
     true
+}
+
+/// Convenience wrapper for callers without a persistent [`DiffuseScratch`].
+pub fn diffuse_into<C: Component>(
+    dst: &RowWriter<C>,
+    win: OfxRectI,
+    residual: &[u8],
+    scratch: &mut Vec<Rgba>,
+) -> bool {
+    let mut ds = DiffuseScratch {
+        color: std::mem::take(scratch),
+        known: Vec::new(),
+        levels: Vec::new(),
+    };
+    let ok = diffuse_into_with_scratch(dst, win, residual, &mut ds);
+    *scratch = ds.color;
+    ok
 }
 
 #[cfg(test)]

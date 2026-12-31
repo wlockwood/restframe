@@ -133,6 +133,33 @@ pub fn prepare<C: Component>(
     }
 }
 
+/// Lift a warp solved on a downscaled tracking copy into full-resolution
+/// source coordinates.
+///
+/// `scale` is full-resolution pixels per tracking pixel. A downscale is a linear
+/// change of coordinates, `p_small = p_full / scale`, so a warp expressed in the
+/// small space becomes `S * W * S^-1` in the large one — a conjugation, not a
+/// multiplication. Getting this wrong is silent: translation would come out
+/// right at `scale = 1` and wrong everywhere else, while rotation and shear
+/// would look correct at every scale because they are unaffected by it.
+#[inline]
+pub fn track_to_full(w_small: Mat3, scale: f64) -> Mat3 {
+    if scale == 1.0 || scale <= 0.0 || !scale.is_finite() {
+        return w_small;
+    }
+    Mat3::scale(scale, scale) * w_small * Mat3::scale(1.0 / scale, 1.0 / scale)
+}
+
+/// Inverse of [`track_to_full`], for expressing a full-resolution prediction in
+/// the tracking copy's coordinates.
+#[inline]
+pub fn full_to_track(w_full: Mat3, scale: f64) -> Mat3 {
+    if scale == 1.0 || scale <= 0.0 || !scale.is_finite() {
+        return w_full;
+    }
+    Mat3::scale(1.0 / scale, 1.0 / scale) * w_full * Mat3::scale(scale, scale)
+}
+
 // ---------------------------------------------------------------------------
 // Scoring
 // ---------------------------------------------------------------------------
@@ -364,6 +391,70 @@ mod tests {
             residual,
             cycle_px: Some(0.0),
         })
+    }
+
+    #[test]
+    fn a_translation_scales_with_the_copy() {
+        // 10 px of motion measured on a half-size copy is 20 px of real motion.
+        let small = Mat3::translation(10.0, -4.0);
+        let full = track_to_full(small, 2.0);
+        let q = full.transform_point(v2(0.0, 0.0));
+        assert!((q.x - 20.0).abs() < 1e-9, "x {}", q.x);
+        assert!((q.y + 8.0).abs() < 1e-9, "y {}", q.y);
+    }
+
+    #[test]
+    fn a_rotation_keeps_its_angle_and_moves_its_pivot() {
+        // Rotation is scale-invariant, but the point it turns about is not.
+        let small = Mat3::similarity(v2(270.0, 480.0), 0.3, 1.0, v2(0.0, 0.0));
+        let full = track_to_full(small, 2.0);
+        // The pivot in the small copy maps to the pivot in the full frame.
+        let pivot_full = v2(540.0, 960.0);
+        let q = full.transform_point(pivot_full);
+        assert!((q.x - pivot_full.x).abs() < 1e-6, "pivot moved: {:?}", q);
+        assert!((q.y - pivot_full.y).abs() < 1e-6, "pivot moved: {:?}", q);
+        // And the angle is unchanged.
+        let a_small = small.m[1][0].atan2(small.m[0][0]);
+        let a_full = full.m[1][0].atan2(full.m[0][0]);
+        assert!((a_small - a_full).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scale_one_changes_nothing() {
+        let w = Mat3::similarity(v2(11.0, 7.0), 0.2, 1.3, v2(3.0, -2.0));
+        let lifted = track_to_full(w, 1.0);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((lifted.m[i][j] - w.m[i][j]).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn lifting_round_trips() {
+        let w = Mat3::similarity(v2(120.0, 80.0), -0.4, 0.92, v2(6.5, -3.25));
+        for s in [1.0f64, 2.0, 4.0, 2.25] {
+            let back = full_to_track(track_to_full(w, s), s);
+            for i in 0..3 {
+                for j in 0..3 {
+                    assert!(
+                        (back.m[i][j] - w.m[i][j]).abs() < 1e-9,
+                        "scale {s} element ({i},{j})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The failure this conjugation exists to prevent: naively reusing the small
+    /// warp would under-report motion by exactly the scale factor.
+    #[test]
+    fn the_naive_reuse_would_be_wrong_by_the_scale() {
+        let small = Mat3::translation(12.0, 0.0);
+        let naive = small.transform_point(v2(0.0, 0.0));
+        let correct = track_to_full(small, 4.0).transform_point(v2(0.0, 0.0));
+        assert!((naive.x - 12.0).abs() < 1e-9);
+        assert!((correct.x - 48.0).abs() < 1e-9);
     }
 
     #[test]

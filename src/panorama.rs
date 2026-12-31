@@ -351,6 +351,16 @@ impl Panorama {
             return 0;
         }
 
+        let photo_lut = photo.bake_lut();
+        let affine = cell_to_src.is_affine();
+        let (m00, m01, m02) = (cell_to_src.m[0][0], cell_to_src.m[0][1], cell_to_src.m[0][2]);
+        let (m10, m11, m12) = (cell_to_src.m[1][0], cell_to_src.m[1][1], cell_to_src.m[1][2]);
+        let span_w = max_col - min_col;
+        let lo_x = src.bounds.x1 as f64 + 0.5;
+        let hi_x = src.bounds.x2 as f64 - 0.5;
+        let lo_y = src.bounds.y1 as f64 + 0.5;
+        let hi_y = src.bounds.y2 as f64 - 0.5;
+
         let accepted: usize = self
             .cells[min_row * w..max_row * w]
             .par_chunks_mut(w)
@@ -358,26 +368,66 @@ impl Panorama {
             .map(|(r_offset, cells)| {
                 let row = min_row + r_offset;
                 let cy = row as f64 + 0.5;
+                let (c_lo, c_hi) = if affine {
+                    let x0 = m00 * (min_col as f64 + 0.5) + m01 * cy + m02;
+                    let y0 = m10 * (min_col as f64 + 0.5) + m11 * cy + m12;
+                    let (mut t_min, mut t_max) = (0.0f64, span_w.saturating_sub(1) as f64);
+                    let mut clip = |p0: f64, dp: f64, min_b: f64, max_b: f64| -> bool {
+                        if dp > 0.0 {
+                            t_min = t_min.max((min_b - p0) / dp);
+                            t_max = t_max.min((max_b - p0) / dp);
+                        } else if dp < 0.0 {
+                            t_min = t_min.max((max_b - p0) / dp);
+                            t_max = t_max.min((min_b - p0) / dp);
+                        } else if p0 < min_b || p0 > max_b {
+                            return false;
+                        }
+                        t_min <= t_max
+                    };
+                    if clip(x0, m00, lo_x - 1.0, hi_x + 1.0)
+                        && clip(y0, m10, lo_y - 1.0, hi_y + 1.0)
+                    {
+                        let a = (t_min.floor().max(0.0) as usize).min(span_w);
+                        let b = ((t_max.ceil() + 1.0).max(0.0) as usize).min(span_w);
+                        (min_col + a, min_col + b)
+                    } else {
+                        return 0usize;
+                    }
+                } else {
+                    (min_col, max_col)
+                };
+                if c_lo >= c_hi {
+                    return 0usize;
+                }
+
+                let mut px = m00 * (c_lo as f64 + 0.5) + m01 * cy + m02;
+                let mut py = m10 * (c_lo as f64 + 0.5) + m11 * cy + m12;
                 let mut hits = 0usize;
-                for (col_offset, cell) in cells[min_col..max_col].iter_mut().enumerate() {
-                    let col = min_col + col_offset;
-                    let p = cell_to_src.transform_point(v2(col as f64 + 0.5, cy));
-                    if !src.contains_footprint(p.x, p.y, 0.0) {
+                for (col_offset, cell) in cells[c_lo..c_hi].iter_mut().enumerate() {
+                    let (sx, sy) = if affine {
+                        (px, py)
+                    } else {
+                        let p = cell_to_src.transform_point(v2((c_lo + col_offset) as f64 + 0.5, cy));
+                        (p.x, p.y)
+                    };
+                    px += m00;
+                    py += m10;
+                    if !src.contains_footprint(sx, sy, 0.0) {
                         continue;
                     }
-                    let edge_w = crate::stitch::seam_blend(src.edge_distance(p.x, p.y), feather);
+                    let edge_w = crate::stitch::seam_blend(src.edge_distance(sx, sy), feather);
                     if edge_w <= 0.0 {
                         continue;
                     }
-                    let color = src.sample_bilinear(p.x, p.y);
+                    let color = src.sample_bilinear(sx, sy);
                     // Tested as stored, for the same reason as accumulate_frame.
                     if reject_empty && is_empty_pixel(&color, empty_eps) {
                         continue;
                     }
-                    let color = if photo.is_noop() {
+                    let color = if photo_lut.is_noop() {
                         color
                     } else {
-                        photo.apply(&color)
+                        photo_lut.apply(&color)
                     };
                     if cell.offer_weighted(&color, edge_w * weight, ghost_threshold, first_writer) {
                         hits += 1;

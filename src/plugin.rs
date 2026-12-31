@@ -46,7 +46,10 @@ pub unsafe extern "C" fn main_entry(
     let out_args = Props(out_args);
 
     guard(|| match action {
-        ACTION_LOAD => load_suites(),
+        ACTION_LOAD => {
+            crate::priority::init_low_priority_rayon_pool();
+            load_suites()
+        }
         ACTION_UNLOAD => {
             unload_suites();
             OFX_STAT_OK

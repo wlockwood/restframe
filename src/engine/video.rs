@@ -1,14 +1,14 @@
 //! Video container inspection, audio extraction, and frame decoding via FFmpeg.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use super::pipeline::{FrameBuffer, FrameSource};
+use super::pipeline::{FrameBuffer, FrameSource, TrackFrame};
 
 #[derive(Clone, Debug)]
 pub struct AudioInfo {
@@ -32,12 +32,80 @@ pub struct VideoMetadata {
     pub audio: Option<AudioInfo>,
 }
 
+/// Longer-edge size the tracking copy targets, matching the aligner's own.
+const TRACK_ALIGN_SIZE: usize = 480;
+
+/// Maximum WAV file size kept fully resident in RAM (64 MB). Larger tracks
+/// stream from disk via `AudioInfo::wav_path`.
+const MAX_IN_MEMORY_WAV_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Single-mutex bounded LRU cache to prevent duplicate order entries and
+/// over-budget growth under concurrent Rayon prefetching.
+struct LruCache<T> {
+    map: HashMap<usize, Arc<T>>,
+    order: VecDeque<usize>,
+    max_entries: usize,
+}
+
+impl<T> LruCache<T> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&mut self, key: usize) -> Option<Arc<T>> {
+        let val = Arc::clone(self.map.get(&key)?);
+        self.touch(key);
+        Some(val)
+    }
+
+    fn contains_key(&self, key: usize) -> bool {
+        self.map.contains_key(&key)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn touch(&mut self, key: usize) {
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    fn insert(&mut self, key: usize, val: Arc<T>) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, val);
+            self.touch(key);
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            if let Some(evict) = self.order.pop_front() {
+                self.map.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(key, val);
+        self.order.push_back(key);
+    }
+}
+
+use crate::priority::configure_background_command;
+
 pub struct VideoSequence {
     pub metadata: VideoMetadata,
     pub temp_dir: PathBuf,
-    cache: Mutex<HashMap<usize, Arc<FrameBuffer>>>,
-    lru_order: Mutex<Vec<usize>>,
+    cache: Mutex<LruCache<FrameBuffer>>,
     max_cached_frames: usize,
+    /// Solving-resolution copies. Small enough that most of a clip stays
+    /// resident, which is what stops each pass over the camera path re-decoding
+    /// the whole thing.
+    track_cache: Mutex<LruCache<TrackFrame>>,
     extraction_done: Arc<AtomicBool>,
     child_proc: Arc<Mutex<Option<std::process::Child>>>,
 }
@@ -64,6 +132,18 @@ impl VideoSequence {
         let mut full_meta = meta;
         full_meta.audio = audio;
 
+        // Solve the camera path at exactly the resolution level 0 would have
+        // decimated to, so the tracking signal is unchanged and only the decode
+        // shrinks. `full_meta.width` / `height` are display-oriented (rotation
+        // applied) to match ffmpeg's auto-rotated frame output.
+        let decim = crate::motion::align_decimation(
+            full_meta.width as usize,
+            full_meta.height as usize,
+            TRACK_ALIGN_SIZE,
+        );
+        let track_w = (full_meta.width as usize / decim).max(16);
+        let track_h = (full_meta.height as usize / decim).max(16);
+
         let extraction_done = Arc::new(AtomicBool::new(false));
         let extraction_flag = Arc::clone(&extraction_done);
         let child_proc: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
@@ -73,8 +153,15 @@ impl VideoSequence {
 
         // Spawn background frame extraction with constant framerate (CFR)
         thread::spawn(move || {
+            crate::priority::lower_current_thread_priority();
             let out_pattern = temp_dir_clone.join("frame_%06d.png");
-            let spawned = Command::new("ffmpeg")
+            let track_pattern = temp_dir_clone.join("track_%06d.pgm");
+            // One decode, two outputs: lossless fast-compressed delivery frames
+            // (`-compression_level 1`), and uncompressed P5 greyscale PGM frames
+            // at solving resolution (zero zlib encode/decode overhead).
+            let mut cmd = Command::new("ffmpeg");
+            configure_background_command(&mut cmd);
+            let spawned = cmd
                 .arg("-y")
                 .arg("-i")
                 .arg(&video_path_buf)
@@ -82,9 +169,22 @@ impl VideoSequence {
                 .arg(format!("{:.6}", fps))
                 .arg("-vsync")
                 .arg("cfr")
+                .arg("-compression_level")
+                .arg("1")
                 .arg("-f")
                 .arg("image2")
                 .arg(&out_pattern)
+                .arg("-vf")
+                .arg(format!("scale={}:-1,format=gray", track_w))
+                .arg("-r")
+                .arg(format!("{:.6}", fps))
+                .arg("-vsync")
+                .arg("cfr")
+                .arg("-f")
+                .arg("image2")
+                .arg(&track_pattern)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
                 .spawn();
 
             if let Ok(child) = spawned {
@@ -123,21 +223,27 @@ impl VideoSequence {
             return Err("FFmpeg failed to extract video frames. Ensure FFmpeg is installed and media is valid.".to_string());
         }
 
-        let (full_meta_w, full_meta_h) = (full_meta.width, full_meta.height);
-        let mut cache = HashMap::new();
-        let mut lru = Vec::new();
-
-        if let Some(first_fb) = Self::load_frame_file(&first_frame_path) {
-            cache.insert(0, Arc::new(first_fb));
-            lru.push(0);
+        let first_fb = Self::load_frame_file(&first_frame_path);
+        if let Some(ref fb) = first_fb {
+            full_meta.width = fb.width;
+            full_meta.height = fb.height;
         }
+        let max_cached_frames = cached_frame_budget(full_meta.width, full_meta.height);
+        let mut cache = LruCache::new(max_cached_frames);
+        if let Some(fb) = first_fb {
+            cache.insert(0, Arc::new(fb));
+        }
+
+        // 4 bytes a pixel instead of 16, at a fraction of the resolution, so
+        // the smaller byte budget still holds far more of them.
+        let max_cached_track = cached_track_budget(track_w as u32, track_h as u32);
 
         Ok(Self {
             metadata: full_meta,
             temp_dir,
             cache: Mutex::new(cache),
-            lru_order: Mutex::new(lru),
-            max_cached_frames: cached_frame_budget(full_meta_w, full_meta_h),
+            max_cached_frames,
+            track_cache: Mutex::new(LruCache::new(max_cached_track)),
             extraction_done,
             child_proc,
         })
@@ -178,13 +284,67 @@ impl VideoSequence {
         self.temp_dir.join(format!("frame_{:06}.png", index + 1))
     }
 
+    fn load_track_file(path: &Path, full_width: u32) -> Option<TrackFrame> {
+        let bytes = fs::read(path).ok()?;
+        let (w, h, luma) = parse_pgm_p5(&bytes)?;
+        let scale = if w > 0 {
+            full_width as f64 / w as f64
+        } else {
+            1.0
+        };
+        Some(TrackFrame {
+            width: w,
+            height: h,
+            luma,
+            scale,
+        })
+    }
+
+    /// A solving-resolution frame, waiting for the extractor if it has not got
+    /// there yet or if the PGM file is still being flushed.
+    pub fn get_or_load_track(&self, index: usize) -> Option<Arc<TrackFrame>> {
+        if index >= self.frame_count() {
+            return None;
+        }
+        if let Ok(mut cache) = self.track_cache.lock() {
+            if let Some(fb) = cache.get(index) {
+                return Some(fb);
+            }
+        }
+
+        let path = self.temp_dir.join(format!("track_{:06}.pgm", index + 1));
+        let mut parsed = None;
+        let wait_start = std::time::Instant::now();
+        loop {
+            if path.exists() {
+                if let Some(tf) = Self::load_track_file(&path, self.metadata.width) {
+                    parsed = Some(tf);
+                    break;
+                }
+            }
+            if self.extraction_done.load(Ordering::Relaxed)
+                || wait_start.elapsed().as_millis() >= 2000
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let fb = Arc::new(parsed?);
+
+        {
+            let mut cache = self.track_cache.lock().unwrap();
+            cache.insert(index, Arc::clone(&fb));
+        }
+        Some(fb)
+    }
+
     fn load_frame_file(path: &Path) -> Option<FrameBuffer> {
         if !path.exists() {
             return None;
         }
         let img = image::open(path).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
-        Some(FrameBuffer::from_rgba8(w, h, &img))
+        Some(FrameBuffer::from_rgba8_vec(w, h, img.into_raw()))
     }
 
     /// Retrieve a frame from cache or read the extracted frame from disk.
@@ -194,14 +354,9 @@ impl VideoSequence {
         }
 
         {
-            let cache = self.cache.lock().unwrap();
-            if let Some(fb) = cache.get(&index) {
-                let mut lru = self.lru_order.lock().unwrap();
-                if let Some(pos) = lru.iter().position(|&x| x == index) {
-                    lru.remove(pos);
-                }
-                lru.push(index);
-                return Some(Arc::clone(fb));
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(fb) = cache.get(index) {
+                return Some(fb);
             }
         }
 
@@ -222,15 +377,7 @@ impl VideoSequence {
 
         {
             let mut cache = self.cache.lock().unwrap();
-            let mut lru = self.lru_order.lock().unwrap();
-
-            if cache.len() >= self.max_cached_frames && !lru.is_empty() {
-                let evict_idx = lru.remove(0);
-                cache.remove(&evict_idx);
-            }
-
             cache.insert(index, Arc::clone(&arc_fb));
-            lru.push(index);
         }
 
         Some(arc_fb)
@@ -239,11 +386,12 @@ impl VideoSequence {
     pub fn prefetch_around(&self, center: usize, radius: usize) {
         use rayon::prelude::*;
         let total = self.frame_count();
-        let start = center.saturating_sub(radius);
-        let end = (center + radius).min(total.saturating_sub(1));
+        let capped_radius = radius.min(self.max_cached_frames.saturating_sub(2) / 2);
+        let start = center.saturating_sub(capped_radius);
+        let end = (center + capped_radius).min(total.saturating_sub(1));
 
         (start..=end).into_par_iter().for_each(|idx| {
-            let already_cached = { self.cache.lock().unwrap().contains_key(&idx) };
+            let already_cached = { self.cache.lock().unwrap().contains_key(idx) };
             if !already_cached {
                 let _ = self.get_or_load(idx);
             }
@@ -268,6 +416,13 @@ impl FrameSource for VideoSequence {
         VideoSequence::frame_count(self)
     }
 
+    fn get_track_frame(&self, index: isize) -> Option<Arc<TrackFrame>> {
+        if index < 0 {
+            return None;
+        }
+        self.get_or_load_track(index as usize)
+    }
+
     fn get_frame(&self, index: isize) -> Option<Arc<FrameBuffer>> {
         if index < 0 || index as usize >= self.frame_count() {
             None
@@ -280,35 +435,173 @@ impl FrameSource for VideoSequence {
 /// Probe video file parameters with ffprobe.
 /// Frames worth of RAM to keep decoded, given the video's resolution.
 ///
-/// Decoded frames are `f32` RGBA, so one 1080x1920 frame is 31.6 MB and one
-/// 720x1280 frame is 14.1 MB. A flat count is the wrong unit: 256 frames is
-/// 3.5 GB of the small one and 7.9 GB of the large one, which is how a
-/// perfectly ordinary phone video ends up thrashing or failing to open while a
-/// smaller one loads fine. Budget the bytes and let the count fall out.
-///
-/// The floor matters as much as the ceiling — the temporal window needs several
-/// frames resident at once, so a very large frame still gets enough to work
-/// with, it just gets fewer.
+/// Decoded frames are `u8` RGBA (4 bytes/px), so one 1080x1920 frame is 7.9 MB
+/// and one 720x1280 frame is 3.5 MB. Budgeting bytes rather than a fixed count
+/// keeps memory predictable across resolutions while giving smaller clips more
+/// cached history.
 pub fn cached_frame_budget(width: u32, height: u32) -> usize {
     const BUDGET_BYTES: u64 = 1_500_000_000;
     const MIN_FRAMES: usize = 16;
-    const MAX_FRAMES: usize = 256;
+    const MAX_FRAMES: usize = 512;
 
-    let per_frame = (width as u64) * (height as u64) * 4 * 4;
+    let per_frame = (width as u64) * (height as u64) * 4;
     if per_frame == 0 {
         return MAX_FRAMES;
     }
     ((BUDGET_BYTES / per_frame) as usize).clamp(MIN_FRAMES, MAX_FRAMES)
 }
 
+/// How many 1-channel solving-resolution frames to keep within a 512 MB byte budget.
+fn cached_track_budget(track_w: u32, track_h: u32) -> usize {
+    const BUDGET_BYTES: u64 = 512_000_000;
+    const MAX_FRAMES: usize = 4096;
+    let per_frame = (track_w as u64) * (track_h as u64);
+    if per_frame == 0 {
+        return MAX_FRAMES;
+    }
+    ((BUDGET_BYTES / per_frame) as usize).clamp(16, MAX_FRAMES)
+}
+
+/// Parse a binary `P5` PGM (8-bit greyscale) image, returning `(width, height, pixels)`.
+///
+/// Safely rejects incomplete/truncated payloads so a concurrent reader never
+/// accepts a half-written frame during live extraction.
+fn parse_pgm_p5(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut pos = 0usize;
+    let mut next_token = || -> Option<&[u8]> {
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else if b == b'#' {
+                while pos < bytes.len() && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'#' {
+            pos += 1;
+        }
+        (pos > start).then_some(&bytes[start..pos])
+    };
+
+    if next_token()? != b"P5" {
+        return None;
+    }
+    let w: u32 = std::str::from_utf8(next_token()?).ok()?.parse().ok()?;
+    let h: u32 = std::str::from_utf8(next_token()?).ok()?.parse().ok()?;
+    let maxval: u32 = std::str::from_utf8(next_token()?).ok()?.parse().ok()?;
+    if w == 0 || h == 0 || maxval == 0 || maxval > 255 {
+        return None;
+    }
+    // Exactly one whitespace byte separates maxval from the raw raster payload.
+    if pos >= bytes.len() || !bytes[pos].is_ascii_whitespace() {
+        return None;
+    }
+    pos += 1;
+    let expected = (w as usize).checked_mul(h as usize)?;
+    if bytes.len() < pos + expected {
+        return None;
+    }
+    Some((w, h, bytes[pos..pos + expected].to_vec()))
+}
+
+/// Swap coded dimensions when video metadata specifies a 90° or 270° display
+/// rotation, matching ffmpeg's auto-rotation behavior on extracted frames.
+fn apply_rotation(width: u32, height: u32, rotation_deg: f64) -> (u32, u32) {
+    if !rotation_deg.is_finite() {
+        return (width, height);
+    }
+    let rot = (rotation_deg.round() as i32).rem_euclid(360);
+    if rot == 90 || rot == 270 {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+/// Parse `ffprobe -of default=noprint_wrappers=1` output into display-oriented
+/// `(width, height, fps, duration, nb_frames)`.
+fn parse_probe_output(out_str: &str) -> Result<(u32, u32, f32, f64, usize), String> {
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut fps = 24.0f32;
+    let mut duration = 0.0f64;
+    let mut nb_frames = 0usize;
+    let mut rotation = 0.0f64;
+
+    for line in out_str.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        match k {
+            "width" => width = v.parse().unwrap_or(0),
+            "height" => height = v.parse().unwrap_or(0),
+            "r_frame_rate" => {
+                if let Some((num_s, den_s)) = v.split_once('/') {
+                    let num: f32 = num_s.parse().unwrap_or(24.0);
+                    let den: f32 = den_s.parse().unwrap_or(1.0);
+                    if den > 0.0 {
+                        fps = num / den;
+                    }
+                } else if let Ok(val) = v.parse() {
+                    fps = val;
+                }
+            }
+            "duration" => {
+                if let Ok(d) = v.parse::<f64>() {
+                    if d > duration {
+                        duration = d;
+                    }
+                }
+            }
+            "nb_frames" => nb_frames = v.parse().unwrap_or(0),
+            "rotation" | "TAG:rotate" => {
+                if let Ok(r) = v.parse::<f64>() {
+                    if r.is_finite() {
+                        rotation = r;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if width == 0 || height == 0 {
+        return Err("Failed to parse video dimensions from ffprobe".to_string());
+    }
+
+    let (width, height) = apply_rotation(width, height, rotation);
+
+    if nb_frames == 0 {
+        nb_frames = (duration * fps as f64).round() as usize;
+    }
+    if nb_frames == 0 {
+        nb_frames = 1;
+    }
+
+    Ok((width, height, fps, duration, nb_frames))
+}
+
 pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
-    let output = Command::new("ffprobe")
+    let mut cmd = Command::new("ffprobe");
+    configure_background_command(&mut cmd);
+    let output = cmd
         .arg("-v")
         .arg("error")
         .arg("-select_streams")
         .arg("v:0")
         .arg("-show_entries")
         .arg("stream=width,height,r_frame_rate,nb_frames,duration")
+        .arg("-show_entries")
+        .arg("stream_side_data=rotation")
+        .arg("-show_entries")
+        .arg("stream_tags=rotate")
         .arg("-show_entries")
         .arg("format=duration")
         .arg("-of")
@@ -325,55 +618,7 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
     }
 
     let out_str = String::from_utf8_lossy(&output.stdout);
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut fps = 24.0f32;
-    let mut duration = 0.0f64;
-    let mut nb_frames = 0usize;
-
-    for line in out_str.lines() {
-        let parts: Vec<&str> = line.split('=').collect();
-        if parts.len() == 2 {
-            let k = parts[0].trim();
-            let v = parts[1].trim();
-            match k {
-                "width" => width = v.parse().unwrap_or(0),
-                "height" => height = v.parse().unwrap_or(0),
-                "r_frame_rate" => {
-                    let rate_parts: Vec<&str> = v.split('/').collect();
-                    if rate_parts.len() == 2 {
-                        let num: f32 = rate_parts[0].parse().unwrap_or(24.0);
-                        let den: f32 = rate_parts[1].parse().unwrap_or(1.0);
-                        if den > 0.0 {
-                            fps = num / den;
-                        }
-                    } else if let Ok(val) = v.parse() {
-                        fps = val;
-                    }
-                }
-                "duration" => {
-                    if let Ok(d) = v.parse::<f64>() {
-                        if d > duration {
-                            duration = d;
-                        }
-                    }
-                }
-                "nb_frames" => nb_frames = v.parse().unwrap_or(0),
-                _ => {}
-            }
-        }
-    }
-
-    if width == 0 || height == 0 {
-        return Err("Failed to parse video dimensions from ffprobe".to_string());
-    }
-
-    if nb_frames == 0 {
-        nb_frames = (duration * fps as f64).round() as usize;
-    }
-    if nb_frames == 0 {
-        nb_frames = 1;
-    }
+    let (width, height, fps, duration, nb_frames) = parse_probe_output(&out_str)?;
 
     Ok(VideoMetadata {
         path: path.to_path_buf(),
@@ -389,7 +634,9 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
 /// Extract lossless copy and preview WAV of audio stream from video.
 pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
     let wav_path = temp_dir.join("preview.wav");
-    let wav_res = Command::new("ffmpeg")
+    let mut wav_cmd = Command::new("ffmpeg");
+    configure_background_command(&mut wav_cmd);
+    let wav_res = wav_cmd
         .arg("-y")
         .arg("-i")
         .arg(video_path)
@@ -403,21 +650,28 @@ pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
         .arg(&wav_path)
         .output();
 
+    let wav_len = fs::metadata(&wav_path).map(|m| m.len()).unwrap_or(0);
     let has_wav = wav_res.map(|r| r.status.success()).unwrap_or(false)
         && wav_path.exists()
-        && fs::metadata(&wav_path).map(|m| m.len() > 100).unwrap_or(false);
+        && wav_len > 100;
 
     if !has_wav {
         return None;
     }
 
-    let wav_bytes = fs::read(&wav_path).ok().map(Arc::new);
+    let wav_bytes = if wav_len <= MAX_IN_MEMORY_WAV_BYTES {
+        fs::read(&wav_path).ok().map(Arc::new)
+    } else {
+        None
+    };
 
     let mut codec = "pcm_s16le".to_string();
     let mut sample_rate = 48000u32;
     let mut channels = 2u32;
 
-    if let Ok(probe_out) = Command::new("ffprobe")
+    let mut probe_cmd = Command::new("ffprobe");
+    configure_background_command(&mut probe_cmd);
+    if let Ok(probe_out) = probe_cmd
         .arg("-v")
         .arg("error")
         .arg("-select_streams")
@@ -432,12 +686,11 @@ pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
         if probe_out.status.success() {
             let out_str = String::from_utf8_lossy(&probe_out.stdout);
             for line in out_str.lines() {
-                let parts: Vec<&str> = line.split('=').collect();
-                if parts.len() == 2 {
-                    match parts[0].trim() {
-                        "codec_name" => codec = parts[1].trim().to_string(),
-                        "sample_rate" => sample_rate = parts[1].trim().parse().unwrap_or(48000),
-                        "channels" => channels = parts[1].trim().parse().unwrap_or(2),
+                if let Some((k, v)) = line.split_once('=') {
+                    match k.trim() {
+                        "codec_name" => codec = v.trim().to_string(),
+                        "sample_rate" => sample_rate = v.trim().parse().unwrap_or(48000),
+                        "channels" => channels = v.trim().parse().unwrap_or(2),
                         _ => {}
                     }
                 }
@@ -454,7 +707,9 @@ pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
         _ => "m4a",
     };
     let copy_path = temp_dir.join(format!("audio_copy.{}", copy_ext));
-    let _ = Command::new("ffmpeg")
+    let mut copy_cmd = Command::new("ffmpeg");
+    configure_background_command(&mut copy_cmd);
+    let _ = copy_cmd
         .arg("-y")
         .arg("-i")
         .arg(video_path)
@@ -480,17 +735,16 @@ pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
 
 #[cfg(test)]
 mod tests {
-    use super::cached_frame_budget;
+    use super::*;
 
     #[test]
     fn the_cache_budget_is_bytes_not_frames() {
-        // 720x1280 is 14.1 MB a frame, 1080x1920 is 31.6 MB. A flat 256 would
-        // have been 3.5 GB and 7.9 GB respectively.
-        let small = cached_frame_budget(720, 1280);
-        let large = cached_frame_budget(1080, 1920);
+        // Decoded frames are RGBA8 (4 bytes/px).
+        let small = cached_frame_budget(1080, 1920);
+        let large = cached_frame_budget(3840, 2160);
         assert!(large < small, "a larger frame must get fewer slots");
-        for (w, h, n) in [(720u32, 1280u32, small), (1080, 1920, large)] {
-            let bytes = (w as u64) * (h as u64) * 16 * n as u64;
+        for (w, h, n) in [(1080u32, 1920u32, small), (3840, 2160, large)] {
+            let bytes = (w as u64) * (h as u64) * 4 * n as u64;
             assert!(bytes <= 1_600_000_000, "{w}x{h} would hold {bytes} bytes");
         }
     }
@@ -501,11 +755,88 @@ mod tests {
         // budget floors rather than collapsing to one.
         assert!(cached_frame_budget(7680, 4320) >= 16);
         // And a tiny frame does not get an unbounded cache.
-        assert!(cached_frame_budget(64, 64) <= 256);
+        assert!(cached_frame_budget(64, 64) <= 512);
+    }
+
+    #[test]
+    fn parse_pgm_handles_comments_and_rejects_truncation() {
+        let mut pgm = b"P5\n# generated by ffmpeg\n3 2\n255\n".to_vec();
+        pgm.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        let (w, h, data) = parse_pgm_p5(&pgm).expect("valid P5 PGM");
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(data, vec![10, 20, 30, 40, 50, 60]);
+
+        // Truncated payload must return None.
+        assert!(parse_pgm_p5(&pgm[..pgm.len() - 1]).is_none());
+        // Wrong magic must return None.
+        assert!(parse_pgm_p5(b"P6\n1 1\n255\n\x00\x00\x00").is_none());
     }
 
     #[test]
     fn a_degenerate_probe_does_not_divide_by_zero() {
         assert!(cached_frame_budget(0, 0) > 0);
+    }
+
+    #[test]
+    fn rotation_swaps_coded_dimensions_for_quarter_turns() {
+        assert_eq!(apply_rotation(1440, 1080, -90.0), (1080, 1440));
+        assert_eq!(apply_rotation(1440, 1080, 90.0), (1080, 1440));
+        assert_eq!(apply_rotation(1920, 1080, 270.0), (1080, 1920));
+        assert_eq!(apply_rotation(1920, 1080, -270.0), (1080, 1920));
+        assert_eq!(apply_rotation(1920, 1080, 0.0), (1920, 1080));
+        assert_eq!(apply_rotation(1920, 1080, 180.0), (1920, 1080));
+        assert_eq!(apply_rotation(1920, 1080, f64::NAN), (1920, 1080));
+    }
+
+    #[test]
+    fn parse_probe_handles_side_data_and_tag_rotation() {
+        let side_data = "\
+width=1440
+height=1080
+r_frame_rate=24000/1001
+duration=15.043100
+nb_frames=361
+rotation=-90
+duration=15.043100
+";
+        let (w, h, fps, dur, nb) = parse_probe_output(side_data).unwrap();
+        assert_eq!((w, h, nb), (1080, 1440, 361));
+        assert!((fps - 23.976).abs() < 0.01);
+        assert!((dur - 15.0431).abs() < 1e-4);
+
+        let tag_rotate = "\
+width=1920
+height=1080
+r_frame_rate=30/1
+duration=2.0
+TAG:rotate=90
+";
+        let (w2, h2, _, _, nb2) = parse_probe_output(tag_rotate).unwrap();
+        assert_eq!((w2, h2, nb2), (1080, 1920, 60));
+    }
+
+    #[test]
+    fn lru_cache_enforces_capacity_and_deduplicates() {
+        let mut cache = LruCache::new(3);
+        cache.insert(1, Arc::new(10));
+        cache.insert(2, Arc::new(20));
+        cache.insert(3, Arc::new(30));
+        assert_eq!(cache.len(), 3);
+
+        // Duplicate insert must not evict or duplicate order entries.
+        cache.insert(2, Arc::new(22));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.order.len(), 3);
+        assert_eq!(*cache.get(2).unwrap(), 22);
+
+        // Touch 1 so 3 becomes least recently used.
+        assert_eq!(*cache.get(1).unwrap(), 10);
+
+        cache.insert(4, Arc::new(40));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains_key(3));
+        assert!(cache.contains_key(1));
+        assert!(cache.contains_key(2));
+        assert!(cache.contains_key(4));
     }
 }

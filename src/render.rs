@@ -1073,8 +1073,8 @@ fn render_typed<C: Component>(
 
     // Whatever no frame could reach is interpolated from what the frame does
     // contain, rather than smeared outward from the boundary.
-    if p.debug == crate::params::DebugView::Off {
-        infill::diffuse_into(&dst, win, residual, diffuse);
+    if p.debug == crate::params::DebugView::Off && p.fallback == crate::params::FallbackFill::Diffuse {
+        infill::diffuse_into_with_scratch(&dst, win, residual, diffuse);
     }
 
     OFX_STAT_OK

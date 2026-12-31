@@ -49,6 +49,7 @@
 //! per footage exactly as the geometric links are cached.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
@@ -235,6 +236,118 @@ impl Correction {
     pub fn apply(&self, c: &Rgba) -> Rgba {
         self.chain.apply(c, self.tf)
     }
+
+    /// Pre-bake a per-channel 1D LUT for this exposure correction so hot pixel
+    /// loops replace 6 `powf` calls per pixel with 3 linear table lookups.
+    pub fn bake_lut(&self) -> CorrectionLut {
+        if self.is_noop() {
+            return CorrectionLut::Noop;
+        }
+        if self.tf == TransferFn::Linear {
+            return CorrectionLut::Linear(self.chain.gain);
+        }
+        let mut table = Box::new([[0.0f32; LUT_SIZE]; 3]);
+        for c in 0..3 {
+            let g = self.chain.gain[c];
+            for i in 0..LUT_SIZE {
+                let x = i as f32 / LUT_MAX_IDX as f32;
+                table[c][i] = self.tf.encode(self.tf.decode(x) * g);
+            }
+        }
+        CorrectionLut::Lut {
+            chain: self.chain,
+            tf: self.tf,
+            table,
+        }
+    }
+}
+
+const LUT_MAX_IDX: usize = 1024;
+const LUT_SIZE: usize = LUT_MAX_IDX + 1;
+
+/// Pre-baked exposure correction ready for tight pixel loops.
+pub enum CorrectionLut {
+    Noop,
+    Linear([f32; 3]),
+    Lut {
+        chain: PhotoChain,
+        tf: TransferFn,
+        table: Box<[[f32; LUT_SIZE]; 3]>,
+    },
+}
+
+impl CorrectionLut {
+    #[inline]
+    pub fn is_noop(&self) -> bool {
+        matches!(self, CorrectionLut::Noop)
+    }
+
+    #[inline]
+    pub fn apply(&self, c: &Rgba) -> Rgba {
+        match self {
+            CorrectionLut::Noop => *c,
+            CorrectionLut::Linear(g) => [c[0] * g[0], c[1] * g[1], c[2] * g[2], c[3]],
+            CorrectionLut::Lut { chain, tf, table } => {
+                if (0.0..=1.0).contains(&c[0])
+                    && (0.0..=1.0).contains(&c[1])
+                    && (0.0..=1.0).contains(&c[2])
+                {
+                    let mut out = [0.0f32; 4];
+                    for ch in 0..3 {
+                        let f = c[ch] * LUT_MAX_IDX as f32;
+                        let idx = (f as usize).min(LUT_MAX_IDX - 1);
+                        let frac = f - idx as f32;
+                        let t0 = table[ch][idx];
+                        let t1 = table[ch][idx + 1];
+                        out[ch] = t0 + (t1 - t0) * frac;
+                    }
+                    out[3] = c[3];
+                    out
+                } else {
+                    chain.apply(c, *tf)
+                }
+            }
+        }
+    }
+}
+
+fn build_ln_decode_lut(tf: TransferFn) -> [f32; LUT_SIZE] {
+    let mut table = [0.0f32; LUT_SIZE];
+    // Entry 0 is unused (floor > 0); clamp to a tiny positive value so linear
+    // interpolation near 0 remains finite.
+    let min_l = tf.decode(0.5 / LUT_MAX_IDX as f32).max(1e-12);
+    table[0] = min_l.ln();
+    for i in 1..LUT_SIZE {
+        let x = i as f32 / LUT_MAX_IDX as f32;
+        table[i] = tf.decode(x).max(1e-12).ln();
+    }
+    table
+}
+
+fn ln_decode_lut(tf: TransferFn) -> Option<&'static [f32; LUT_SIZE]> {
+    static BT709: OnceLock<[f32; LUT_SIZE]> = OnceLock::new();
+    static SRGB: OnceLock<[f32; LUT_SIZE]> = OnceLock::new();
+    match tf {
+        TransferFn::Linear => None,
+        TransferFn::Bt709 => Some(BT709.get_or_init(|| build_ln_decode_lut(TransferFn::Bt709))),
+        TransferFn::Srgb => Some(SRGB.get_or_init(|| build_ln_decode_lut(TransferFn::Srgb))),
+    }
+}
+
+#[inline]
+fn ln_decode(tf: TransferFn, lut: Option<&[f32; LUT_SIZE]>, v: f32) -> Option<f32> {
+    if let Some(table) = lut {
+        if v > 0.0 && v <= 1.0 {
+            let f = v * LUT_MAX_IDX as f32;
+            let idx = (f as usize).min(LUT_MAX_IDX - 1);
+            let frac = f - idx as f32;
+            let l0 = table[idx];
+            let l1 = table[idx + 1];
+            return Some(l0 + (l1 - l0) * frac);
+        }
+    }
+    let l = tf.decode(v);
+    (l > 0.0 && l.is_finite()).then(|| l.ln())
 }
 
 /// Tuning for [`estimate_gain`].
@@ -302,46 +415,68 @@ pub fn estimate_gain<C: Component>(
         .step_by(stride as usize)
         .collect();
 
-    let gathered: Vec<(usize, [Vec<f32>; 3])> = rows
+    let ln_lut = ln_decode_lut(tf);
+    let affine = a_to_b.is_affine();
+    let (m00, m01, m02) = (a_to_b.m[0][0], a_to_b.m[0][1], a_to_b.m[0][2]);
+    let (m10, m11, m12) = (a_to_b.m[1][0], a_to_b.m[1][1], a_to_b.m[1][2]);
+    let dx_step = m00 * stride as f64;
+    let dy_step = m10 * stride as f64;
+
+    let (attempted, mut logs) = rows
         .par_iter()
-        .map(|&y| {
-            let mut local: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-            let mut tried = 0usize;
-            let mut x = a.bounds.x1;
-            while x < a.bounds.x2 {
-                tried += 1;
-                let p = a_to_b.transform_point(v2(x as f64 + 0.5, y as f64 + 0.5));
-                if b.contains_footprint(p.x, p.y, 0.0) {
-                    let ca = a.pixel(x, y);
-                    let cb = b.sample_bilinear(p.x, p.y);
-                    for (c, slot) in local.iter_mut().enumerate() {
-                        let (va, vb) = (ca[c], cb[c]);
-                        if va <= opts.floor || va >= opts.ceiling {
-                            continue;
-                        }
-                        if vb <= opts.floor || vb >= opts.ceiling {
-                            continue;
-                        }
-                        let (la, lb) = (tf.decode(va), tf.decode(vb));
-                        if la > 0.0 && lb > 0.0 {
-                            slot.push(lb.ln() - la.ln());
+        .fold(
+            || (0usize, [Vec::new(), Vec::new(), Vec::new()]),
+            |mut acc, &y| {
+                let fy = y as f64 + 0.5;
+                let mut x = a.bounds.x1;
+                let mut px = m00 * (x as f64 + 0.5) + m01 * fy + m02;
+                let mut py = m10 * (x as f64 + 0.5) + m11 * fy + m12;
+                while x < a.bounds.x2 {
+                    acc.0 += 1;
+                    let (sx, sy) = if affine {
+                        (px, py)
+                    } else {
+                        let p = a_to_b.transform_point(v2(x as f64 + 0.5, fy));
+                        (p.x, p.y)
+                    };
+                    if b.contains_footprint(sx, sy, 0.0) {
+                        let ca = a.pixel(x, y);
+                        let cb = b.sample_bilinear(sx, sy);
+                        for c in 0..3 {
+                            let (va, vb) = (ca[c], cb[c]);
+                            if va <= opts.floor || va >= opts.ceiling {
+                                continue;
+                            }
+                            if vb <= opts.floor || vb >= opts.ceiling {
+                                continue;
+                            }
+                            if let (Some(la), Some(lb)) =
+                                (ln_decode(tf, ln_lut, va), ln_decode(tf, ln_lut, vb))
+                            {
+                                acc.1[c].push(lb - la);
+                            }
                         }
                     }
+                    x += stride;
+                    px += dx_step;
+                    py += dy_step;
                 }
-                x += stride;
-            }
-            (tried, local)
-        })
-        .collect();
-
-    let attempted: usize = gathered.iter().map(|(t, _)| t).sum();
-    let mut logs: [Vec<f32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    for (c, dst) in logs.iter_mut().enumerate() {
-        dst.reserve(gathered.iter().map(|(_, l)| l[c].len()).sum());
-        for (_, l) in gathered.iter() {
-            dst.extend_from_slice(&l[c]);
-        }
-    }
+                acc
+            },
+        )
+        .reduce(
+            || (0usize, [Vec::new(), Vec::new(), Vec::new()]),
+            |mut a, mut b| {
+                a.0 += b.0;
+                for c in 0..3 {
+                    if a.1[c].len() < b.1[c].len() {
+                        std::mem::swap(&mut a.1[c], &mut b.1[c]);
+                    }
+                    a.1[c].extend_from_slice(&b.1[c]);
+                }
+                a
+            },
+        );
 
     let fits: Vec<(usize, f32, f32, bool)> = logs
         .par_iter_mut()
@@ -351,9 +486,11 @@ pub fn estimate_gain<C: Component>(
                 return (n, 1.0, 0.0, false);
             }
             let med = median(ch);
-            // Spread about the median, in the same log units.
-            let mut dev: Vec<f32> = ch.iter().map(|v| (v - med).abs()).collect();
-            (n, med.exp(), median(&mut dev), true)
+            // Spread about the median computed in place, avoiding a second allocation.
+            for v in ch.iter_mut() {
+                *v = (*v - med).abs();
+            }
+            (n, med.exp(), median(ch), true)
         })
         .collect();
 
@@ -890,5 +1027,39 @@ mod tests {
         // Push b entirely off the side of a.
         let far = Mat3::translation(10_000.0, 0.0);
         assert!(estimate_gain(&view(&a), &view(&b), far, tf, &GainOpts::default()).is_none());
+    }
+
+    #[test]
+    fn correction_lut_matches_exact_transfer() {
+        let chain = PhotoChain {
+            gain: [0.42, 1.35, 2.75],
+            confidence: 1.0,
+            min_confidence: 1.0,
+            hops: 1,
+        };
+        for tf in [TransferFn::Linear, TransferFn::Bt709, TransferFn::Srgb] {
+            let corr = Correction::new(chain, tf);
+            let lut = corr.bake_lut();
+            for i in 0..=200 {
+                let v = i as f32 / 200.0;
+                let px = [v, (v * 0.7).min(1.0), (1.0 - v).max(0.0), 0.75];
+                let want = corr.apply(&px);
+                let got = lut.apply(&px);
+                for c in 0..4 {
+                    assert!(
+                        (got[c] - want[c]).abs() < 2e-4,
+                        "{tf:?} at {v} ch{c}: got {} want {}",
+                        got[c],
+                        want[c]
+                    );
+                }
+            }
+            // HDR (> 1.0) and negative values fall back to exact path.
+            for px in [[1.5, 0.5, 0.2, 1.0], [-0.1, 0.5, 0.5, 1.0]] {
+                let want = corr.apply(&px);
+                let got = lut.apply(&px);
+                assert_eq!(got, want);
+            }
+        }
     }
 }

@@ -1691,6 +1691,115 @@ fn loadbench(dir: &Path, count: usize) {
     );
 }
 
+/// Split one link solve into its parts: decode, pyramid, template prep, solve.
+fn solvebench(dir: &Path, count: usize) {
+    use std::time::Instant;
+    let mut frames = Vec::new();
+    let t_dec = Instant::now();
+    for n in 1..=count {
+        if let Some(f) = Frame::load(&frame_path(dir, n)) {
+            frames.push(f);
+        }
+    }
+    let dec = t_dec.elapsed().as_secs_f64() / frames.len().max(1) as f64 * 1000.0;
+    if frames.len() < 2 {
+        println!("not enough frames");
+        return;
+    }
+    let rect = frames[0].rect();
+    println!("{}x{}: decode+f32 {:.2} ms/frame", frames[0].w, frames[0].h, dec);
+
+    let t_b = Instant::now();
+    let mut pyrs = Vec::new();
+    for f in frames.iter() {
+        let mut p = Pyramid::new();
+        p.build(&f.view(), rect, ALIGN_W, LEVELS);
+        pyrs.push(p);
+    }
+    let build = t_b.elapsed().as_secs_f64() / pyrs.len() as f64 * 1000.0;
+
+    let t_p = Instant::now();
+    for p in pyrs.iter_mut() {
+        p.prepare_template();
+    }
+    let prep = t_p.elapsed().as_secs_f64() / pyrs.len() as f64 * 1000.0;
+
+    let t_s = Instant::now();
+    let mut n_solve = 0;
+    for i in 0..pyrs.len() - 1 {
+        let _ = estimate_affine(&pyrs[i], &pyrs[i + 1], Mat3::IDENTITY);
+        n_solve += 1;
+    }
+    let solve = t_s.elapsed().as_secs_f64() / n_solve.max(1) as f64 * 1000.0;
+
+    println!(
+        "  pyramid build {:.2} ms | prepare_template {:.2} ms | LK solve {:.2} ms",
+        build, prep, solve
+    );
+    println!(
+        "  => per link ~{:.1} ms, of which decode is {:.0}%",
+        dec + build + prep + solve,
+        dec / (dec + build + prep + solve) * 100.0
+    );
+}
+
+/// Does solving on the downscaled tracking copy and lifting agree with solving
+/// at full resolution? This is the check that the conjugation is right end to
+/// end, not just in the unit test.
+fn liftcheck(full_dir: &Path, track_dir: &Path, count: usize, scale: f64) {
+    let mut worst = 0.0f64;
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    println!("pair   full shift   lifted shift   corner disagreement");
+    for i in 1..count {
+        let (Some(fa), Some(fb)) = (
+            Frame::load(&frame_path(full_dir, i)),
+            Frame::load(&frame_path(full_dir, i + 1)),
+        ) else { break };
+        let (Some(ta), Some(tb)) = (
+            Frame::load(&frame_path(track_dir, i)),
+            Frame::load(&frame_path(track_dir, i + 1)),
+        ) else { break };
+
+        let w_full = estimate_affine(&pyr_of(&fa), &pyr_of(&fb), Mat3::IDENTITY).warp;
+        let w_small = estimate_affine(&pyr_of(&ta), &pyr_of(&tb), Mat3::IDENTITY).warp;
+        let w_lift = teffy::tracking::track_to_full(w_small, scale);
+
+        let rect = fa.rect();
+        let mut d = 0.0f64;
+        for c in [
+            v2(rect.x1 as f64, rect.y1 as f64),
+            v2(rect.x2 as f64, rect.y1 as f64),
+            v2(rect.x1 as f64, rect.y2 as f64),
+            v2(rect.x2 as f64, rect.y2 as f64),
+        ] {
+            let a = w_full.transform_point(c);
+            let b = w_lift.transform_point(c);
+            d = d.max((a.x - b.x).hypot(a.y - b.y));
+        }
+        let ctr = v2(fa.w as f64 / 2.0, fa.h as f64 / 2.0);
+        let sf = w_full.transform_point(ctr);
+        let sl = w_lift.transform_point(ctr);
+        if i <= 8 {
+            println!(
+                "{:4}   {:9.2}   {:12.2}   {:.3} px",
+                i,
+                (sf.x - ctr.x).hypot(sf.y - ctr.y),
+                (sl.x - ctr.x).hypot(sl.y - ctr.y),
+                d
+            );
+        }
+        worst = worst.max(d);
+        sum += d;
+        n += 1;
+    }
+    println!(
+        "
+{} pairs: mean corner disagreement {:.3} px, worst {:.3} px",
+        n, sum / n.max(1) as f64, worst
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 3 {
@@ -1718,6 +1827,8 @@ fn main() {
             args[3].parse().unwrap(),
             args[4].parse().unwrap(),
         ),
+        "liftcheck" => liftcheck(Path::new(&args[2]), Path::new(&args[3]), args[4].parse().unwrap(), args[5].parse().unwrap()),
+        "solvebench" => solvebench(Path::new(&args[2]), args[3].parse().unwrap()),
         "loadbench" => loadbench(Path::new(&args[2]), args[3].parse().unwrap()),
         "reach" => reach_probe(Path::new(&args[2]), args[3].parse().unwrap()),
         "panogif" => panogif_run(

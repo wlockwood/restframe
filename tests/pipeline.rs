@@ -611,3 +611,30 @@ fn temporal_fill_works_on_u8_buffers() {
         }
     }
 }
+
+/// The search stops fetching once every hole is covered, and it counts coverage
+/// from this return value. A decayed frame that saw every hole properly has to
+/// count, or the early exit can never fire.
+#[test]
+fn a_decayed_frame_still_counts_as_coverage() {
+    let bounds = OfxRectI { x1: 0, y1: 0, x2: 32, y2: 32 };
+    let data = vec![0.5f32; 32 * 32 * 4];
+    let hist = unsafe { ImageView::<f32>::new(data.as_ptr(), 32 * 16, bounds) }.unwrap();
+    let holes: Vec<u32> = (8..24u32).flat_map(|y| (8..24u32).map(move |x| y * 32 + x)).collect();
+    let mut accum = vec![Accum::EMPTY; holes.len()];
+    let covered = accumulate_frame(
+        &hist,
+        Mat3::IDENTITY,
+        bounds,
+        &holes,
+        &mut accum,
+        4.0,
+        0.85,
+        1.0,
+        false,
+        0.004,
+        &Correction::NONE,
+        1.0,
+    );
+    assert_eq!(covered, holes.len());
+}

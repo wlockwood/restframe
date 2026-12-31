@@ -1,12 +1,12 @@
 //! Unified media sequence and video container management.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use super::pipeline::{FrameBuffer, FrameSource};
-use super::video::{AudioInfo, VideoSequence};
+use super::pipeline::{FrameBuffer, FrameSource, TrackFrame};
+use super::video::{cached_frame_budget, AudioInfo, VideoSequence};
 
 /// Natural string comparison for filenames with embedded numbers (e.g. `img_2.png` < `img_10.png`).
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -51,6 +51,60 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
+struct FrameLru {
+    map: HashMap<usize, Arc<FrameBuffer>>,
+    order: VecDeque<usize>,
+    max_entries: usize,
+}
+
+impl FrameLru {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get(&mut self, key: usize) -> Option<Arc<FrameBuffer>> {
+        let fb = Arc::clone(self.map.get(&key)?);
+        self.touch(key);
+        Some(fb)
+    }
+
+    fn contains_key(&self, key: usize) -> bool {
+        self.map.contains_key(&key)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn touch(&mut self, key: usize) {
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    fn insert(&mut self, key: usize, fb: Arc<FrameBuffer>) {
+        if self.map.contains_key(&key) {
+            self.map.insert(key, fb);
+            self.touch(key);
+            return;
+        }
+        while self.map.len() >= self.max_entries {
+            if let Some(evict) = self.order.pop_front() {
+                self.map.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(key, fb);
+        self.order.push_back(key);
+    }
+}
+
 /// Image sequence loaded from a directory, explicit list of files, or generated synthetically.
 pub struct ImageSequence {
     pub folder_name: String,
@@ -59,8 +113,7 @@ pub struct ImageSequence {
     pub height: u32,
     pub fps: f32,
     pub audio: Option<AudioInfo>,
-    cache: Mutex<HashMap<usize, Arc<FrameBuffer>>>,
-    lru_order: Mutex<Vec<usize>>,
+    cache: Mutex<FrameLru>,
     max_cached_frames: usize,
     pub is_synthetic: bool,
 }
@@ -107,9 +160,9 @@ impl ImageSequence {
         let first_frame = Self::load_file_from_disk(&file_paths[0])?;
         let (w, h) = (first_frame.width, first_frame.height);
 
-        let mut cache = HashMap::new();
-        let arc_first = Arc::new(first_frame);
-        cache.insert(0, Arc::clone(&arc_first));
+        let max_cached_frames = cached_frame_budget(w, h);
+        let mut cache = FrameLru::new(max_cached_frames);
+        cache.insert(0, Arc::new(first_frame));
 
         let folder_name = file_paths[0]
             .parent()
@@ -126,21 +179,19 @@ impl ImageSequence {
             fps: 24.0,
             audio: None,
             cache: Mutex::new(cache),
-            lru_order: Mutex::new(vec![0]),
-            max_cached_frames: 64,
+            max_cached_frames,
             is_synthetic: false,
         })
     }
 
     /// Create a synthetic moving procedural sequence for instant testing without external files.
     pub fn synthetic_demo(width: u32, height: u32, frame_count: usize) -> Self {
-        let mut cache = HashMap::new();
-        let mut lru = Vec::new();
+        let max_cached_frames = cached_frame_budget(width, height);
+        let mut cache = FrameLru::new(max_cached_frames);
 
-        for i in 0..frame_count.min(32) {
+        for i in 0..frame_count.min(32).min(max_cached_frames) {
             let fb = generate_synthetic_frame(width, height, i);
             cache.insert(i, Arc::new(fb));
-            lru.push(i);
         }
 
         let duration_secs = frame_count as f32 / 24.0;
@@ -156,8 +207,7 @@ impl ImageSequence {
             fps: 24.0,
             audio,
             cache: Mutex::new(cache),
-            lru_order: Mutex::new(lru),
-            max_cached_frames: 256,
+            max_cached_frames,
             is_synthetic: true,
         }
     }
@@ -174,7 +224,7 @@ impl ImageSequence {
     fn load_file_from_disk(path: &Path) -> Option<FrameBuffer> {
         let img = image::open(path).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
-        Some(FrameBuffer::from_rgba8(w, h, &img))
+        Some(FrameBuffer::from_rgba8_vec(w, h, img.into_raw()))
     }
 
     pub fn get_or_load(&self, index: usize) -> Option<Arc<FrameBuffer>> {
@@ -183,14 +233,9 @@ impl ImageSequence {
         }
 
         {
-            let cache = self.cache.lock().unwrap();
-            if let Some(fb) = cache.get(&index) {
-                let mut lru = self.lru_order.lock().unwrap();
-                if let Some(pos) = lru.iter().position(|&x| x == index) {
-                    lru.remove(pos);
-                }
-                lru.push(index);
-                return Some(Arc::clone(fb));
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(fb) = cache.get(index) {
+                return Some(fb);
             }
         }
 
@@ -204,15 +249,7 @@ impl ImageSequence {
 
         {
             let mut cache = self.cache.lock().unwrap();
-            let mut lru = self.lru_order.lock().unwrap();
-
-            if cache.len() >= self.max_cached_frames && !lru.is_empty() {
-                let evict_idx = lru.remove(0);
-                cache.remove(&evict_idx);
-            }
-
             cache.insert(index, Arc::clone(&arc_fb));
-            lru.push(index);
         }
 
         Some(arc_fb)
@@ -221,11 +258,12 @@ impl ImageSequence {
     pub fn prefetch_around(&self, center: usize, radius: usize) {
         use rayon::prelude::*;
         let total = self.frame_count();
-        let start = center.saturating_sub(radius);
-        let end = (center + radius).min(total.saturating_sub(1));
+        let capped_radius = radius.min(self.max_cached_frames.saturating_sub(2) / 2);
+        let start = center.saturating_sub(capped_radius);
+        let end = (center + capped_radius).min(total.saturating_sub(1));
 
         (start..=end).into_par_iter().for_each(|idx| {
-            let already_cached = { self.cache.lock().unwrap().contains_key(&idx) };
+            let already_cached = { self.cache.lock().unwrap().contains_key(idx) };
             if !already_cached {
                 let _ = self.get_or_load(idx);
             }
@@ -324,6 +362,15 @@ impl FrameSource for MediaSequence {
         MediaSequence::frame_count(self)
     }
 
+    /// Only video has a tracking copy; image sequences and the demo generator
+    /// fall through to full-resolution frames.
+    fn get_track_frame(&self, index: isize) -> Option<Arc<TrackFrame>> {
+        match self {
+            Self::Video(v) => v.get_track_frame(index),
+            _ => None,
+        }
+    }
+
     fn get_frame(&self, index: isize) -> Option<Arc<FrameBuffer>> {
         if index < 0 || index as usize >= self.frame_count() {
             None
@@ -357,10 +404,13 @@ fn generate_synthetic_frame(w: u32, h: u32, frame_idx: usize) -> FrameBuffer {
             let val = ((0.5 + 0.25 * v1 + 0.15 * v2 + 0.10 * v3) as f32).clamp(0.0, 1.0);
 
             let o = (y * w as usize + x) * 4;
-            fb.data[o] = val;
-            fb.data[o + 1] = (val * 0.85 + 0.1 * ((rx * 0.02).sin() as f32)).clamp(0.0, 1.0);
-            fb.data[o + 2] = (1.0 - val * 0.75).clamp(0.0, 1.0);
-            fb.data[o + 3] = 1.0;
+            let r = val;
+            let g = (val * 0.85 + 0.1 * ((rx * 0.02).sin() as f32)).clamp(0.0, 1.0);
+            let b = (1.0 - val * 0.75).clamp(0.0, 1.0);
+            fb.data[o] = (r * 255.0 + 0.5) as u8;
+            fb.data[o + 1] = (g * 255.0 + 0.5) as u8;
+            fb.data[o + 2] = (b * 255.0 + 0.5) as u8;
+            fb.data[o + 3] = 255;
         }
     }
 

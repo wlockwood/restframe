@@ -8,7 +8,6 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use teffy::engine::export::{
     save_image_to_disk, start_export, ExportConfig, ExportFormat,
@@ -18,8 +17,7 @@ use teffy::engine::pipeline::{
 };
 use teffy::engine::sequence::{ImageSequence, MediaSequence};
 use teffy::engine::video::VideoSequence;
-use teffy::ofx::OfxRectI;
-use teffy::params::{FallbackFill, MotionMode, TransformMode};
+use teffy::params::{FallbackFill, MotionMode};
 use teffy::tracking::TrackModel;
 use teffy::warp::{resolve, PanoSource, ResolveParams};
 
@@ -491,6 +489,8 @@ fn render_static_consensus_panorama(
 }
 
 fn main() {
+    teffy::priority::init_low_priority_rayon_pool();
+
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -597,18 +597,12 @@ fn main() {
                 }
             };
 
-            let mut last_processed = 0;
-            let mut total_count = end_frame.saturating_sub(start_frame) + 1;
-
             while let Ok(progress) = handle.progress_rx.recv() {
-                last_processed = progress.current;
-                total_count = progress.total;
-
                 if let Some(err) = &progress.error {
                     emit_progress(
                         args.progress_json,
-                        last_processed,
-                        total_count,
+                        progress.current,
+                        progress.total,
                         progress.fps,
                         "Error",
                         true,

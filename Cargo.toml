@@ -30,7 +30,18 @@ features = ["std"]
 version = "0.29"
 optional = true
 default-features = false
-features = ["default_fonts", "glow"]
+# `accesskit` publishes the widget tree to screen readers and UI automation;
+# without it the window is an opaque rectangle to assistive technology. egui
+# fills the tree in from the labels the widgets already carry, so it costs
+# nothing but the dependency. `persistence` backs `App::save`, which keeps the
+# window geometry and the last export settings across launches.
+#
+# NOTE: eframe's `x11` / `wayland` features are what would actually let this
+# build run on Linux, despite the README describing the GUI as cross-platform.
+# Enabling them drags in rfd's xdg-portal backend (`ashpd` -> `futures-util
+# 0.3.34` -> `futures-sink ^0.3.34`), which does not currently resolve. Worth
+# doing as its own change, on a machine that can test it.
+features = ["accesskit", "default_fonts", "glow", "persistence"]
 
 [dependencies.egui]
 version = "0.29"
@@ -56,6 +67,13 @@ optional = true
 default-features = false
 features = ["wav"]
 
+# Only for the GUI's persisted settings blob; eframe's `persistence` feature
+# already pulls serde in, this makes the derive macros available to us.
+[dependencies.serde]
+version = "1"
+optional = true
+features = ["derive"]
+
 # `libc` is deliberately absent: everything the C ABI needs lives in
 # `std::os::raw`, so the plugin has exactly one runtime dependency (rayon).
 
@@ -63,7 +81,7 @@ features = ["wav"]
 default = []
 glam-interop = ["dep:glam"]
 cli = ["dep:image", "dep:crossbeam-channel"]
-gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio"]
+gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]
 
 [[bin]]
 name = "teffy-cli"
