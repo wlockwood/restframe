@@ -1,0 +1,112 @@
+//! Panogif options shared by preview, export and the command line.
+use crate::panogif::{CanvasMode, Diagnostic, LiveCompositeMode, Projection};
+use crate::solver::TrackSolver;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanoOptions {
+    pub solver: TrackSolver,
+    pub projection: Projection,
+    pub canvas: CanvasMode,
+    pub live: LiveCompositeMode,
+    pub diagnostic: Diagnostic,
+    pub mesh: bool,
+    pub polish: bool,
+}
+
+impl Default for PanoOptions {
+    fn default() -> Self {
+        Self {
+            solver: TrackSolver::AffineLk,
+            projection: Projection::Auto,
+            canvas: CanvasMode::FirstWriter,
+            live: LiveCompositeMode::FullBox,
+            diagnostic: Diagnostic::None,
+            mesh: false,
+            polish: false,
+        }
+    }
+}
+
+pub fn models_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("TEFFY_MODELS_DIR") {
+        return Some(dir.into());
+    }
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+    Some(base.join("teffy/models"))
+}
+
+pub fn ml_available(matte: bool) -> bool {
+    cfg!(feature = "ml")
+        && models_dir().is_some_and(|dir| {
+            if matte {
+                dir.join("modnet.onnx").is_file()
+            } else {
+                dir.join("superpoint.onnx").is_file() && dir.join("lightglue_sp.onnx").is_file()
+            }
+        })
+}
+
+pub type Choice<T> = (T, &'static str, &'static str);
+
+pub const SOLVERS: &[Choice<TrackSolver>] = &[
+    (TrackSolver::AffineLk, "affine-lk", "Affine LK (legacy)"),
+    (TrackSolver::KltRotationBa, "klt-ba", "KLT + rotation BA"),
+    (TrackSolver::DisKeyframeBa, "dis-ba", "DIS keyframes + BA"),
+    (
+        TrackSolver::SiftRotationBa,
+        "sift-ba",
+        "RootSIFT + rotation BA",
+    ),
+    (
+        TrackSolver::SuperPointLightGlueBa,
+        "ml-ba",
+        "SuperPoint + LightGlue + BA",
+    ),
+];
+pub const PROJECTIONS: &[Choice<Projection>] = &[
+    (Projection::Auto, "auto", "Auto"),
+    (Projection::Planar, "planar", "Planar"),
+    (Projection::Cylindrical, "cylindrical", "Cylindrical"),
+];
+pub const CANVASES: &[Choice<CanvasMode>] = &[
+    (CanvasMode::FirstWriter, "first-writer", "First view"),
+    (CanvasMode::Medoid, "medoid", "Clean plate (medoid)"),
+    (
+        CanvasMode::MotionMasked,
+        "motion-masked",
+        "Clean plate (motion mask)",
+    ),
+    (CanvasMode::Ml, "ml", "Clean plate (ML mask)"),
+];
+pub const LIVE_MODES: &[Choice<LiveCompositeMode>] = &[
+    (LiveCompositeMode::FullBox, "box", "Full box"),
+    (
+        LiveCompositeMode::FeatheredBox,
+        "feathered",
+        "Feathered box",
+    ),
+    (
+        LiveCompositeMode::SubjectCutout,
+        "subject",
+        "Subject cutout",
+    ),
+    (
+        LiveCompositeMode::SubjectPlusViewfinder,
+        "viewfinder",
+        "Subject + viewfinder",
+    ),
+];
+pub const DIAGNOSTICS: &[Choice<Diagnostic>] = &[
+    (Diagnostic::None, "none", "Off"),
+    (Diagnostic::Tracks, "tracks", "Tracks"),
+    (Diagnostic::ForegroundMatte, "matte", "Foreground matte"),
+    (Diagnostic::SeamDiff, "seam", "Seam difference"),
+];

@@ -1,8 +1,8 @@
-# Teffy — Temporal Border Fill & Progressive Panorama
+# Teffy — Panogif and experimental border fill
 
-An OpenFX plugin for DaVinci Resolve (and a standalone cross-platform GUI & Rust library) that removes the black wedges left by an arbitrary rotation (horizon levelling, a 45° dutch, a stabilisation solve) **without zooming in and without smearing a blur across the edge**, as well as an un-panned **Progressive Panorama (Panogif)** generator.
+Teffy opens in **Panogif** mode. It tracks a camera shot, gradually reveals a stationary panorama and places the current frame or moving subject over it. The GUI and CLI share the same renderer.
 
-The uncovered pixels are synthesised from the footage itself: neighbouring frames are registered to the current one along the camera path, back-projected into the hole, and stitched with photometric exposure alignment, ghost rejection, and a feathered seam. If the camera moved at all — and for a handheld shot that needs levelling, it did — the content that belongs in those corners was visible a few frames ago.
+**Border Fill (experimental)** reconstructs uncovered edges after rotation or stabilization using nearby video frames. The DaVinci Resolve OpenFX plugin continues to provide border fill only.
 
 Written in pure Rust, no C++ shim, no OFX SDK dependency. The C ABI is bound directly.
 
@@ -65,7 +65,7 @@ export OFX_PLUGIN_PATH=~/OFX
 ### 3. Tests & Micro-Benchmarks
 
 ```bash
-# Run full automated test suite (56 unit tests + integration tests):
+# Run core unit and integration tests:
 cargo test
 
 # Run kernel micro-benchmarks at 1080p and 4K:
@@ -78,20 +78,47 @@ cargo run --release --example bench
 
 The standalone GUI (`teffy-gui`) provides a visual workbench for video processing without requiring DaVinci Resolve:
 
-### Dual Operating Modes
+### Panogif controls
 
-1. **🎯 Temporal Border Fill Mode**:
-   - **Interactive Geometry**: Live counter-clockwise rotation slider, angle presets (`-90°`, `0°`, `+90°`, `180°`), uniform scale zoom, and subpixel pan translation.
-   - **Temporal SIMD Search**: Configurable search window radius, forward/backward bidirectional search, temporal decay weighting, and photometric exposure matching.
-   - **Interactive Viewport**: Real-time zoom & pan, interactive Before/After **Wipe Split** bar, Side-by-Side comparison, and diagnostic masks (`Fill Mask`, `Temporal Depth Heatmap`, `Border Origin`).
-   - **Seamless Compositing**: Vector distance transform edge feathering, ghost outlier rejection, and fallback infill (`Diffuse`, `Extend`, `Mirror`, `Transparent`).
+Start with **Affine LK** for the original planar result. The **Track model** menu lets you compare photometric models. For a wide pan or a return pass, try **KLT + rotation BA**. The [native benchmark](tools/tracker_lab/README.md#native-panogif-camera-paths) compares coverage, timing and overlap on the fireworks clip. Poor tracking during a flash can still produce a convincing inlier count. Inspect stationary edges with the seam overlay.
 
-2. **🎞 Progressive Panorama (Panogif) Studio**:
-   - **Fixed-Scene Shot Un-Panner**: Inverts camera motion and composites every frame into a single expanding stationary canvas anchored to frame 0.
-   - **Wandering Live Frame Overlay**: Toggle the live video frame drifting over the accumulated scenery, or view the clean progressive background canvas alone.
-   - **Photometric Normalization**: Linear-light gain matching across overlapping frames to eliminate auto-exposure drift banding.
-   - **Real-Time Live HUD Diagnostics**: Displays swept canvas dimensions ($W \times H\text{ px}$), budget scale factor, live RAM usage ($N\text{ MB} / 2{,}048\text{ MB}$ budget), tracked run frame range, and scene coverage percentage.
-   - **Instantaneous Scrubbing**: $O(1)$ instant reverse scrubbing without re-decoding past frames.
+| Control | What to choose |
+|---|---|
+| Solver | KLT tracks corners over time. DIS uses a dense grid of patches. RootSIFT matches distinctive details across large jumps. All three fit a global camera path with bundle adjustment (BA). |
+| Projection | Auto uses a cylinder for rotation sweeps over 45° and follows the dominant pan direction. Affine LK and homography fallback use a plane. |
+| Canvas | First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
+| Live frame | Full box preserves the frame. Feathered box softens its edges. Subject cutout and Subject + viewfinder work best with a clean plate. |
+| Overlay | Tracks shows accepted points in green and rejected points in red. Matte shows subject opacity. Seam difference amplifies misalignment and exposure changes. Overlays also appear in exports. |
+| Refine alignment | Optional translation refinement against the revealed background, capped at two pixels per axis. |
+| Correct parallax | Experimental 16 × 9 mesh for small local shifts. Strong depth changes and occlusions can still leave seams. |
+
+Camera analysis uses the entire shot, including frames outside the export range. Unsupported poses leave the accumulated background visible. Split unrelated shots before processing. The canvas has a 2 GiB limit. Clean plates sample up to 31 evenly spaced frames within a separate 192 MiB source cache. Every reachable frame contributes to reveal timing. If the background is never visible, a real observed color remains.
+
+### CLI example
+
+```sh
+cargo build --release --features cli --bin teffy-cli
+target/release/teffy-cli --video shot.mp4 --track-solver klt-ba --projection auto --canvas-mode motion-masked --live-mode subject --output-file result.mp4
+python tools/tracker_lab/render_grid.py shot.mp4 scratch/comparison
+```
+
+Use `--help` for all choices, including `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
+
+### Optional ONNX models
+
+Build with `--features gui,ml` or `--features cli,ml` using Rust 1.88 or newer. Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `TEFFY_MODELS_DIR`. By default Teffy checks the platform data directory under `teffy/models`, such as `%LOCALAPPDATA%\teffy\models` on Windows. Model weights and runtime binaries are separate downloads.
+
+| Graph | Expected tensors |
+|---|---|
+| `superpoint.onnx` | One grayscale float input [1,1,H,W] in [0,1], padded to multiples of eight. Outputs `keypoints` in pixel coordinates and float `descriptors` [1,N,256]. |
+| `lightglue_sp.onnx` | Normalized float `kpts0`, `kpts1` [1,N,2] and float `desc0`, `desc1` [1,N,256]. Outputs int64 `matches` with two indices per row or a leading batch index, plus float `mscores` or `scores`. |
+| `modnet.onnx` | RGB float [1,3,512,512] in [−1,1]. The first output is a 512 × 512 foreground alpha map. |
+
+`--track-solver ml-ba` combines keyframe inference with KLT. `--canvas-mode ml` uses MODNet. Missing models disable the corresponding GUI choice. CLI requests fall back to classical tracking or masking with a warning.
+
+### Experimental border fill
+
+Switch to **Border Fill (experimental)** for rotation, zoom, temporal search, wipe comparisons and hole diagnostics. The OpenFX controls are described below.
 
 ### Media & Export Support
 
@@ -121,7 +148,7 @@ teffy = { path = "path/to/teffy" }
 - **[`teffy::trajectory`](src/trajectory.rs)**: Consecutive-frame motion link storage, chain composition forward/backward, and agreement gating.
 - **[`teffy::photometric`](src/photometric.rs)**: Linear-light per-channel gain estimator, transfer function conversions (`sRGB`, `Rec.709`), and median exposure reference composition.
 - **[`teffy::panorama`](src/panorama.rs)**: Multi-frame stationary background canvas layout planner, center-outward folding, and first-writer vs. consensus weighting.
-- **[`teffy::panogif`](src/panogif.rs)**: Progressive panorama canvas accumulator, anchor layout sizing, live frame overlay, and $O(1)$ fast rewind.
+- **[`teffy::panogif`](src/panogif.rs)**: Progressive canvas layout, clean plates, live compositing and diagnostics.
 - **[`teffy::infill`](src/infill.rs)**: Smooth harmonic boundary PDE diffusion (pull-push algorithm) for filling residual holes.
 - **[`teffy::stitch`](src/stitch.rs)**: Cell accumulator `Accum`, ghost rejection gates, and parallel 2-pass exact squared Euclidean Distance Transform.
 - **[`teffy::image`](src/image.rs)**: Typed buffer views `ImageView`, scanline writers `RowWriter`, and bilinear interpolation kernels.
@@ -180,7 +207,7 @@ render -+-- consecutive links W(n -> n+1) --> chained camera path
 
 ### 3. Progressive Panorama (Panogif)
 - Renders directly in stationary canvas coordinates: the camera motion is removed, the scene stands still, and the live video frame travels across the accumulated scenery.
-- Cells record the earliest frame that ever saw each area. $O(1)$ fast rewind allows scrubbing backwards with zero re-decode overhead.
+- The whole-shot renderer stores reveal timing separately from color. Scrubbing changes the visibility threshold without rebuilding the plate. The legacy incremental renderer clears cells revealed after the target frame.
 
 ### 4. Ghost Rejection & Photometric Alignment
 - **Luminance Deviation Gate**: The initial sample anchors consensus for a hole pixel; transient foreground objects deviating past `Ghost Rejection` are discarded.

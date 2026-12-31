@@ -45,6 +45,8 @@ pub mod math;
 pub mod motion;
 pub mod ofx;
 pub mod panogif;
+#[cfg(feature = "cli")]
+pub mod solver;
 pub mod panorama;
 pub mod params;
 pub mod photometric;

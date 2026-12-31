@@ -1,0 +1,1081 @@
+use std::sync::Arc;
+
+use rayon::prelude::*;
+
+use crate::{
+    engine::pipeline::FrameBuffer,
+    image::{lerp_rgba, store_rgba, ImageView, Rgba, RowWriter},
+    math::Vec2,
+    ofx::OfxRectI,
+    photometric::{Correction, PhotoChain, TransferFn},
+    solver::CameraPath,
+};
+
+use super::{ProjectedPlan, NO_WRITER};
+
+const TILE: usize = 256;
+const MAX_SAMPLES: usize = 31;
+const SOURCE_CACHE_BYTES: usize = 192 << 20;
+const MASK_CACHE_BYTES: usize = 96 << 20;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasMode {
+    #[default]
+    FirstWriter,
+    Medoid,
+    MotionMasked,
+    Ml,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LiveCompositeMode {
+    #[default]
+    FullBox,
+    FeatheredBox,
+    SubjectCutout,
+    SubjectPlusViewfinder,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Diagnostic {
+    #[default]
+    None,
+    Tracks,
+    ForegroundMatte,
+    SeamDiff,
+}
+
+/// A probability mask aligned with the full source image. The grid may be lower resolution.
+#[derive(Clone, Debug)]
+pub struct ForegroundMask {
+    w: usize,
+    h: usize,
+    pixels: Arc<[u8]>,
+}
+
+impl ForegroundMask {
+    pub fn new(w: usize, h: usize, pixels: Vec<f32>) -> Option<Self> {
+        if w == 0 || h == 0 || w.checked_mul(h)? != pixels.len() {
+            return None;
+        }
+        Some(Self {
+            w,
+            h,
+            pixels: pixels
+                .into_iter()
+                .map(|p| (255.0 * p.clamp(0.0, 1.0)).round() as u8)
+                .collect(),
+        })
+    }
+
+    fn motion(bounds: OfxRectI, inliers: &[(f32, f32)], outliers: &[(f32, f32)]) -> Option<Self> {
+        if outliers.is_empty() {
+            return None;
+        }
+        let (sw, sh) = (bounds.width() as f32, bounds.height() as f32);
+        let stride = (sw.max(sh) / 112.0).max(1.0);
+        let (w, h) = ((sw / stride).ceil() as usize, (sh / stride).ceil() as usize);
+        let grid = |(x, y): (f32, f32)| {
+            (
+                (x - bounds.x1 as f32) * w as f32 / sw - 0.5,
+                (y - bounds.y1 as f32) * h as f32 / sh - 0.5,
+            )
+        };
+        let splat = |points: &[(f32, f32)], radius: f32| {
+            let mut data = vec![0.0f32; w * h];
+            for &(x, y) in points {
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                let (x, y) = grid((x, y));
+                let x0 = ((x - radius).floor() as i32).clamp(0, w as i32);
+                let y0 = ((y - radius).floor() as i32).clamp(0, h as i32);
+                let x1 = ((x + radius).ceil() as i32).clamp(0, w as i32);
+                let y1 = ((y + radius).ceil() as i32).clamp(0, h as i32);
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        let d2 = (ix as f32 - x).powi(2) + (iy as f32 - y).powi(2);
+                        let p = (1.26 * (-5.0 * d2 / radius.powi(2)).exp() - 0.1).clamp(0.0, 1.0);
+                        let cell = &mut data[iy as usize * w + ix as usize];
+                        *cell = cell.max(p);
+                    }
+                }
+            }
+            data
+        };
+        let radius = (w.max(h) as f32 * 0.085).clamp(3.0, 10.0);
+        let fg = splat(outliers, radius);
+        let bg = splat(inliers, radius * 0.7);
+        let raw: Vec<_> = fg
+            .into_iter()
+            .zip(bg)
+            .map(|(f, b)| f * (1.0 - 0.85 * b))
+            .collect();
+        let morph = |data: &[f32], dilate: bool| {
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let mut p = data[i];
+                    for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                        for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                            p = if dilate {
+                                p.max(data[ny * w + nx])
+                            } else {
+                                p.min(data[ny * w + nx])
+                            };
+                        }
+                    }
+                    p
+                })
+                .collect::<Vec<_>>()
+        };
+        let expanded = morph(&raw, true);
+        let closed = morph(&expanded, false);
+        Self::new(w, h, morph(&closed, true))
+    }
+
+    fn bounded(self, pixels: usize) -> Self {
+        if self.pixels.len() <= pixels {
+            return self;
+        }
+        let scale = (pixels as f64 / self.pixels.len() as f64).sqrt();
+        let w = ((self.w as f64 * scale) as usize).clamp(1, pixels);
+        let h = ((self.h as f64 * scale) as usize).clamp(1, pixels / w);
+        let grid = OfxRectI {
+            x1: 0,
+            y1: 0,
+            x2: w as i32,
+            y2: h as i32,
+        };
+        let sampled: Vec<_> = (0..w * h)
+            .map(|k| {
+                let x = (k % w) as f64 + 0.5;
+                let y = (k / w) as f64 + 0.5;
+                (self.at(Vec2 { x, y }, grid) * 255.0).round() as u8
+            })
+            .collect();
+        Self {
+            w,
+            h,
+            pixels: sampled.into(),
+        }
+    }
+
+    #[inline]
+    fn at(&self, point: Vec2, bounds: OfxRectI) -> f32 {
+        let x = ((point.x - f64::from(bounds.x1)) * self.w as f64 / f64::from(bounds.width())
+            - 0.5)
+            .clamp(0.0, (self.w - 1) as f64);
+        let y = ((point.y - f64::from(bounds.y1)) * self.h as f64 / f64::from(bounds.height())
+            - 0.5)
+            .clamp(0.0, (self.h - 1) as f64);
+        let (ix, iy) = (x.floor() as usize, y.floor() as usize);
+        let (jx, jy) = ((ix + 1).min(self.w - 1), (iy + 1).min(self.h - 1));
+        let (tx, ty) = ((x - ix as f64) as f32, (y - iy as f64) as f32);
+        let a = self.pixels[iy * self.w + ix] as f32 * (1.0 - tx)
+            + self.pixels[iy * self.w + jx] as f32 * tx;
+        let b = self.pixels[jy * self.w + ix] as f32 * (1.0 - tx)
+            + self.pixels[jy * self.w + jx] as f32 * tx;
+        (a * (1.0 - ty) + b * ty) / 255.0
+    }
+}
+
+pub struct PlateFrame {
+    pub pixels: Arc<FrameBuffer>,
+    pub matte: Option<ForegroundMask>,
+}
+
+pub struct CleanPlate {
+    pub plan: ProjectedPlan,
+    color: Vec<Rgba>,
+    first_seen: Vec<u32>,
+    covered: Vec<usize>,
+    photo: Vec<Correction>,
+    matte: Vec<Option<ForegroundMask>>,
+    ml_matte: Vec<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    color: Rgba,
+    p: f32,
+}
+
+fn points(table: &[Vec<(f32, f32)>], frame: usize) -> &[(f32, f32)] {
+    table.get(frame).map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn source_color(src: &ImageView<'_, u8>, p: Vec2) -> Option<Rgba> {
+    src.contains_footprint(p.x, p.y, 0.0)
+        .then(|| src.sample_bilinear(p.x, p.y))
+        .filter(|c| c[3] > 0.0)
+}
+
+fn motion_difference(a: Rgba, b: Rgba) -> f32 {
+    let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let luma = (0.2126 * d[0] + 0.7152 * d[1] + 0.0722 * d[2]).abs();
+    let chroma = (d[0] - d[1]).abs().max((d[2] - d[1]).abs());
+    luma.max(0.6 * chroma)
+}
+
+fn blend(a: Rgba, b: Rgba, strength: f32) -> Rgba {
+    let alpha = b[3] * strength;
+    let base_alpha = a[3] * (1.0 - alpha);
+    let out_alpha = alpha + base_alpha;
+    if out_alpha <= 0.0 {
+        return [0.0; 4];
+    }
+    [
+        (a[0] * base_alpha + b[0] * alpha) / out_alpha,
+        (a[1] * base_alpha + b[1] * alpha) / out_alpha,
+        (a[2] * base_alpha + b[2] * alpha) / out_alpha,
+        out_alpha,
+    ]
+}
+
+fn medoid(samples: &[Sample], weighted: bool) -> Rgba {
+    let mut order = [(0.0f32, 0.0f32); MAX_SAMPLES + 1];
+    let mut target = [0.0; 3];
+    let weight = |sample: &Sample| {
+        if weighted {
+            (1.0 - sample.p).powi(2)
+        } else {
+            1.0
+        }
+    };
+    let half = samples.iter().map(weight).sum::<f32>() * 0.5;
+    for channel in 0..3 {
+        for (entry, sample) in order.iter_mut().zip(samples) {
+            *entry = (sample.color[channel], weight(sample));
+        }
+        let list = &mut order[..samples.len()];
+        list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut sum = 0.0;
+        for &(v, w) in list.iter() {
+            sum += w;
+            if sum >= half {
+                target[channel] = v;
+                break;
+            }
+        }
+    }
+    let cost = |s: &Sample| {
+        s.color
+            .iter()
+            .zip(target)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+    };
+    samples
+        .iter()
+        .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+        .unwrap()
+        .color
+}
+
+impl CleanPlate {
+    /// Read each reachable frame once. Temporal samples are evenly spaced across
+    /// the selected clip, with a bounded raw-frame cache. Reveal timing and the
+    /// first reliable background observation still consider all frames.
+    pub fn build<E>(
+        plan: ProjectedPlan,
+        path: &CameraPath,
+        mode: CanvasMode,
+        exposure: Option<TransferFn>,
+        read: impl FnMut(usize) -> Result<Option<PlateFrame>, E>,
+    ) -> Result<Self, E> {
+        Self::build_cancellable(plan, path, mode, exposure, &|| false, read)
+            .map(|plate| plate.expect("unconditional build cannot be cancelled"))
+    }
+
+    pub(crate) fn build_cancellable<E>(
+        plan: ProjectedPlan,
+        path: &CameraPath,
+        mode: CanvasMode,
+        exposure: Option<TransferFn>,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        mut read: impl FnMut(usize) -> Result<Option<PlateFrame>, E>,
+    ) -> Result<Option<Self>, E> {
+        let slots = plan.frames.len();
+        let mask_limit = (MASK_CACHE_BYTES / slots.max(1)).max(1);
+        let cells = plan.w * plan.h;
+        let masked = matches!(mode, CanvasMode::MotionMasked | CanvasMode::Ml);
+        let frame_bytes = (plan.bounds.width() as usize)
+            .saturating_mul(plan.bounds.height() as usize)
+            .saturating_mul(4);
+        let mut selected = vec![false; slots];
+        let reachable: Vec<_> = plan
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| f.map(|_| i))
+            .collect();
+        if mode != CanvasMode::FirstWriter {
+            let limit = MAX_SAMPLES
+                .min(SOURCE_CACHE_BYTES / frame_bytes.max(1))
+                .min(reachable.len());
+            for i in 0..limit {
+                selected[reachable[i * (reachable.len() - 1) / (limit - 1).max(1)]] = true;
+            }
+        }
+        let mut result = Self {
+            plan,
+            color: vec![[0.0; 4]; cells],
+            first_seen: vec![NO_WRITER; cells],
+            covered: vec![0; slots],
+            photo: vec![Correction::NONE; slots],
+            matte: vec![None; slots],
+            ml_matte: vec![false; slots],
+        };
+        // Temporary mask confidence of the fallback pixel. A later reliable
+        // observation always replaces an early masked sample, even off schedule.
+        let wants_confidence = masked || exposure.is_some();
+        let mut confidence = wants_confidence.then(|| vec![u8::MAX; cells]);
+        let mut cache = Vec::new();
+        let mut covered = 0;
+        for (i, capture) in selected.into_iter().enumerate() {
+            if cancelled() {
+                return Ok(None);
+            }
+            result.covered[i] = covered;
+            let Some(mut geometry) = result.plan.frames[i] else {
+                continue;
+            };
+            let Some(frame) = read(i)? else { continue };
+            if frame.pixels.rect() != result.plan.bounds || frame.pixels.data.len() < frame_bytes {
+                continue;
+            }
+            let src = frame.pixels.view();
+            let motion = || {
+                ForegroundMask::motion(
+                    src.bounds,
+                    points(&path.inliers, i),
+                    points(&path.outliers, i),
+                )
+            };
+            result.ml_matte[i] = mode == CanvasMode::Ml && frame.matte.is_some();
+            let matte = if result.ml_matte[i] {
+                frame.matte
+            } else {
+                motion()
+            };
+            if result.plan.polish && covered > 0 {
+                geometry.offset = result.polish(i, &src, matte.as_ref());
+                result.plan.frames[i] = Some(geometry);
+            }
+            let correction = exposure.map_or(Correction::NONE, |tf| {
+                result.exposure_for(&src, i, matte.as_ref(), confidence.as_deref().unwrap(), tf)
+            });
+            result.photo[i] = correction;
+            let lut = correction.bake_lut();
+            let width = result.plan.w;
+            let rect = geometry.rect;
+            let (y0, y1) = (rect.y1 as usize, rect.y2 as usize);
+            let plan = &result.plan;
+            let color = &mut result.color[y0 * width..y1 * width];
+            let first = &mut result.first_seen[y0 * width..y1 * width];
+            let update = |dy: usize,
+                          color: &mut [Rgba],
+                          first: &mut [u32],
+                          confidence: Option<&mut [u8]>| {
+                let mut confidence = confidence;
+                let mut new = 0;
+                for x in rect.x1 as usize..rect.x2 as usize {
+                    let need_color = first[x] == NO_WRITER
+                        || (masked && confidence.as_ref().is_some_and(|p| p[x] >= 128));
+                    if !need_color {
+                        continue;
+                    }
+                    let p = plan.source(i, geometry, x, y0 + dy);
+                    let Some(c) = source_color(&src, p) else {
+                        continue;
+                    };
+                    let prob = matte
+                        .as_ref()
+                        .map_or(0, |m| (255.0 * m.at(p, src.bounds)).round() as u8);
+                    if first[x] == NO_WRITER {
+                        first[x] = i as u32;
+                        new += 1;
+                    } else if confidence.as_ref().is_some_and(|map| prob >= map[x]) {
+                        continue;
+                    }
+                    if let Some(map) = confidence.as_deref_mut() {
+                        map[x] = prob;
+                    }
+                    color[x] = lut.apply(&c);
+                }
+                new
+            };
+            let new: usize = if let Some(map) = confidence.as_mut() {
+                color
+                    .par_chunks_mut(width)
+                    .zip(first.par_chunks_mut(width))
+                    .zip(map[y0 * width..y1 * width].par_chunks_mut(width))
+                    .enumerate()
+                    .map(|(dy, ((c, f), m))| update(dy, c, f, Some(m)))
+                    .sum()
+            } else {
+                color
+                    .par_chunks_mut(width)
+                    .zip(first.par_chunks_mut(width))
+                    .enumerate()
+                    .map(|(dy, (c, f))| update(dy, c, f, None))
+                    .sum()
+            };
+            covered += new;
+            result.covered[i] = covered;
+            result.matte[i] = matte.map(|m| m.bounded(mask_limit));
+            if capture {
+                cache.push((i, frame.pixels));
+            }
+        }
+        if !cache.is_empty() {
+            result.temporal_tiles(&cache, confidence.as_deref(), masked, cancelled);
+        }
+        Ok((!cancelled()).then_some(result))
+    }
+
+    /// Robust translation-only Lucas-Kanade against previously revealed color.
+    /// Eliminate gain and bias by centering and normalizing the sampled overlap.
+    fn polish(&self, i: usize, src: &ImageView<'_, u8>, matte: Option<&ForegroundMask>) -> Vec2 {
+        use crate::math::luma;
+        let mut delta = Vec2::default();
+        let Some(geom) = self.plan.frames[i] else {
+            return delta;
+        };
+        let r = geom.rect;
+        let stride = (r.width().max(r.height()) as usize / 90).max(1);
+        let mut samples = Vec::new();
+        let mut best = delta;
+        let mut best_loss = f64::INFINITY;
+        for _ in 0..=3 {
+            samples.clear();
+            let (mut a, mut b, mut aa, mut bb) = (0., 0., 0., 0.);
+            for y in (r.y1 as usize..r.y2 as usize).step_by(stride) {
+                for x in (r.x1 as usize..r.x2 as usize).step_by(stride) {
+                    let Some(color) = self.cell(x, y, i) else {
+                        continue;
+                    };
+                    let mut p = self.plan.source(i, geom, x, y);
+                    p.x += delta.x;
+                    p.y += delta.y;
+                    if !src.contains_footprint(p.x, p.y, 1.)
+                        || matte.is_some_and(|m| m.at(p, src.bounds) >= 0.2)
+                    {
+                        continue;
+                    }
+                    let at = |dx, dy| luma(&src.sample_bilinear(p.x + dx, p.y + dy)) as f64;
+                    let (s, t) = (at(0., 0.), luma(&color) as f64);
+                    let (gx, gy) = (
+                        (at(1., 0.) - at(-1., 0.)) * 0.5,
+                        (at(0., 1.) - at(0., -1.)) * 0.5,
+                    );
+                    a += s;
+                    b += t;
+                    aa += s * s;
+                    bb += t * t;
+                    samples.push((s, t, gx, gy));
+                }
+            }
+            if samples.len() < 64 {
+                break;
+            }
+            let n = samples.len() as f64;
+            a /= n;
+            b /= n;
+            let (va, vb) = (aa / n - a * a, bb / n - b * b);
+            if va < 1e-4 || vb < 1e-4 {
+                break;
+            }
+            let gain = (va / vb).sqrt();
+            let (mut xx, mut xy, mut yy, mut rx, mut ry, mut loss) = (0., 0., 0., 0., 0., 0.);
+            for &(s, t, gx, gy) in &samples {
+                let e = (t - b) * gain - (s - a);
+                let weight = 0.04 / e.abs().max(0.04);
+                xx += weight * gx * gx;
+                xy += weight * gx * gy;
+                yy += weight * gy * gy;
+                rx += weight * e * gx;
+                ry += weight * e * gy;
+                loss += weight * e * e;
+            }
+            loss /= n * va;
+            if loss >= best_loss {
+                break;
+            }
+            best_loss = loss;
+            best = delta;
+            let det = xx * yy - xy * xy;
+            if det < 1e-6 {
+                break;
+            }
+            let dx = (yy * rx - xy * ry) / det;
+            let dy = (xx * ry - xy * rx) / det;
+            if dx.hypot(dy) < 0.02 {
+                break;
+            }
+            delta.x = (delta.x + dx).clamp(-2., 2.);
+            delta.y = (delta.y + dy).clamp(-2., 2.);
+        }
+        best
+    }
+
+    fn exposure_for(
+        &self,
+        src: &ImageView<'_, u8>,
+        i: usize,
+        mask: Option<&ForegroundMask>,
+        confidence: &[u8],
+        tf: TransferFn,
+    ) -> Correction {
+        let Some(geometry) = self.plan.frames[i] else {
+            return Correction::NONE;
+        };
+        let rect = geometry.rect;
+        let step = (rect.width().max(rect.height()) as usize / 80).max(1);
+        let mut ratios = [Vec::new(), Vec::new(), Vec::new()];
+        for y in (rect.y1 as usize..rect.y2 as usize).step_by(step) {
+            for x in (rect.x1 as usize..rect.x2 as usize).step_by(step) {
+                let k = y * self.plan.w + x;
+                if confidence[k] >= 51 {
+                    continue;
+                }
+                let p = self.plan.source(i, geometry, x, y);
+                let Some(c) = source_color(src, p) else {
+                    continue;
+                };
+                if mask.is_some_and(|m| m.at(p, src.bounds) >= 0.2) {
+                    continue;
+                }
+                for (ch, values) in ratios.iter_mut().enumerate() {
+                    let a = self.color[k][ch];
+                    let b = c[ch];
+                    if (0.025..0.97).contains(&a) && (0.025..0.97).contains(&b) {
+                        values.push((tf.decode(a) / tf.decode(b)).clamp(0.125, 8.0));
+                    }
+                }
+            }
+        }
+        let mut gain = [1.0; 3];
+        for (values, gain) in ratios.iter_mut().zip(&mut gain) {
+            if values.len() >= 12 {
+                let mid = values.len() / 2;
+                *gain = *values.select_nth_unstable_by(mid, f32::total_cmp).1;
+            }
+        }
+        Correction::new(
+            PhotoChain {
+                gain,
+                ..PhotoChain::IDENTITY
+            },
+            tf,
+        )
+    }
+
+    fn temporal_tiles(
+        &mut self,
+        cache: &[(usize, Arc<FrameBuffer>)],
+        confidence: Option<&[u8]>,
+        masked: bool,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) {
+        let w = self.plan.w;
+        let frames = &self.plan.frames;
+        let plan = &self.plan;
+        let first_seen = &self.first_seen;
+        let candidates: Vec<_> = cache
+            .iter()
+            .map(|(n, image)| {
+                let src = image.view();
+                (
+                    frames[*n].unwrap(),
+                    src,
+                    self.photo[*n].bake_lut(),
+                    self.matte[*n].as_ref(),
+                    *n,
+                )
+            })
+            .collect();
+        self.color
+            .par_chunks_mut(32 * w)
+            .enumerate()
+            .for_each(|(tile_y, band)| {
+                let y0 = tile_y * 32;
+                let y1 = y0 + band.len() / w;
+                for x0 in (0..w).step_by(TILE) {
+                    let x1 = (x0 + TILE).min(w);
+                    let overlapping: Vec<_> = candidates
+                        .iter()
+                        .filter(|(f, _, _, _, _)| {
+                            (f.rect.x1 as usize) < x1
+                                && (f.rect.x2 as usize) > x0
+                                && (f.rect.y1 as usize) < y1
+                                && (f.rect.y2 as usize) > y0
+                        })
+                        .collect();
+                    let mut samples = Vec::with_capacity(MAX_SAMPLES + 1);
+                    for y in y0..y1 {
+                        if cancelled() {
+                            return;
+                        }
+                        let active: Vec<_> = overlapping
+                            .iter()
+                            .filter(|(f, _, _, _, _)| {
+                                y >= f.rect.y1 as usize && y < f.rect.y2 as usize
+                            })
+                            .collect();
+                        for x in x0..x1 {
+                            let k = y * w + x;
+                            if first_seen[k] == NO_WRITER {
+                                continue;
+                            }
+                            let fallback = &mut band[(y - y0) * w + x];
+                            samples.clear();
+                            for (geom, src, correction, matte, frame) in &active {
+                                if x < geom.rect.x1 as usize || x >= geom.rect.x2 as usize {
+                                    continue;
+                                }
+                                let p = plan.source(*frame, *geom, x, y);
+                                if let Some(c) = source_color(src, p) {
+                                    let prob = if masked {
+                                        matte.map_or(0.0, |m| m.at(p, src.bounds))
+                                    } else {
+                                        0.0
+                                    };
+                                    samples.push(Sample {
+                                        color: correction.apply(&c),
+                                        p: prob,
+                                    });
+                                }
+                            }
+                            if samples.is_empty() {
+                                continue;
+                            }
+                            if !masked {
+                                *fallback = medoid(&samples, false);
+                                continue;
+                            }
+                            let preliminary = medoid(&samples, false);
+                            for sample in &mut samples {
+                                // A difference supports uncertain motion at a subject's boundary.
+                                let diff = motion_difference(sample.color, preliminary);
+                                sample.p = (sample.p
+                                    + sample.p * 0.7 * ((diff - 0.06) / 0.18).clamp(0.0, 1.0))
+                                .min(1.0);
+                            }
+                            samples.retain(|s| s.p < 0.5);
+                            if !samples.is_empty() {
+                                *fallback = medoid(&samples, true);
+                            } else if confidence.is_some_and(|map| map[k] >= 128) {
+                                // No background was seen. Use a real unmasked medoid instead of infilling.
+                                *fallback = preliminary;
+                            }
+                        }
+                    }
+                }
+            });
+    }
+
+    pub fn coverage(&self, frame: usize) -> f64 {
+        self.covered
+            .get(frame)
+            .or_else(|| self.covered.last())
+            .copied()
+            .unwrap_or(0) as f64
+            / (self.plan.w * self.plan.h) as f64
+    }
+
+    pub fn cell(&self, x: usize, y: usize, frame: usize) -> Option<Rgba> {
+        if x >= self.plan.w || y >= self.plan.h {
+            return None;
+        }
+        let k = y * self.plan.w + x;
+        let first = self.first_seen[k];
+        (first != NO_WRITER && first as usize <= frame).then(|| self.color[k])
+    }
+
+    pub fn render(
+        &self,
+        dst: &RowWriter<u8>,
+        frame: usize,
+        live: Option<&ImageView<'_, u8>>,
+        path: &CameraPath,
+        mode: LiveCompositeMode,
+        diagnostic: Diagnostic,
+        background: Rgba,
+        live_exposure_strength: f32,
+    ) {
+        let w = self.plan.w;
+        let x0 = dst.bounds.x1.max(0) as usize;
+        let y0 = dst.bounds.y1.max(0) as usize;
+        let x1 = (dst.bounds.x2.max(0) as usize).min(w);
+        let y1 = (dst.bounds.y2.max(0) as usize).min(self.plan.h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let geom = self.plan.frames.get(frame).copied().flatten();
+        let correction = self
+            .photo
+            .get(frame)
+            .copied()
+            .unwrap_or(Correction::NONE)
+            .bake_lut();
+        let mask = self.matte.get(frame).and_then(Option::as_ref);
+        let ml_matte = self.ml_matte.get(frame).copied().unwrap_or(false);
+        (y0..y1).into_par_iter().for_each(|y| {
+            // Each task owns its output row exclusively.
+            let row = unsafe { dst.row(y as i32, x0 as i32, x1 as i32) };
+            for x in x0..x1 {
+                let cell = self.cell(x, y, frame);
+                let base = cell.map_or(background, |c| blend(background, c, 1.0));
+                let live_pixel = geom.zip(live).and_then(|(g, view)| {
+                    let r = g.rect;
+                    if x < r.x1 as usize
+                        || x >= r.x2 as usize
+                        || y < r.y1 as usize
+                        || y >= r.y2 as usize
+                    {
+                        return None;
+                    }
+                    let pos = self.plan.source(frame, g, x, y);
+                    Some((source_color(view, pos)?, pos, *view))
+                });
+                let Some((raw, pos, view)) = live_pixel else {
+                    store_rgba(row, x - x0, &base);
+                    continue;
+                };
+                let adjusted = correction.apply(&raw);
+                if mode == LiveCompositeMode::FullBox
+                    && matches!(diagnostic, Diagnostic::None | Diagnostic::Tracks)
+                    && live_exposure_strength == 1.0
+                {
+                    let shown = if adjusted[3] >= 1.0 {
+                        adjusted
+                    } else {
+                        blend(base, adjusted, 1.0)
+                    };
+                    store_rgba(row, x - x0, &shown);
+                    continue;
+                }
+                let diff = cell.map_or(0.0, |c| motion_difference(adjusted, c));
+                let edge = view.edge_distance(pos.x, pos.y);
+                let motion = mask.map_or(0.0, |m| m.at(pos, view.bounds));
+                let difference = ((diff - 0.055) / 0.14).clamp(0.0, 1.0);
+                let fg = if ml_matte {
+                    motion
+                } else {
+                    // Fit a local linear matte against live luma only in the
+                    // uncertain band. Strong motion and unambiguous background
+                    // stay exact and do not pay for neighborhood sampling.
+                    let seed = difference.max(motion);
+                    let refine = matches!(
+                        mode,
+                        LiveCompositeMode::SubjectCutout | LiveCompositeMode::SubjectPlusViewfinder
+                    ) || diagnostic == Diagnostic::ForegroundMatte;
+                    if refine && seed > 0.0 && seed < 1.0 {
+                        use crate::math::luma;
+                        let guide = luma(&adjusted);
+                        let (mut n, mut a, mut b, mut aa, mut ab) =
+                            (1., guide, seed, guide * guide, guide * seed);
+                        let g = geom.unwrap();
+                        for (u, v) in [
+                            (x.saturating_sub(1), y),
+                            (x + 1, y),
+                            (x, y.saturating_sub(1)),
+                            (x, y + 1),
+                        ] {
+                            let Some(bg) = self.cell(u, v, frame) else {
+                                continue;
+                            };
+                            let p = self.plan.source(frame, g, u, v);
+                            let Some(c) = source_color(&view, p) else {
+                                continue;
+                            };
+                            let c = correction.apply(&c);
+                            let lum = luma(&c);
+                            let prob = ((motion_difference(c, bg) - 0.055) / 0.14)
+                                .clamp(0., 1.)
+                                .max(mask.map_or(0., |m| m.at(p, view.bounds)));
+                            n += 1.;
+                            a += lum;
+                            b += prob;
+                            aa += lum * lum;
+                            ab += lum * prob;
+                        }
+                        let slope = (ab - a * b / n) / (aa - a * a / n + 0.002 * n);
+                        smooth((b / n + slope * (guide - a / n)).clamp(0., 1.))
+                    } else {
+                        smooth(seed)
+                    }
+                };
+                let alpha = match mode {
+                    LiveCompositeMode::FullBox => 1.0,
+                    _ if cell.is_none() => 1.0,
+                    LiveCompositeMode::FeatheredBox => {
+                        smooth((edge / 24.0).clamp(0.0, 1.0)).max(fg)
+                    }
+                    LiveCompositeMode::SubjectCutout | LiveCompositeMode::SubjectPlusViewfinder => {
+                        fg
+                    }
+                };
+                let strength = live_exposure_strength.clamp(0.0, 1.0);
+                let shown = lerp_rgba(&raw, &adjusted, strength);
+                let output = match diagnostic {
+                    Diagnostic::ForegroundMatte => [fg, fg, fg, 1.0],
+                    Diagnostic::SeamDiff => {
+                        let v = (diff * 6.0).clamp(0.0, 1.0);
+                        [v, v * v, 0.0, 1.0]
+                    }
+                    _ => {
+                        let color = blend(base, shown, alpha);
+                        if mode == LiveCompositeMode::SubjectPlusViewfinder {
+                            let line = (1.0 - (edge - 2.0).abs() / 2.0).clamp(0.0, 1.0);
+                            blend(color, [0.92, 0.96, 1.0, 1.0], 0.35 * line)
+                        } else {
+                            color
+                        }
+                    }
+                };
+                store_rgba(row, x - x0, &output);
+            }
+        });
+        if diagnostic == Diagnostic::Tracks {
+            if let Some(geometry) = geom {
+                for (pts, color) in [
+                    (points(&path.inliers, frame), [0.1, 1.0, 0.25, 1.0]),
+                    (points(&path.outliers, frame), [1.0, 0.12, 0.17, 1.0]),
+                ] {
+                    for &(x, y) in pts {
+                        let p = geometry.to_canvas(f64::from(x), f64::from(y));
+                        if p.x >= -2.0
+                            && p.x <= w as f64 + 2.0
+                            && p.y >= -2.0
+                            && p.y <= self.plan.h as f64 + 2.0
+                        {
+                            for dy in -2i32..=2 {
+                                let y = p.y.floor() as i32 + dy;
+                                if y < y0 as i32 || y >= y1 as i32 {
+                                    continue;
+                                }
+                                // The parallel rows above have finished.
+                                let row = unsafe { dst.row(y, x0 as i32, x1 as i32) };
+                                for dx in -2i32..=2 {
+                                    let x = p.x.floor() as i32 + dx;
+                                    if dx * dx + dy * dy <= 5 && x >= x0 as i32 && x < x1 as i32 {
+                                        store_rgba(row, x as usize - x0, &color);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn smooth(x: f32) -> f32 {
+    x * x * (3.0 - 2.0 * x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{math::Mat3, panogif::Projection};
+
+    fn shot(w: usize, h: usize, frames: usize) -> CameraPath {
+        CameraPath::from_affine(vec![Some(Mat3::IDENTITY); frames], (w, h))
+    }
+
+    fn pixel_image(w: u32, h: u32, color: [u8; 4]) -> FrameBuffer {
+        FrameBuffer::from_rgba8_vec(w, h, color.repeat((w * h) as usize))
+    }
+
+    fn fg_image(w: u32, h: u32, at: u32) -> FrameBuffer {
+        let mut result = pixel_image(w, h, [36, 53, 83, 255]);
+        for y in 8..16 {
+            for x in at..at + 4 {
+                let i = ((y * w + x) * 4) as usize;
+                result.data[i..i + 4].copy_from_slice(&[230, 20, 30, 255]);
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn polish_recovers_small_translation_despite_gain() {
+        let (w, h) = (128, 80);
+        let path = shot(w, h, 2);
+        let image = |shift: f64, gain: f64| {
+            let mut fb = FrameBuffer::new(w as u32, h as u32);
+            for y in 0..h {
+                for x in 0..w {
+                    let v = ((120.
+                        + 50. * ((x as f64 - shift) * 0.5).sin()
+                        + 32. * (y as f64 * 0.3).sin())
+                        * gain) as u8;
+                    let i = (y * w + x) * 4;
+                    fb.data[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+                }
+            }
+            fb
+        };
+        let a = image(0., 1.);
+        let b = image(1.2, 0.75);
+        let mut plan = ProjectedPlan::new(&path, a.rect(), Projection::Planar, w * h).unwrap();
+        plan.polish = true;
+        let plate = CleanPlate::build(plan, &path, CanvasMode::FirstWriter, None, |i| {
+            Ok::<_, ()>(Some(PlateFrame {
+                pixels: Arc::new(if i == 0 { a.clone() } else { b.clone() }),
+                matte: None,
+            }))
+        })
+        .unwrap();
+        let delta = plate.plan.frames[1].unwrap().offset;
+        assert!(
+            (delta.x - 1.2).abs() < 0.1 && delta.y.abs() < 0.1,
+            "{delta:?}"
+        );
+    }
+
+    #[test]
+    fn whole_shot_medoid_removes_the_first_subject_and_live_cutout_restores_it() {
+        let images: Vec<_> = [2, 12, 22].map(|at| Arc::new(fg_image(32, 24, at))).into();
+        let path = shot(32, 24, images.len());
+        let plan = ProjectedPlan::new(&path, images[0].rect(), Projection::Auto, 10_000).unwrap();
+        let mut decoded = Vec::new();
+        let plate = CleanPlate::build(plan, &path, CanvasMode::Medoid, None, |i| {
+            decoded.push(i);
+            Ok::<_, ()>(Some(PlateFrame {
+                pixels: images[i].clone(),
+                matte: None,
+            }))
+        })
+        .unwrap();
+        assert_eq!(decoded, [0, 1, 2]);
+        assert!((plate.cell(3, 12, 0).unwrap()[0] - 36.0 / 255.0).abs() < 1e-5);
+        let mut out = pixel_image(32, 24, [0; 4]);
+        plate.render(
+            &out.writer(),
+            0,
+            Some(&images[0].view()),
+            &path,
+            LiveCompositeMode::SubjectCutout,
+            Diagnostic::None,
+            [0.0; 4],
+            1.0,
+        );
+        assert_eq!(out.view().pixel(3, 12), images[0].view().pixel(3, 12));
+        assert_eq!(out.view().pixel(29, 12), images[0].view().pixel(29, 12));
+    }
+
+    #[test]
+    fn hard_mask_excludes_even_a_subject_seen_in_most_frames() {
+        let path = shot(32, 24, 5);
+        let fg = Arc::new(fg_image(32, 24, 12));
+        let clear = Arc::new(pixel_image(32, 24, [36, 53, 83, 255]));
+        let mut probabilities = vec![0.0; 32 * 24];
+        for y in 7..17 {
+            for x in 11..17 {
+                probabilities[y * 32 + x] = 1.0;
+            }
+        }
+        let mask = ForegroundMask::new(32, 24, probabilities).unwrap();
+        let plan = ProjectedPlan::new(&path, fg.rect(), Projection::Planar, 10_000).unwrap();
+        let plate = CleanPlate::build(plan, &path, CanvasMode::Ml, None, |i| {
+            Ok::<_, ()>(Some(if i < 4 {
+                PlateFrame {
+                    pixels: fg.clone(),
+                    matte: Some(mask.clone()),
+                }
+            } else {
+                PlateFrame {
+                    pixels: clear.clone(),
+                    matte: None,
+                }
+            }))
+        })
+        .unwrap();
+        assert_eq!(plate.cell(13, 12, 0), Some(clear.view().pixel(13, 12)));
+        assert_eq!(plate.coverage(0), 1.0);
+    }
+
+    #[test]
+    fn motion_mask_splats_outliers_without_removing_supported_background() {
+        let mut path = shot(32, 24, 5);
+        for i in 0..4 {
+            path.outliers[i] = vec![(13.5, 11.5), (14.5, 13.5), (13.5, 14.5)];
+            path.inliers[i] = vec![(4.5, 6.5), (24.5, 16.5)];
+        }
+        let fg = Arc::new(fg_image(32, 24, 12));
+        let clear = Arc::new(pixel_image(32, 24, [36, 53, 83, 255]));
+        let plan = ProjectedPlan::new(&path, fg.rect(), Projection::Planar, 10_000).unwrap();
+        let plate = CleanPlate::build(plan, &path, CanvasMode::MotionMasked, None, |i| {
+            Ok::<_, ()>(Some(PlateFrame {
+                pixels: if i < 4 { fg.clone() } else { clear.clone() },
+                matte: None,
+            }))
+        })
+        .unwrap();
+        assert_eq!(plate.cell(13, 12, 0), Some(clear.view().pixel(13, 12)));
+        assert_eq!(plate.cell(21, 5, 0), Some(clear.view().pixel(21, 5)));
+    }
+
+    #[test]
+    fn reveal_and_coverage_are_exact_across_skipped_frames() {
+        let path = CameraPath::from_affine(
+            vec![
+                Some(Mat3::IDENTITY),
+                None,
+                Some(Mat3::translation(10.0, 0.0)),
+            ],
+            (20, 10),
+        );
+        let image = Arc::new(pixel_image(20, 10, [50, 80, 30, 255]));
+        let plan = ProjectedPlan::new(&path, image.rect(), Projection::Planar, 10_000).unwrap();
+        let plate = CleanPlate::build(plan, &path, CanvasMode::Medoid, None, |_| {
+            Ok::<_, ()>(Some(PlateFrame {
+                pixels: image.clone(),
+                matte: None,
+            }))
+        })
+        .unwrap();
+        assert_eq!(plate.coverage(0), 2.0 / 3.0);
+        assert_eq!(plate.coverage(1), 2.0 / 3.0);
+        assert_eq!(plate.coverage(2), 1.0);
+        assert!(plate.cell(25, 3, 2).is_some());
+        assert!(plate.cell(25, 3, 0).is_none());
+    }
+
+    #[test]
+    fn exposure_samples_exclude_a_bright_dominant_subject() {
+        let path = shot(32, 24, 2);
+        let before = Arc::new(pixel_image(32, 24, [100, 100, 100, 255]));
+        let mut after = pixel_image(32, 24, [50, 50, 50, 255]);
+        let mut probabilities = vec![0.0; 32 * 24];
+        for (i, p) in probabilities.iter_mut().enumerate() {
+            if i % 32 < 24 {
+                after.data[4 * i..4 * i + 3].copy_from_slice(&[220; 3]);
+                *p = 1.0;
+            }
+        }
+        let after = Arc::new(after);
+        let mask = ForegroundMask::new(32, 24, probabilities).unwrap();
+        let plan = ProjectedPlan::new(&path, before.rect(), Projection::Planar, 10_000).unwrap();
+        let plate = CleanPlate::build(plan, &path, CanvasMode::Ml, Some(TransferFn::Linear), |i| {
+            Ok::<_, ()>(Some(if i == 0 {
+                PlateFrame {
+                    pixels: before.clone(),
+                    matte: None,
+                }
+            } else {
+                PlateFrame {
+                    pixels: after.clone(),
+                    matte: Some(mask.clone()),
+                }
+            }))
+        })
+        .unwrap();
+        assert!((plate.photo[1].chain.gain[0] - 2.0).abs() < 1e-5);
+    }
+}

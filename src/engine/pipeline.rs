@@ -195,6 +195,7 @@ pub struct GuiParams {
     /// earliest view of each area underneath the live frame. Takes over the
     /// whole render path — the border-fill controls do not apply.
     pub panogif: bool,
+    pub pano: super::options::PanoOptions,
     /// Put every frame into the anchor frame's exposure before compositing, so
     /// auto-exposure drift does not band the canvas.
     pub panogif_exposure: bool,
@@ -231,7 +232,8 @@ impl Default for GuiParams {
             debug: DebugView::Off,
             match_exposure: true,
             track_model: TrackModel::Auto,
-            panogif: false,
+            panogif: true,
+            pano: Default::default(),
             panogif_exposure: true,
             panogif_show_live: true,
             panogif_bg_mode: 0,
@@ -258,6 +260,8 @@ pub struct PipelineScratch {
     pub traj: Trajectory,
     pub panorama: Panorama,
     pub panogif: PanoGif,
+    pub(super) shot: Option<super::projected::Shot>,
+    panogif_model: Option<TrackModel>,
     pub photo: PhotoTrajectory,
     /// Candidate comparison, while `TrackModel::Auto` is still deciding.
     pub auto_track: AutoSelect,
@@ -295,10 +299,17 @@ pub struct PanogifStats {
     pub through: Option<i64>,
     pub coverage: f64,
     pub memory_bytes: usize,
+    pub tracking: Option<(f64, f64, f64)>,
+    pub unsupported: usize,
+    pub missing_pose: bool,
+    pub projection: panogif::Projection,
 }
 
 impl PipelineScratch {
     pub fn panogif_stats(&self) -> Option<PanogifStats> {
+        if let Some(shot) = &self.shot {
+            return shot.stats;
+        }
         let plan = self.panogif.plan?;
         Some(PanogifStats {
             canvas_w: plan.w,
@@ -310,6 +321,10 @@ impl PipelineScratch {
             through: self.panogif.through(),
             coverage: self.panogif.coverage(),
             memory_bytes: plan.cells() * 20,
+            tracking: None,
+            unsupported: 0,
+            missing_pose: false,
+            projection: panogif::Projection::Planar,
         })
     }
 
@@ -1008,7 +1023,7 @@ pub fn render_panogif_frame(
     cancel: Option<&AtomicBool>,
 ) -> Option<FrameBuffer> {
     let total = source.source_len();
-    if total == 0 {
+    if current_index >= total {
         return None;
     }
     let current_fb = source.get_frame(current_index as isize)?;
@@ -1024,18 +1039,30 @@ pub fn render_panogif_frame(
         scratch.cached_frame_idx = None;
     }
 
-    ensure_pipeline_links(
-        source,
-        current_index as isize,
-        0,
-        (total as isize - 1).max(0),
-        scratch,
-        params.motion_mode,
-        params.track_model,
-        cancel,
-    );
-    if is_cancelled(cancel) {
-        return None;
+    if params.pano.solver == crate::solver::TrackSolver::AffineLk {
+        ensure_pipeline_links(
+            source,
+            current_index as isize,
+            0,
+            (total as isize - 1).max(0),
+            scratch,
+            params.motion_mode,
+            params.track_model,
+            cancel,
+        );
+        if is_cancelled(cancel) {
+            return None;
+        }
+    }
+    if !super::projected::legacy(params) {
+        scratch.panogif = PanoGif::new();
+        scratch.panogif_key = None;
+        return super::projected::render(current_index, source, params, scratch, &current_fb, &|| is_cancelled(cancel));
+    }
+    scratch.shot = None;
+    if scratch.panogif_model != Some(params.track_model) {
+        scratch.panogif_key = None;
+        scratch.panogif_model = Some(params.track_model);
     }
 
     let (run_lo, run_hi) = scratch.traj.reach(current_index as i64);

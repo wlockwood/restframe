@@ -248,6 +248,116 @@ fn format_fps(fps: f32) -> String {
     }
 }
 
+use teffy::engine::options::*;
+use teffy::panogif::{CanvasMode, Diagnostic, LiveCompositeMode};
+use teffy::solver::TrackSolver;
+
+fn pano_choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: &mut T,
+    choices: &[Choice<T>],
+) {
+    ui.horizontal(|ui| {
+        ui.add_sized([82.0, 20.0], egui::Label::new(label));
+        let text = choices.iter().find(|c| c.0 == *selected).map_or("", |c| c.2);
+        egui::ComboBox::from_id_salt(label)
+            .width(ui.available_width().min(240.0))
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                for &(value, key, title) in choices {
+                    let available = match key {
+                        "ml-ba" => ml_available(false),
+                        "ml" => ml_available(true),
+                        _ => true,
+                    };
+                    ui.add_enabled_ui(available, |ui| {
+                        ui.selectable_value(selected, value, title)
+                            .on_disabled_hover_text(if cfg!(feature = "ml") {
+                                "Install ONNX models in the Teffy models directory."
+                            } else {
+                                "Requires a build with --features ml and the ONNX models."
+                            });
+                    });
+                }
+            });
+    });
+}
+
+fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
+    let before = *params;
+    ui.group(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(egui::RichText::new("Camera tracking").strong().color(theme::STAGE_TRACK));
+        pano_choice(ui, "Solver", &mut params.pano.solver, SOLVERS);
+        if params.pano.solver == TrackSolver::AffineLk {
+            pano_choice(ui, "Track model", &mut params.track_model, &[
+                (TrackModel::Auto, "auto", "Auto"),
+                (TrackModel::Raw, "raw", "Raw luma"),
+                (TrackModel::LocalContrast, "local-contrast", "Local contrast"),
+                (TrackModel::GainBias, "gain-bias", "Gain + bias"),
+                (TrackModel::StaticPrior, "static-prior", "Static prior"),
+            ]);
+            pano_choice(ui, "Motion", &mut params.motion_mode, &[
+                (MotionMode::Hybrid, "hybrid", "Hybrid"),
+                (MotionMode::Estimated, "estimated", "Estimated"),
+                (MotionMode::Analytic, "analytic", "Analytic"),
+            ]);
+            ui.small("Planar projection. Choose a rotation solver for wide pans.");
+        } else {
+            ui.checkbox(&mut params.pano.mesh, "Correct parallax (experimental)")
+                .on_hover_text("Adjust small local shifts between near and distant objects.");
+            pano_choice(ui, "Projection", &mut params.pano.projection, PROJECTIONS);
+            ui.small("Auto uses a cylinder for wide rotation paths.");
+        }
+    });
+    ui.add_space(4.0);
+    ui.group(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(egui::RichText::new("Panorama").strong().color(theme::STAGE_PANO));
+        pano_choice(ui, "Canvas", &mut params.pano.canvas, CANVASES);
+        ui.small(match params.pano.canvas {
+            CanvasMode::FirstWriter => "Keep the first view of each area as it appears.",
+            CanvasMode::Medoid => "Use typical colors from across the shot to remove passing objects.",
+            _ => "Prefer background samples where the subject moves away.",
+        });
+        ui.checkbox(&mut params.pano.polish, "Refine alignment against the canvas")
+            .on_hover_text("Correct small seams by matching each frame to the revealed background. Limits adjustments to two pixels.");
+        ui.checkbox(&mut params.panogif_exposure, "Match exposure across the canvas");
+        pano_choice(ui, "Background", &mut params.panogif_bg_mode, &[
+            (0, "black", "Black"), (1, "charcoal", "Charcoal"), (2, "transparent", "Transparent")
+        ]);
+    });
+    ui.add_space(4.0);
+    ui.group(|ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(egui::RichText::new("Live frame").strong().color(theme::STAGE_GEOM));
+        ui.checkbox(&mut params.panogif_show_live, "Show current frame over the panorama");
+        ui.add_enabled_ui(params.panogif_show_live, |ui| {
+            pano_choice(ui, "Composite", &mut params.pano.live, LIVE_MODES);
+        });
+        if params.panogif_show_live && params.pano.canvas == CanvasMode::FirstWriter &&
+            matches!(params.pano.live, LiveCompositeMode::SubjectCutout | LiveCompositeMode::SubjectPlusViewfinder) {
+            ui.small("Choose a clean plate to remove earlier copies of the subject.");
+        }
+        if params.pano.solver == TrackSolver::AffineLk {
+            if params.pano.diagnostic == Diagnostic::Tracks {
+                params.pano.diagnostic = Diagnostic::None;
+            }
+            pano_choice(ui, "Overlay", &mut params.pano.diagnostic, &[DIAGNOSTICS[0], DIAGNOSTICS[2], DIAGNOSTICS[3]]);
+        } else {
+            pano_choice(ui, "Overlay", &mut params.pano.diagnostic, DIAGNOSTICS);
+        }
+        if params.pano.diagnostic != Diagnostic::None {
+            ui.colored_label(theme::WARN, "Diagnostic overlay will appear in exports.");
+            if params.pano.diagnostic == Diagnostic::Tracks {
+                ui.small("Green tracks fit the camera motion. Red tracks disagree.");
+            }
+        }
+    });
+    before != *params
+}
+
 fn track_model_label(model: TrackModel) -> &'static str {
     match model {
         TrackModel::Raw => "Raw luma",
@@ -861,7 +971,7 @@ impl TeffyGuiApp {
             export_dir: saved.export_dir.unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_default().join("output")
             }),
-            export_filename: "teffy_fill".to_string(),
+            export_filename: "teffy".to_string(),
             export_format: ExportFormat::Mp4H264,
             export_retain_audio: saved.export_retain_audio,
             export_start: 0,
@@ -907,6 +1017,10 @@ impl TeffyGuiApp {
         let Some(mean) = self.mean_render_ms() else {
             return "Render a frame to see timings.".to_string();
         };
+        if self.params.panogif {
+            return format!("Last render {:.0} ms · {} of {} frames cached",
+                self.render_time_samples.back().copied().unwrap_or(mean), self.cached_count(), total_frames);
+        }
         let uncached = total_frames.saturating_sub(self.cached_count());
         let projected_s = mean * uncached as f32 / 1000.0;
         let projected = if projected_s < 1.0 {
@@ -1099,6 +1213,7 @@ impl TeffyGuiApp {
         let scope = Self::cache_scope(self.params);
         if scope != self.rendered_cache_params {
             self.rendered_cache.clear();
+            self.panogif_stats = None;
             self.rendered_cache_params = scope;
             self.displayed_texture_key = None;
             self.prerender_budget_reached = false;
@@ -1843,28 +1958,13 @@ impl eframe::App for TeffyGuiApp {
                 ui.separator();
 
                 // Mode Tabs
-                let is_fill = !self.params.panogif;
-                if ui
-                    .selectable_label(is_fill, egui::RichText::new("Border Fill Mode").strong())
-                    .on_hover_text("Temporal Border Fill Mode:\nInfill missing borders and corners caused by leveling, rotation, stabilization, or zooming using SIMD temporal search.")
-                    .clicked()
-                {
-                    if self.params.panogif {
-                        self.params.panogif = false;
-                        self.request_render();
-                    }
-                }
-
-                let is_panogif = self.params.panogif;
-                if ui
-                    .selectable_label(is_panogif, egui::RichText::new("Progressive Panorama (Panogif)").strong())
-                    .on_hover_text("Progressive Panorama (Panogif) Mode:\nUn-pan the camera shot into an expanding fixed-scene progressive panorama canvas as the video plays.")
-                    .clicked()
-                {
-                    if !self.params.panogif {
-                        self.params.panogif = true;
-                        self.request_render();
-                    }
+                let previous = self.params.panogif;
+                ui.selectable_value(&mut self.params.panogif, true, "Panogif")
+                    .on_hover_text("Build a stationary panorama as the camera moves.");
+                ui.selectable_value(&mut self.params.panogif, false, "Border Fill (experimental)")
+                    .on_hover_text("Reconstruct missing edges after rotation or stabilization.");
+                if previous != self.params.panogif {
+                    self.request_render();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2000,7 +2100,12 @@ impl eframe::App for TeffyGuiApp {
                     }
                 }
 
-                ui.horizontal(|ui| {
+                let compact = ui.available_width() < 1120.0;
+                ui.horizontal_wrapped(|ui| {
+                    if compact {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.spacing_mut().slider_width = 65.0;
+                    }
                     // Every one of these used to stay enabled at the ends of
                     // the timeline and silently do nothing when clicked.
                     let at_start = self.current_frame == 0;
@@ -2058,7 +2163,7 @@ impl eframe::App for TeffyGuiApp {
                     let source_fps = self.sequence.as_ref().map(|s| s.fps());
                     egui::ComboBox::from_id_salt("fps_combo")
                         .selected_text(format_fps(self.playback_fps))
-                        .width(96.0)
+                        .width(if compact { 70.0 } else { 96.0 })
                         .show_ui(ui, |ui| {
                             // A 48 or 59.94 source used to leave the combo
                             // showing a rate matching no entry, which just
@@ -2104,8 +2209,10 @@ impl eframe::App for TeffyGuiApp {
                         {
                             self.audio_player.set_volume(vol);
                         }
-                        ui.label(format!("{} Audio", codec.to_uppercase()))
-                            .on_hover_text("Detected audio stream codec in loaded video");
+                        if !compact {
+                            ui.label(format!("{} Audio", codec.to_uppercase()))
+                                .on_hover_text("Detected audio stream codec in loaded video");
+                        }
                     }
 
                     ui.separator();
@@ -2162,7 +2269,7 @@ impl eframe::App for TeffyGuiApp {
                             self.is_pre_rendering = true;
                         }
                     } else {
-                        ui.label(egui::RichText::new("✓ 100% Cached").color(theme::OK))
+                        ui.label(egui::RichText::new("All frames cached").color(theme::OK))
                             .on_hover_text(format!(
                                 "All frames rendered in cache ({:.0} / {:.0} MB)",
                                 cache_mb, budget_mb
@@ -2343,107 +2450,10 @@ impl eframe::App for TeffyGuiApp {
                     let blue = theme::STAGE_GEOM;
                     let green = theme::STAGE_RESOLVE;
 
-                    // Five expert dials sit behind this. Their own tooltips are
-                    // what gave them away as expert dials.
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.show_advanced, "Advanced controls")
-                            .on_hover_text(
-                                "Show ghost rejection, first-writer weight, temporal decay, \
-                                 nearest-frame priority and the tracking model.",
-                            );
-                    });
                     let show_advanced = self.show_advanced;
-                    ui.add_space(4.0);
-
                     if self.params.panogif {
-                        // ==========================================
-                        // PANOGIF STUDIO CONTROLS & DIAGNOSTICS
-                        // ==========================================
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("PROGRESSIVE PANORAMA STUDIO").strong().color(amber))
-                                    .on_hover_text("PANOGIF PROGRESSIVE PANORAMA\n\n• Renders in stationary canvas space instead of frame space\n• The camera motion is inverted and stabilized into an expanding global canvas\n• The live video frame travels across the accumulated scenery\n• Earliest-writer persistence: each cell records the shot's first pass\n• Instantaneous scrubbing with zero re-decode overhead");
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(egui::RichText::new("Canvas Space").small().strong().color(amber))
-                                        .on_hover_text("Rendering in global fixed-scene canvas space rather than moving camera frame space.");
-                                });
-                            });
-                            ui.label(
-                                egui::RichText::new("Shot un-panner: scene stands still while the live frame drifts across an accumulated background.")
-                                    .italics()
-                                    .small()
-                                    .color(theme::INK_MID),
-                            );
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Motion Tracking Group
-                        ui.group(|ui| {
-                            ui.label(egui::RichText::new("Camera Motion Solver:").strong().color(purple));
-                            ui.label(
-                                egui::RichText::new("Solves camera trajectory across all frames to anchor the panoramic canvas.")
-                                    .small()
-                                    .color(theme::INK_MID),
-                            );
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                changed |= ui
-                                    .radio_value(&mut self.params.motion_mode, MotionMode::Hybrid, "Hybrid")
-                                    .on_hover_text("Hybrid: Lucas-Kanade optical flow seeded with analytic estimate (recommended)")
-                                    .changed();
-                                changed |= ui
-                                    .radio_value(&mut self.params.motion_mode, MotionMode::Estimated, "Estimated")
-                                    .on_hover_text("Estimated: Pure optical flow tracking")
-                                    .changed();
-                                changed |= ui
-                                    .radio_value(&mut self.params.motion_mode, MotionMode::Analytic, "Analytic")
-                                    .on_hover_text("Analytic: Direct geometric transform without tracking")
-                                    .changed();
-                            });
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Photometric Exposure Group
-                        ui.group(|ui| {
-                            ui.label(egui::RichText::new("Photometric Alignment:").strong().color(amber));
-                            changed |= ui
-                                .checkbox(&mut self.params.panogif_exposure, "Match exposure across the canvas")
-                                .on_hover_text("Measures linear-light channel gains between adjacent frames on their overlapping regions, normalizing all footage to the anchor frame's exposure. Prevents auto-exposure drift banding.")
-                                .changed();
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Live Frame & Canvas Display Settings
-                        ui.group(|ui| {
-                            ui.label(egui::RichText::new("Canvas & Live View Options:").strong().color(blue));
-                            changed |= ui
-                                .checkbox(&mut self.params.panogif_show_live, "Composite Live Frame Window")
-                                .on_hover_text("Show the current video frame drifting across the stationary panorama canvas (uncheck to view pure accumulated background)")
-                                .changed();
-
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.label("Background Fill:")
-                                    .on_hover_text("Color or transparency used for areas of the global canvas not yet reached by camera motion");
-                                changed |= ui
-                                    .radio_value(&mut self.params.panogif_bg_mode, 0, "Black")
-                                    .on_hover_text("Uncovered canvas areas filled with pure black")
-                                    .changed();
-                                changed |= ui
-                                    .radio_value(&mut self.params.panogif_bg_mode, 1, "Charcoal")
-                                    .on_hover_text("Uncovered canvas areas filled with dark charcoal")
-                                    .changed();
-                                changed |= ui
-                                    .radio_value(&mut self.params.panogif_bg_mode, 2, "Transparent")
-                                    .on_hover_text("Uncovered canvas areas left transparent (alpha = 0)")
-                                    .changed();
-                            });
-                        });
-
-                        ui.add_space(4.0);
+                        changed |= panogif_controls(ui, &mut self.params);
+                        ui.add_space(6.0);
 
                         // Real-time Canvas Status & Metrics HUD
                         if let Some(stats) = self.panogif_stats {
@@ -2468,9 +2478,18 @@ impl eframe::App for TeffyGuiApp {
                                         .on_hover_text("Full 1:1 native source pixel scale maintained across canvas");
                                 }
 
-                                ui.label(format!("Tracked Run: Frames {} ..= {} (Anchor: {})", stats.run_lo, stats.run_hi, stats.anchor))
-                                    .on_hover_text("Range of continuous frames linked by optical flow tracking without camera cuts");
+                                ui.label(format!("Frames {}–{} · Anchor {}", stats.run_lo, stats.run_hi, stats.anchor))
+                                    .on_hover_text("Range used to build the panorama. Unsupported frames may be skipped.");
 
+                                ui.label(format!("{:?} projection", stats.projection));
+                                if stats.missing_pose {
+                                    ui.colored_label(theme::WARN, "Tracking lost here. Showing the accumulated background.");
+                                } else if stats.unsupported > 0 {
+                                    ui.colored_label(theme::WARN, format!("{} frames lack a reliable camera pose.", stats.unsupported));
+                                }
+                                if let Some((error, fraction, sweep)) = stats.tracking {
+                                    ui.label(format!("Residual {error:.2} px  ·  {:.0}% inliers  ·  {sweep:.1}° sweep", fraction * 100.0));
+                                }
                                 let through_str = stats.through.map_or("None".to_string(), |t| format!("Frame {}", t));
                                 ui.label(format!("Accumulated Through: {}", through_str))
                                     .on_hover_text("Latest video frame folded into the stationary canvas accumulator");
@@ -2500,6 +2519,8 @@ impl eframe::App for TeffyGuiApp {
                             }
                         });
                     } else {
+                        ui.checkbox(&mut self.show_advanced, "Advanced controls")
+                            .on_hover_text("Show ghost rejection, first-writer weight, temporal decay, nearest-frame priority and the tracking model.");
                         // Stages 1 and 2 are set-once-and-forget; 3 and 4 are
                         // the ones you iterate on, so only those start open.
                         // Everything used to render expanded at all times —
@@ -3142,7 +3163,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                         .on_hover_text("Reconstructing current frame on worker thread");
                     } else if self.result_texture.is_some() {
                         ui.label(
-                            egui::RichText::new(format!("✓ Render Complete ({:.1} ms)", self.last_render_time_ms))
+                            egui::RichText::new(format!("Render complete ({:.1} ms)", self.last_render_time_ms))
                                 .color(theme::OK)
                                 .strong()
                                 .small(),

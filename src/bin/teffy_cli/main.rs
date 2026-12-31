@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use teffy::engine::export::{
-    save_image_to_disk, start_export, ExportConfig, ExportFormat,
+    save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat,
 };
 use teffy::engine::pipeline::{
     ensure_pipeline_panorama, FrameBuffer, GuiParams, PipelineScratch,
@@ -19,6 +19,9 @@ use teffy::engine::sequence::{ImageSequence, MediaSequence};
 use teffy::engine::video::VideoSequence;
 use teffy::params::{FallbackFill, MotionMode};
 use teffy::tracking::TrackModel;
+use teffy::engine::options::*;
+use teffy::solver::TrackSolver;
+use teffy::panogif::CanvasMode;
 use teffy::warp::{resolve, PanoSource, ResolveParams};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,6 +43,8 @@ struct CliArgs {
     format: ExportFormat,
 
     mode: CliMode,
+    pano: PanoOptions,
+    models_dir: Option<PathBuf>,
     motion_mode: MotionMode,
     track_model: TrackModel,
     exposure_equalize: bool,
@@ -68,6 +73,8 @@ impl Default for CliArgs {
             format: ExportFormat::Gif,
 
             mode: CliMode::PanoGif,
+            pano: PanoOptions::default(),
+            models_dir: None,
             motion_mode: MotionMode::Hybrid,
             track_model: TrackModel::Auto,
             exposure_equalize: true,
@@ -85,7 +92,7 @@ impl Default for CliArgs {
 }
 
 fn print_help() {
-    println!("Teffy CLI — Progressive Panorama & Border Fill Engine");
+    println!("Teffy CLI — Panogif & Static Panorama");
     println!();
     println!("USAGE:");
     println!("    teffy-cli [OPTIONS]");
@@ -106,10 +113,18 @@ fn print_help() {
     println!("PROCESSING OPTIONS:");
     println!("    --mode <MODE>            Processing mode (default: panogif)");
     println!("                             Choices: panogif, panorama (static consensus panorama)");
+    println!("    --track-solver <NAME>    affine-lk (default), klt-ba, dis-ba, sift-ba, ml-ba");
+    println!("    --projection <MODE>      auto (default), planar, cylindrical");
+    println!("    --canvas-mode <MODE>     first-writer (default), medoid, motion-masked, ml");
+    println!("    --live-mode <MODE>       box (default), feathered, subject, viewfinder");
+    println!("    --diagnostic <VIEW>      none (default), tracks, matte, seam");
+    println!("    --polish-to-canvas       Refine each frame against the revealed panorama");
+    println!("    --mesh                   Local parallax correction (experimental)");
+    println!("    --ml-models-dir <DIR>    Directory containing optional ONNX models");
     println!("    --motion-mode <MODE>     Motion alignment mode (default: hybrid)");
-    println!("                             Choices: hybrid, affine, translation, analytic");
+    println!("                             Choices: hybrid, estimated, analytic");
     println!("    --track-model <MODEL>    Photometric tracking model (default: auto)");
-    println!("                             Choices: auto, raw, residual, luma, log, bandpass");
+    println!("                             Choices: auto, raw, local-contrast, gain-bias, static-prior");
     println!("    --exposure-equalize      Enable photometric exposure equalization (default)");
     println!("    --no-exposure-equalize   Disable exposure equalization");
     println!("    --show-live              Overlay live active frame on progressive canvas (default)");
@@ -125,6 +140,12 @@ fn print_help() {
     println!("    --progress-json          Output machine-readable line-delimited JSON progress to stdout");
     println!("    --cancel-file <FILE>     Watch file path for cancellation from host");
     println!("    -h, --help               Print this help information");
+}
+
+fn choice<T: Copy>(name: &str, value: &str, options: &[Choice<T>]) -> Result<T, String> {
+    options.iter().find(|(_, key, _)| key.eq_ignore_ascii_case(value))
+        .map(|c| c.0).ok_or_else(|| format!("Invalid {name} value '{value}'. Choose from {}",
+            options.iter().map(|c| c.1).collect::<Vec<_>>().join(", ")))
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -231,6 +252,21 @@ fn parse_args() -> Result<CliArgs, String> {
                     other => return Err(format!("Unknown motion mode '{}'", other)),
                 }
             }
+            "--polish-to-canvas" => args.pano.polish = true,
+            "--mesh" => args.pano.mesh = true,
+            "--track-solver" | "--projection" | "--canvas-mode" | "--live-mode"
+            | "--diagnostic" | "--ml-models-dir" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or_else(|| format!("{arg} requires a value"))?;
+                match arg.as_str() {
+                    "--track-solver" => args.pano.solver = choice(arg, value, SOLVERS)?,
+                    "--projection" => args.pano.projection = choice(arg, value, PROJECTIONS)?,
+                    "--canvas-mode" => args.pano.canvas = choice(arg, value, CANVASES)?,
+                    "--live-mode" => args.pano.live = choice(arg, value, LIVE_MODES)?,
+                    "--diagnostic" => args.pano.diagnostic = choice(arg, value, DIAGNOSTICS)?,
+                    _ => args.models_dir = Some(value.into()),
+                }
+            }
             "--track-model" => {
                 i += 1;
                 if i >= raw_args.len() {
@@ -302,6 +338,26 @@ fn parse_args() -> Result<CliArgs, String> {
         i += 1;
     }
 
+    if args.mode != CliMode::PanoGif && args.pano != PanoOptions::default() {
+        return Err("Panogif tracking and canvas options require --mode panogif".into());
+    }
+    if let Some(dir) = &args.models_dir {
+        // Set once at CLI startup before any worker threads are launched.
+        std::env::set_var("TEFFY_MODELS_DIR", dir);
+    }
+    if args.pano.solver == TrackSolver::SuperPointLightGlueBa && !ml_available(false) {
+        eprintln!("ML tracking requires --features ml and SuperPoint/LightGlue models. Using KLT.");
+        args.pano.solver = TrackSolver::KltRotationBa;
+    }
+    if args.pano.canvas == CanvasMode::Ml && !ml_available(true) {
+        eprintln!("ML masking requires --features ml and modnet.onnx. Using motion masking.");
+        args.pano.canvas = CanvasMode::MotionMasked;
+    }
+    if args.pano.solver == TrackSolver::AffineLk &&
+        (args.pano.projection == teffy::panogif::Projection::Cylindrical || args.pano.mesh ||
+        args.pano.diagnostic == teffy::panogif::Diagnostic::Tracks) {
+        return Err("Cylindrical projection, mesh correction and track overlays require a BA solver. Try --track-solver klt-ba.".into());
+    }
     Ok(args)
 }
 
@@ -489,8 +545,6 @@ fn render_static_consensus_panorama(
 }
 
 fn main() {
-    teffy::priority::init_low_priority_rayon_pool();
-
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -499,6 +553,7 @@ fn main() {
         }
     };
 
+    teffy::priority::init_low_priority_rayon_pool();
     let sequence = match load_media_sequence(&args) {
         Ok(s) => s,
         Err(e) => {
@@ -535,6 +590,7 @@ fn main() {
     }
 
     let mut gui_params = GuiParams::default();
+    gui_params.pano = args.pano;
     gui_params.motion_mode = args.motion_mode;
     gui_params.track_model = args.track_model;
     gui_params.match_exposure = args.exposure_equalize;
@@ -589,7 +645,7 @@ fn main() {
                 params: gui_params,
             };
 
-            let handle = match start_export(sequence, export_cfg) {
+            let handle = match start_export_cancellable(sequence, export_cfg, cancel_flag) {
                 Ok(h) => h,
                 Err(e) => {
                     emit_progress(args.progress_json, 0, total_frames, 0.0, "Failed", true, Some(&e));
@@ -597,7 +653,11 @@ fn main() {
                 }
             };
 
-            while let Ok(progress) = handle.progress_rx.recv() {
+            loop {
+                let Ok(progress) = handle.progress_rx.recv() else {
+                    emit_progress(args.progress_json, 0, total_frames, 0.0, "Failed", true, Some("Export worker stopped unexpectedly"));
+                    std::process::exit(1);
+                };
                 if let Some(err) = &progress.error {
                     emit_progress(
                         args.progress_json,

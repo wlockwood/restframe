@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use super::pipeline::{render_frame, FrameBuffer, GuiParams, PipelineScratch};
+use super::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, PipelineScratch};
 use super::sequence::MediaSequence;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,12 +102,19 @@ pub fn start_export(
     sequence: Arc<MediaSequence>,
     config: ExportConfig,
 ) -> Result<ExportHandle, String> {
+    start_export_cancellable(sequence, config, Arc::new(AtomicBool::new(false)))
+}
+
+pub fn start_export_cancellable(
+    sequence: Arc<MediaSequence>,
+    config: ExportConfig,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<ExportHandle, String> {
     if !config.output_dir.exists() {
         fs::create_dir_all(&config.output_dir)
             .map_err(|e| format!("Failed to create output directory: {}", e))?;
     }
 
-    let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_flag_thread = Arc::clone(&cancel_flag);
     let (tx, rx) = crossbeam_channel::unbounded();
 
@@ -134,14 +141,30 @@ pub fn run_export_thread(
     let mut processed = 0;
 
     let is_video = config.format.is_video();
-    let (width, height) = if config.params.panogif {
-        match render_frame(config.start_frame, sequence.as_ref(), &config.params, &mut scratch) {
-            Some(fb) => (fb.width, fb.height),
-            None => (sequence.width(), sequence.height()),
+    let mut first = if config.params.panogif {
+        let Some(frame) = render_frame_cancellable(config.start_frame, sequence.as_ref(),
+            &config.params, &mut scratch, Some(&cancel_flag)) else {
+            let _ = progress_tx.send(ExportProgress {
+                current: 0, total, fps: 0.0, is_complete: true,
+                error: Some(if cancel_flag.load(Ordering::Relaxed) {
+                    "Export cancelled by user".into()
+                } else { "Could not build the panorama".into() }),
+            });
+            return;
+        };
+        if let Some(stats) = scratch.panogif_stats() {
+            if stats.unsupported > 0 {
+                eprintln!("Panogif has {} frames without a reliable pose. These frames show the accumulated background.", stats.unsupported);
+            }
+            if config.params.pano.projection == crate::panogif::Projection::Cylindrical &&
+                stats.projection == crate::panogif::Projection::Planar {
+                eprintln!("Rotation fit unavailable. Using planar projection.");
+            }
         }
-    } else {
-        (sequence.width(), sequence.height())
-    };
+        Some(frame)
+    } else { None };
+    let (width,height) = first.as_ref().map_or_else(
+        || (sequence.width(),sequence.height()), |fb| (fb.width,fb.height));
     let fps = sequence.fps();
 
     let mut temp_audio_file: Option<PathBuf> = None;
@@ -314,9 +337,12 @@ pub fn run_export_thread(
             return;
         }
 
-        sequence.prefetch_around(frame_idx, config.params.temporal_window as usize + 2);
-
-        let render_res = render_frame(frame_idx, sequence.as_ref(), &config.params, &mut scratch);
+        if !config.params.panogif {
+            sequence.prefetch_around(frame_idx, config.params.temporal_window as usize + 2);
+        }
+        let render_res = first.take().or_else(|| render_frame_cancellable(
+            frame_idx, sequence.as_ref(), &config.params, &mut scratch, Some(&cancel_flag),
+        ));
 
         let Some(out_fb) = render_res else {
             if let Some(mut child) = ffmpeg_child {
@@ -327,12 +353,25 @@ pub fn run_export_thread(
                 total,
                 fps: 0.0,
                 is_complete: true,
-                error: Some(format!("Failed to render frame {}", frame_idx)),
+                error: Some(if cancel_flag.load(Ordering::Relaxed) {
+                    "Export cancelled by user".into()
+                } else {
+                    format!("Failed to render frame {}", frame_idx)
+                }),
             });
             return;
         };
 
         if let Some(child) = &mut ffmpeg_child {
+            if (out_fb.width, out_fb.height) != (width, height) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = progress_tx.send(ExportProgress {
+                    current: processed, total, fps: 0.0, is_complete: true,
+                    error: Some(format!("Canvas dimensions changed at frame {frame_idx}. Export each shot separately or use a BA solver.")),
+                });
+                return;
+            }
             if let Some(stdin) = child.stdin.as_mut() {
                 if let Err(e) = stdin.write_all(out_fb.as_rgba8()) {
                     let _ = progress_tx.send(ExportProgress {

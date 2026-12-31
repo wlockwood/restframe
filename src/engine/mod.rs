@@ -4,3 +4,7 @@ pub mod export;
 pub mod pipeline;
 pub mod sequence;
 pub mod video;
+
+pub mod options;
+mod projected;
+pub mod mesh;

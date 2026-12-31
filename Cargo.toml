@@ -15,6 +15,12 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 rayon = "1.10"
 
+[dependencies.ort]
+version = "=2.0.0-rc.12"
+optional = true
+default-features = false
+features = ["std", "load-dynamic", "api-20"]
+
 # Optional interop only. The hot math is a hand-rolled 3x3 f64 `Mat3` (see
 # `src/math.rs`): the warp needs an exact projective inverse and `#[inline]`
 # scalar ops with zero generic plumbing, and pinning a linear-algebra crate's
@@ -79,6 +85,7 @@ features = ["derive"]
 
 [features]
 default = []
+ml = ["cli", "dep:ort"]
 glam-interop = ["dep:glam"]
 cli = ["dep:image", "dep:crossbeam-channel"]
 gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]
@@ -97,6 +104,11 @@ required-features = ["gui"]
 name = "analyze_video"
 path = "examples/analyze_video.rs"
 required-features = ["gui"]
+
+[[example]]
+name = "tracker_path_pipe"
+path = "examples/tracker_path_pipe.rs"
+required-features = ["cli"]
 
 [profile.release]
 opt-level = 3

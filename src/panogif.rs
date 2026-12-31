@@ -847,3 +847,12 @@ mod tests {
         assert_eq!(g.coverage(), 0.0);
     }
 }
+
+#[cfg(feature = "cli")]
+mod clean;
+#[cfg(feature = "cli")]
+mod projection;
+#[cfg(feature = "cli")]
+pub use clean::{CanvasMode, CleanPlate, Diagnostic, ForegroundMask, LiveCompositeMode, PlateFrame};
+#[cfg(feature = "cli")]
+pub use projection::{ProjectedPlan, Projection};

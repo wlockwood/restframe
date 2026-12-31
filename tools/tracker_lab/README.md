@@ -73,3 +73,40 @@ $env:RAYON_NUM_THREADS = "1"
 ~~~
 
 The original rows are in comparison.csv, path-check.csv and checked.csv beside this file. The video is local and excluded from version control. For long clips, trim to a representative excerpt first. The harness holds the downscaled frames in memory.
+
+## Native Panogif camera paths
+
+The release benchmark uses the same 14 windows and overlap score as the
+experimental runs above. Each window starts a fresh native solver with all 31
+tracking images. Its final frame is scored against its first. Runtime covers
+matching, robust fitting and bundle adjustment in Rust. It excludes decoding,
+data transfer, correlation and compositing. The reported RMS measures the
+endpoint's accepted feature reprojections in tracking pixels.
+
+| Native solver | Scored / 14 | Median correlation | 10th percentile | Median solve ms | Median endpoint RMS (px) |
+|---|---:|---:|---:|---:|---:|
+| KLT + BA | 14 | .486 | .087 | 316 | .598 |
+| DIS keyframes + BA | 14 | .483 | .100 | 2,365 | .553 |
+| RootSIFT + BA | 12 | .563 | .293 | 1,679 | .847 |
+
+The scored and accepted window counts coincide for this run. RootSIFT did
+not connect the endpoint in windows starting at frames 221 and 284. KLT and
+DIS accepted endpoints in windows 284 and 316, where their correlation was
+near zero. RootSIFT also scored near zero in window 316. On shared windows
+with the earlier chained gain/bias LK, KLT won 10 of 13 (median paired change
++.024), DIS won 12 of 13 (+.031), and RootSIFT won 10 of 12 (+.037).
+
+[Raw results](native-paths.csv) include the model choice and diagnostic
+point counts. Median endpoint inlier fractions were 99.0% for KLT, 98.9%
+for DIS, and 92.5% for RootSIFT. These fractions count geometrically
+accepted points and can be high in low-correlation windows. DIS used
+the homography model in window 284. The other accepted windows used
+rotations. The clip covers exposure changes and moving fireworks, so these
+measurements cannot establish camera ground truth or performance on other scenes.
+
+```powershell
+cargo build --release --features cli --example tracker_path_pipe
+$env:OPENBLAS_NUM_THREADS = "1"
+$env:RAYON_NUM_THREADS = "1"
+& target/tracker-venv/Scripts/python.exe -B tools/tracker_lab/native_paths.py PXL_20260705_051300432.mp4
+```
