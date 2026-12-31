@@ -1562,7 +1562,8 @@ impl TeffyGuiApp {
         }
     }
 
-    /// An explicit seek or settings change supersedes a render in flight.
+    /// A settings change supersedes a render in flight, and so does a seek
+    /// unless cancelling it would throw away setup the new frame also needs.
     fn request_render(&mut self) {
         self.sync_debug_view();
         let target = self.render_target();
@@ -1571,7 +1572,8 @@ impl TeffyGuiApp {
             self.preview_cache_params = target.params;
         }
         if let Some((active, _)) = self.active_render {
-            if active != target {
+            let seek_only = active.seq_gen == target.seq_gen && active.params == target.params;
+            if active != target && !(seek_only && target.params.seek_keeps_setup()) {
                 self.current_cancel_token.store(true, Ordering::Relaxed);
             }
         }

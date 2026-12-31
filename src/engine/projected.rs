@@ -49,6 +49,14 @@ pub(super) fn legacy(p: &GuiParams) -> bool {
         && p.pano.diagnostic == Diagnostic::None
 }
 
+impl GuiParams {
+    /// Whether rendering any frame builds the same camera path and panorama,
+    /// so a seek can let a render in flight finish instead of cancelling it.
+    pub fn seek_keeps_setup(&self) -> bool {
+        self.panogif && !legacy(self)
+    }
+}
+
 fn tracking_image(fb: &FrameBuffer) -> TrackFrame {
     let (w, h) = (fb.width, fb.height);
     let scale = (w.max(h) as f64 / 480.0).max(1.);
@@ -141,6 +149,8 @@ pub(super) fn render(
             stats: None,
         });
     }
+    // The path is solved, whether just now or by an earlier render.
+    scratch.progress.reuse(&[Stage::Reading, Stage::Tracking, Stage::Revisits, Stage::Optimizing]);
     let shot = scratch.shot.as_mut()?;
     let path = &shot.path;
     let plate_key = PlateKey {
@@ -197,9 +207,10 @@ pub(super) fn render(
     if cancelled() {
         return None;
     }
-    scratch.progress.enter(Stage::Rendering);
+    scratch.progress.reuse(&[Stage::Panorama]);
     let plate = &shot.plate.as_ref()?.1;
     let plan = &plate.plan;
+    scratch.progress.enter(Stage::Rendering);
     let mut dst = FrameBuffer::new(plan.w as u32, plan.h as u32);
     let bg = match params.panogif_bg_mode {
         1 => [0.12, 0.12, 0.14, 1.0],

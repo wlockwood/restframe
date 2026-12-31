@@ -1070,6 +1070,7 @@ pub fn render_panogif_frame(
         if is_cancelled(cancel) {
             return None;
         }
+        scratch.progress.reuse(&[Stage::Tracking]);
     }
     if !super::projected::legacy(params) {
         scratch.panogif = PanoGif::new();
@@ -1091,6 +1092,7 @@ pub fn render_panogif_frame(
         if is_cancelled(cancel) {
             return None;
         }
+        scratch.progress.reuse(&[Stage::Exposure]);
         scratch.photo_reference = median_exposure_reference(&scratch.photo, run_lo, run_hi);
     } else {
         scratch.photo_reference = run_lo;

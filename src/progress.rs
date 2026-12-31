@@ -227,6 +227,17 @@ impl Progress {
         }
     }
 
+    /// Mark stages whose results are cached, so this run will not enter them.
+    /// Stages it has already entered keep their progress.
+    pub fn reuse(&self, stages: &[Stage]) {
+        let mut run = self.0.lock().unwrap();
+        for phase in &mut run.phases {
+            if stages.contains(&phase.plan.stage) && !phase.visited {
+                phase.skipped = true;
+            }
+        }
+    }
+
     pub fn pause(&self) {
         self.0.lock().unwrap().close_phase(Instant::now(), false);
     }
@@ -487,6 +498,20 @@ mod tests {
         assert_eq!(run.phases[0].done, 9);
         assert_eq!(run.phases[0].total, 29);
         assert!(run.remaining.is_some());
+    }
+
+    #[test]
+    fn cached_stages_are_skipped_before_the_frame_is_ready() {
+        let progress = Progress::new(vec![
+            PhasePlan::new(Stage::Tracking, 20, 1.0),
+            PhasePlan::new(Stage::Panorama, 20, 1.0),
+        ]);
+        progress.set(Stage::Panorama, 5, 20);
+        progress.reuse(&[Stage::Tracking, Stage::Panorama]);
+        let run = progress.snapshot().unwrap();
+        assert!(run.phases[0].skipped);
+        assert!(!run.phases[1].skipped);
+        assert_eq!(run.phases[1].done, 5);
     }
 
     #[test]
