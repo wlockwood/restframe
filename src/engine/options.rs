@@ -14,6 +14,8 @@ pub struct PanoOptions {
     pub live: LiveCompositeMode,
     pub diagnostic: Diagnostic,
     pub mesh: bool,
+    /// Correct lens distortion in shots that show it clearly.
+    pub lens: bool,
     pub polish: bool,
     /// Show only the part of the canvas the subject passes through.
     pub crop_subject: bool,
@@ -34,6 +36,7 @@ impl Default for PanoOptions {
             live: LiveCompositeMode::FullBox,
             diagnostic: Diagnostic::None,
             mesh: false,
+            lens: true,
             polish: false,
             crop_subject: false,
             crop_room: 0.25,

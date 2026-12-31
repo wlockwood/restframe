@@ -4,7 +4,7 @@ use super::MAX_CANVAS_DIM;
 use crate::{
     math::{v2, Mat3, Vec2},
     ofx::OfxRectI,
-    solver::CameraPath,
+    solver::{CameraPath, Lens},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +36,7 @@ pub(crate) struct ProjectedFrame {
     pub(super) offset: Vec2,
     origin: Vec2,
     scale: f64,
+    lens: Option<Lens>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +54,9 @@ pub(super) enum Warp {
         center: Vec2,
     },
 }
+
+/// Samples along each edge of a frame when the lens curves it.
+const EDGE_STEPS: usize = 32;
 
 fn mul_ray(m: Mat3, x: f64, y: f64, z: f64) -> [f64; 3] {
     m.m.map(|r| r[0] * x + r[1] * y + r[2] * z)
@@ -87,15 +91,27 @@ impl Warp {
         }
     }
 
-    fn bounds(self, source: OfxRectI) -> Option<[f64; 4]> {
+    fn bounds(self, source: OfxRectI, lens: Option<Lens>) -> Option<[f64; 4]> {
         let x1 = f64::from(source.x1);
         let y1 = f64::from(source.y1);
         let x2 = f64::from(source.x2);
         let y2 = f64::from(source.y2);
+        let corners = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)];
+        // Correcting the lens curves the edges of the frame.
+        let outline: Vec<_> = match lens {
+            None => corners.into(),
+            Some(lens) => (0..4 * EDGE_STEPS)
+                .map(|i| {
+                    let ((x, y), (nx, ny)) = (corners[i / EDGE_STEPS], corners[(i / EDGE_STEPS + 1) % 4]);
+                    let t = (i % EDGE_STEPS) as f64 / EDGE_STEPS as f64;
+                    let p = lens.straighten(v2(x + t * (nx - x), y + t * (ny - y)));
+                    (p.x, p.y)
+                })
+                .collect(),
+        };
         if let Self::Planar { forward, .. } = self {
-            let depths = [(x1, y1), (x1, y2), (x2, y1), (x2, y2)]
-                .map(|(x, y)| mul_ray(forward, x, y, 1.0)[2]);
-            if !(depths.iter().all(|z| *z > 1e-6) || depths.iter().all(|z| *z < -1e-6)) {
+            let depth = |&(x, y): &(f64, f64)| mul_ray(forward, x, y, 1.0)[2];
+            if !(outline.iter().all(|p| depth(p) > 1e-6) || outline.iter().all(|p| depth(p) < -1e-6)) {
                 return None;
             }
         }
@@ -116,9 +132,12 @@ impl Warp {
             bb[3] = bb[3].max(p.y);
             Some(())
         };
-        let corners = [(x1, y1), (x2, y1), (x2, y2), (x1, y2)];
-        for (x, y) in corners {
+        for (x, y) in outline {
             add(x, y)?;
+        }
+        if lens.is_some() {
+            // The outline can pass just outside its samples.
+            return Some([bb[0] - 1.0, bb[1] - 1.0, bb[2] + 1.0, bb[3] + 1.0]);
         }
         if let Self::Cylinder {
             forward,
@@ -149,7 +168,11 @@ impl Warp {
 
 impl ProjectedFrame {
     pub(super) fn to_canvas(self, x: f64, y: f64) -> Vec2 {
-        let p = self.warp.forward(x - self.offset.x, y - self.offset.y);
+        let mut p = v2(x - self.offset.x, y - self.offset.y);
+        if let Some(lens) = self.lens {
+            p = lens.straighten(p);
+        }
+        let p = self.warp.forward(p.x, p.y);
         v2(
             (p.x - self.origin.x) * self.scale,
             (p.y - self.origin.y) * self.scale,
@@ -268,6 +291,8 @@ impl ProjectedPlan {
                             if c > 0.0 {
                                 let x = center.x + path.focal * a / c;
                                 let y = center.y + path.focal * b / c;
+                                let v = path.lens.map_or(v2(x, y), |lens| lens.bend(v2(x, y)));
+                                let (x, y) = (v.x, v.y);
                                 if x >= f64::from(bounds.x1)
                                     && x <= f64::from(bounds.x2)
                                     && y >= f64::from(bounds.y1)
@@ -298,7 +323,7 @@ impl ProjectedPlan {
                         }
                     }
                 };
-                let [x1, y1, x2, y2] = warp.bounds(bounds)?;
+                let [x1, y1, x2, y2] = warp.bounds(bounds, path.lens)?;
                 Some((
                     warp,
                     [x1 - padding, y1 - padding, x2 + padding, y2 + padding],
@@ -363,6 +388,7 @@ impl ProjectedPlan {
                     offset: Vec2::default(),
                     origin: v2(x1, y1),
                     scale,
+                    lens: path.lens,
                     rect: OfxRectI {
                         x1: ((bb[0] - x1) * scale).floor() as i32,
                         y1: ((bb[1] - y1) * scale).floor() as i32,
@@ -402,6 +428,16 @@ impl ProjectedPlan {
         y: usize,
     ) -> Vec2 {
         let mut p = geometry.source(x, y, &self.rays);
+        if let Some(lens) = geometry.lens {
+            if let Some(mesh) = self.meshes.get(frame).and_then(Option::as_ref) {
+                if p.x.is_finite() && p.y.is_finite() {
+                    let (x, y) = mesh.correct(p.x, p.y);
+                    p = v2(x, y);
+                }
+            }
+            p = lens.bend(p);
+            return v2(p.x + geometry.offset.x, p.y + geometry.offset.y);
+        }
         p.x += geometry.offset.x;
         p.y += geometry.offset.y;
         if let Some(mesh) = self.meshes.get(frame).and_then(Option::as_ref) {
@@ -495,6 +531,28 @@ mod tests {
                 .canvas_to_source(i, p.x as usize, p.y as usize)
                 .unwrap();
             assert!((x - 100.).abs() < 1. && (y - 50.).abs() < 1.);
+        }
+    }
+
+    #[test]
+    fn a_corrected_frame_maps_both_ways_and_stays_on_the_canvas() {
+        for (k, projection) in [(-0.8, Projection::Planar), (-0.8, Projection::Cylindrical), (0.3, Projection::Cylindrical)] {
+            let mut path = CameraPath::from_affine(vec![Some(Mat3::IDENTITY), Some(Mat3::translation(40.0, 6.0))], (200, 100));
+            path.rotations = vec![Some(yaw(0.0)), Some(yaw(0.4))];
+            path.focal = 160.0;
+            path.lens = Some(Lens::new(k, (200, 100)));
+            let plan = ProjectedPlan::new(&path, bounds(), projection, 300_000).unwrap();
+            assert_eq!(plan.projection, projection);
+            for (i, frame) in plan.frames.iter().enumerate() {
+                let frame = frame.unwrap();
+                for (x, y) in [(0.0, 0.0), (200.0, 0.0), (200.0, 100.0), (0.0, 100.0), (100.0, 0.0), (0.0, 50.0), (61.0, 83.0)] {
+                    let p = frame.to_canvas(x, y);
+                    assert!(p.x >= f64::from(frame.rect.x1) && p.x <= f64::from(frame.rect.x2), "{k} {p:?}");
+                    assert!(p.y >= f64::from(frame.rect.y1) && p.y <= f64::from(frame.rect.y2), "{k} {p:?}");
+                    let (u, v) = plan.canvas_to_source(i, p.x as usize, p.y as usize).unwrap();
+                    assert!((u - x).hypot(v - y) < 1.5, "{k} {x} {y} -> {u} {v}");
+                }
+            }
         }
     }
 

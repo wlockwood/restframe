@@ -2,6 +2,7 @@ mod ba;
 mod dis;
 mod geometry;
 mod klt;
+mod lens;
 #[cfg(feature = "ml")]
 pub mod ml;
 mod patch;
@@ -18,6 +19,7 @@ use crate::math::Mat3;
 
 use ba::State;
 use geometry::{intrinsics, normalize, project, transpose};
+pub use lens::Lens;
 use ransac::Consensus;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -46,6 +48,11 @@ pub struct CameraPath {
     pub motion: Vec<Vec<(f32, f32, f32, f32)>>,
     /// Range of unwrapped optical-axis yaw angles, in radians.
     pub sweep: f64,
+    /// Distortion taken out before solving. Poses and `motion` describe the
+    /// corrected frame. `inliers` and `outliers` are in source pixels.
+    pub lens: Option<Lens>,
+    /// The path solved without `lens`, for when correction is turned off.
+    pub uncorrected: Option<Box<CameraPath>>,
 }
 
 impl CameraPath {
@@ -60,7 +67,13 @@ impl CameraPath {
             residuals: vec![0.0; len],
             motion: vec![Vec::new(); len],
             sweep: 0.0,
+            lens: None,
+            uncorrected: None,
         }
+    }
+
+    pub fn with_correction(&self, on: bool) -> &Self {
+        self.uncorrected.as_deref().filter(|_| !on).unwrap_or(self)
     }
 }
 
@@ -247,6 +260,18 @@ impl Graph {
                 0.20,
             );
         }
+    }
+}
+
+impl Graph {
+    /// The same matches as a lens without distortion would have given.
+    fn straightened(&self, lens: Lens) -> Self {
+        let mut graph = Self { coords: self.coords, links: Vec::new(), accepted: HashMap::new() };
+        for link in &self.links {
+            let points = link.points.iter().map(|&p| lens.straighten_match(p)).collect();
+            graph.add(link.src, link.dst, points, 0.20);
+        }
+        graph
     }
 }
 
@@ -721,7 +746,7 @@ fn fit_path(graph: &mut Graph, count: usize, anchor: usize, cancel: &dyn Fn() ->
     state
 }
 
-fn output(graph: Graph, state: State, size: (usize, usize)) -> CameraPath {
+fn output(graph: Graph, state: State, size: (usize, usize), lens: Option<Lens>) -> CameraPath {
     let mut path = CameraPath::from_affine(
         state
             .poses
@@ -741,6 +766,7 @@ fn output(graph: Graph, state: State, size: (usize, usize)) -> CameraPath {
         size,
     );
     path.focal = state.focal * graph.coords.scale;
+    path.lens = lens;
     if state.rotational {
         path.rotations = state.poses.clone();
         let (mut previous, mut yaw, mut low, mut high) = (0.0, 0.0_f64, 0.0_f64, 0.0_f64);
@@ -765,7 +791,11 @@ fn output(graph: Graph, state: State, size: (usize, usize)) -> CameraPath {
             (f64::from(p.1) / step).round() as i32,
         )
     };
-    for edge in graph.links {
+    let seen = |x: f64, y: f64| {
+        let (x, y) = lens.map_or((x, y), |lens| lens.bend_normalized(x, y));
+        graph.coords.point(x, y)
+    };
+    for edge in &graph.links {
         let Some(h) = state.relative(edge.src, edge.dst) else {
             continue;
         };
@@ -773,9 +803,9 @@ fn output(graph: Graph, state: State, size: (usize, usize)) -> CameraPath {
         // Loop-closure outliers can be incorrect associations between widely
         // separated views. Short-baseline outliers are more reliable seeds.
         let local = edge.dst - edge.src <= 3;
-        for p in edge.points {
-            let (x, y) = graph.coords.point(p.0, p.1);
-            let (u, v) = graph.coords.point(p.2, p.3);
+        for &p in &edge.points {
+            let (x, y) = seen(p.0, p.1);
+            let (u, v) = seen(p.2, p.3);
             let error2 = ransac::error2(h, inv, p);
             if error2 <= graph.coords.threshold.powi(2) {
                 for (i, point) in [(edge.src, (x, y)), (edge.dst, (u, v))] {
@@ -784,6 +814,8 @@ fn output(graph: Graph, state: State, size: (usize, usize)) -> CameraPath {
                     good[i].insert(bin(point), point);
                 }
                 if edge.dst == edge.src + 1 {
+                    let (x, y) = graph.coords.point(p.0, p.1);
+                    let (u, v) = graph.coords.point(p.2, p.3);
                     path.motion[edge.dst].push((u, v, x, y));
                 }
             } else if local {
@@ -848,11 +880,28 @@ pub fn solve_camera_path(
     if cancel() {
         return None;
     }
+    // `fit_path` drops links, so the lens and its matches come from before it.
+    let straight = lens::estimate(&graph, size, cancel).map(|lens| (lens, graph.straightened(lens)));
     let state = fit_path(&mut graph, frames.len(), anchor, cancel, progress);
     if cancel() {
         return None;
     }
-    Some(output(graph, state, size))
+    let plain = output(graph, state, size, None);
+    let Some((lens, mut graph)) = straight else {
+        return Some(plain);
+    };
+    let state = fit_path(&mut graph, frames.len(), anchor, cancel, &Progress::default());
+    if cancel() {
+        return None;
+    }
+    // The lens was measured on rotations, and must not cost any frames.
+    let posed = |poses: &[Option<Mat3>]| poses.iter().flatten().count();
+    if !state.rotational || posed(&state.poses) < posed(&plain.to_anchor) {
+        return Some(plain);
+    }
+    let mut path = output(graph, state, size, Some(lens));
+    path.uncorrected = Some(Box::new(plain));
+    Some(path)
 }
 
 #[cfg(test)]
@@ -960,7 +1009,7 @@ mod tests {
             "{}",
             state.focal
         );
-        let path = output(graph, state, SIZE);
+        let path = output(graph, state, SIZE, None);
         assert!(path.sweep > 1.70);
         assert!(path.to_anchor[6].is_none());
         assert!(!path.outliers[1].is_empty());

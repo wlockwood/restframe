@@ -97,6 +97,7 @@ The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ON
 | Live frame | Full box preserves the frame. Feathered box softens its edges. Subject cutout and Subject + viewfinder work best with a clean plate. |
 | Overlay | Tracks shows accepted points in green and rejected points in red. Matte shows subject opacity. Seam difference amplifies misalignment and exposure changes. Overlays also appear in exports. |
 | Refine alignment | Optional translation refinement against the revealed background, capped at two pixels per axis. |
+| Correct lens distortion | On by default. Teffy measures barrel or pincushion distortion from how the background moves through the frame, so it needs no lens profile. It corrects a shot only if the distortion also explains parts of the shot it was not measured on, and does so better than a shot without distortion could. Otherwise the frames are used as they are. Small pans, zooms, walking shots and stabilized footage are usually left alone. The corrected frames have slightly curved edges. Turning it off does not repeat the tracking. Needs a BA solver. In the CLI, pass `--no-lens-correction` to turn it off. |
 | Correct parallax | Experimental 16 × 9 mesh for small local shifts. Strong depth changes and occlusions can still leave seams. |
 
 Camera analysis uses the entire shot, including frames outside the export range. Unsupported poses leave the accumulated background visible. Split unrelated shots before processing. The canvas has a 2 GiB limit. Clean plates sample up to 31 evenly spaced frames within a separate 192 MiB source cache. Every reachable frame contributes to reveal timing. If the background is never visible, a real observed color remains.
@@ -111,7 +112,7 @@ target/release/teffy-cli --video shot.mp4 --track-solver klt-ba --projection aut
 python tools/tracker_lab/render_grid.py shot.mp4 scratch/comparison
 ```
 
-Use `--help` for all choices, including `--full-canvas`, `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
+Use `--help` for all choices, including `--full-canvas`, `--no-lens-correction`, `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
 
 ### Batch processing
 

@@ -30,6 +30,7 @@ struct PlateKey {
     canvas: CanvasMode,
     exposure: bool,
     mesh: bool,
+    corrected: bool,
     polish: bool,
 }
 
@@ -120,7 +121,7 @@ impl PipelineScratch {
         progress.enter(Stage::Looping);
         let found = plate
             .find_loop(
-                &shot.path,
+                shot.path.with_correction(params.pano.lens),
                 area,
                 params.pano.live,
                 fps,
@@ -237,12 +238,13 @@ pub(super) fn render(
     // The path is solved, whether just now or by an earlier render.
     scratch.progress.reuse(&[Stage::Reading, Stage::Tracking, Stage::Revisits, Stage::Optimizing]);
     let shot = scratch.shot.as_mut()?;
-    let path = &shot.path;
+    let path = shot.path.with_correction(opts.lens);
     let plate_key = PlateKey {
         projection: opts.projection,
         canvas: opts.canvas,
         exposure: params.panogif_exposure,
         mesh: opts.mesh,
+        corrected: path.lens.is_some(),
         polish: opts.polish,
     };
     if !shot.plate.as_ref().is_some_and(|p| p.0 == plate_key) {
@@ -372,6 +374,7 @@ pub(super) fn render(
         missing_pose: plan.frames[n].is_none(),
         projection: plan.projection,
         crop,
+        lens: path.lens.map(|lens| lens.corner_shift()),
         run_lo: lo as i64,
         run_hi: hi as i64,
         through: Some((lo + revealed) as i64),
@@ -458,6 +461,66 @@ mod tests {
         render_frame(2, &source, &params, &mut scratch).unwrap();
         assert_eq!(source.reads.get(), reads + 8);
         assert_eq!(source.tracks.get(), 4);
+    }
+
+    /// A textured cylinder seen by a turning camera with barrel distortion.
+    struct Barrel {
+        tracks: Cell<usize>,
+    }
+
+    impl FrameSource for Barrel {
+        fn source_len(&self) -> usize {
+            40
+        }
+        fn get_frame(&self, i: isize) -> Option<Arc<FrameBuffer>> {
+            const SIZE: (usize, usize) = (480, 270);
+            let lens = solver::Lens::new(-0.25, SIZE);
+            let mut fb = FrameBuffer::new(SIZE.0 as u32, SIZE.1 as u32);
+            let turn = 0.022 * i as f64;
+            let (sin, cos) = (0.08 * (turn * 7.0).sin()).sin_cos();
+            // Blocks of random brightness, blended at their edges.
+            let block = |x: i64, y: i64| {
+                let h = (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)).wrapping_mul(0x5bd1_e995);
+                ((h >> 13) & 0xff) as f64
+            };
+            for (n, pixel) in fb.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = ((n % SIZE.0) as f64 + 0.5, (n / SIZE.0) as f64 + 0.5);
+                let p = lens.straighten(crate::math::v2(x, y));
+                let (x, y) = ((p.x - 240.0) / 400.0, (p.y - 135.0) / 400.0);
+                let (y, z) = (y * cos + sin, cos - y * sin);
+                let u = 28.0 * (x.atan2(z) + turn) + 500.0;
+                let v = 28.0 * y / x.hypot(z) + 500.0;
+                let ramp = |t: f64| ((t.fract() - 0.5) * 8.0 + 0.5).clamp(0.0, 1.0);
+                let (a, b, i, j) = (ramp(u), ramp(v), u as i64, v as i64);
+                let row = |j| block(i, j) * (1.0 - a) + block(i + 1, j) * a;
+                let l = (row(j) * (1.0 - b) + row(j + 1) * b) as u8;
+                *pixel = [l, l, l, 255];
+            }
+            Some(Arc::new(fb))
+        }
+        fn get_track_frame(&self, i: isize) -> Option<Arc<TrackFrame>> {
+            self.tracks.set(self.tracks.get() + 1);
+            self.get_frame(i).map(|f| Arc::new(tracking_image(&f)))
+        }
+    }
+
+    #[test]
+    fn lens_correction_is_automatic_and_toggles_without_tracking_again() {
+        let source = Barrel { tracks: Cell::new(0) };
+        let mut params = GuiParams::default();
+        params.pano.solver = TrackSolver::KltRotationBa;
+        let mut scratch = PipelineScratch::default();
+        let on = render_frame(20, &source, &params, &mut scratch).unwrap();
+        let expected = solver::Lens::new(-0.25, (480, 270)).corner_shift();
+        let shift = scratch.panogif_stats().unwrap().lens.expect("no lens found");
+        assert!((shift - expected).abs() < 0.1 * expected, "{shift} {expected}");
+        params.pano.lens = false;
+        let off = render_frame(20, &source, &params, &mut scratch).unwrap();
+        assert_eq!(scratch.panogif_stats().unwrap().lens, None);
+        assert_ne!(on.data, off.data);
+        params.pano.lens = true;
+        assert_eq!(render_frame(20, &source, &params, &mut scratch).unwrap().data, on.data);
+        assert_eq!(source.tracks.get(), 40);
     }
 
     /// A still scene that a red square crosses.

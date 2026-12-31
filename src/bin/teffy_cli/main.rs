@@ -147,6 +147,8 @@ fn print_help() {
     println!("    --diagnostic <VIEW>      none (default), tracks, matte, seam");
     println!("    --polish-to-canvas       Refine each frame against the revealed panorama");
     println!("    --mesh                   Local parallax correction (experimental)");
+    println!("    --no-lens-correction     Never correct lens distortion. By default it is corrected in shots");
+    println!("                             that show it clearly. Needs a BA solver");
     println!("    --ml-models-dir <DIR>    Directory containing optional ONNX models");
     println!("    --motion-mode <MODE>     Motion alignment mode (default: hybrid). Others select affine-lk");
     println!("                             Choices: hybrid, estimated, analytic");
@@ -301,6 +303,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--polish-to-canvas" => args.pano.polish = true,
             "--mesh" => args.pano.mesh = true,
+            "--no-lens-correction" => args.pano.lens = false,
             "--full-canvas" => args.pano.full_canvas = true,
             "--trim-for-loop" => args.pano.trim_loop = true,
             "--crop-to-subject" => args.pano.crop_subject = true,

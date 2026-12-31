@@ -352,6 +352,8 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
             ], tips::motion_mode);
             ui.small("Planar projection. Choose a rotation solver for wide pans.");
         } else {
+            ui.checkbox(&mut params.pano.lens, "Correct lens distortion")
+                .tip("Straighten the bulge or pinch that a lens adds toward the edges of the picture. Teffy measures it from the camera movement, and only corrects it when the shot shows it clearly. Turn this off if the edges look stretched.");
             ui.checkbox(&mut params.pano.mesh, "Correct parallax (experimental)")
                 .tip("When the camera moves sideways, near things shift more than far ones. This bends the picture slightly to line up both. It only helps with small shifts.");
             pano_choice(ui, "Projection", "How a wide scene is laid out on one flat picture.",
@@ -2985,6 +2987,10 @@ impl TeffyGuiApp {
 
                                 ui.label(format!("{:?} projection", stats.projection))
                                     .tip("How the scene is laid out. Planar is flat, cylindrical is curved like a phone panorama.");
+                                if let Some(shift) = stats.lens {
+                                    ui.label(format!("Lens distortion corrected, corners moved {:+.1}%", shift * 100.0))
+                                        .tip("How far the corners of each frame moved from the center. Plus is outward, which undoes a bulge. Minus is inward, which undoes a pinch.");
+                                }
                                 if stats.missing_pose {
                                     ui.colored_label(theme::WARN, "Tracking lost here. Showing the accumulated background.")
                                         .tip("Teffy could not tell where the camera was pointing in this frame. Another solver may help.");

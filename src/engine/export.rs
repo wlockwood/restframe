@@ -311,6 +311,9 @@ fn run_export(
                 stats.projection == crate::panogif::Projection::Planar {
                 eprintln!("Rotation fit unavailable. Using planar projection.");
             }
+            if let Some(shift) = stats.lens {
+                eprintln!("Corrected lens distortion. The corners of each frame moved {:+.1}%.", shift * 100.0);
+            }
             if stats.crop == SubjectCrop::NotFound {
                 eprintln!("No subject stood out from the scene. Exporting the whole panorama.");
             }

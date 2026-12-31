@@ -307,6 +307,9 @@ pub struct PanogifStats {
     pub missing_pose: bool,
     pub projection: panogif::Projection,
     pub crop: SubjectCrop,
+    /// How far lens correction moved the corners, as a fraction of their
+    /// distance from the center. `None` if the frames are used as they are.
+    pub lens: Option<f64>,
 }
 
 /// The outcome of [`PanoOptions::crop_subject`](super::options::PanoOptions::crop_subject).
@@ -341,6 +344,7 @@ impl PipelineScratch {
             missing_pose: false,
             projection: panogif::Projection::Planar,
             crop: SubjectCrop::Off,
+            lens: None,
         })
     }
 
