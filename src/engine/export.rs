@@ -248,13 +248,13 @@ pub fn run_export_thread(
 
 fn run_export(
     sequence: Arc<MediaSequence>,
-    config: ExportConfig,
+    mut config: ExportConfig,
     cancel_flag: Arc<AtomicBool>,
     progress_tx: Sender<ExportProgress>,
     timing: &Arc<Progress>,
     encoded_frames: Option<Arc<AtomicUsize>>,
 ) -> bool {
-    let total = (config.end_frame.saturating_sub(config.start_frame) + 1).max(1);
+    let mut total = (config.end_frame.saturating_sub(config.start_frame) + 1).max(1);
     let mut scratch = PipelineScratch::default();
     scratch.progress = Arc::clone(timing);
     timing.enter(Stage::Rendering);
@@ -263,7 +263,7 @@ fn run_export(
 
     let is_video = config.format.is_video();
     let mut first = if config.params.panogif {
-        let Some(frame) = render_frame_cancellable(config.start_frame, sequence.as_ref(),
+        let Some(mut frame) = render_frame_cancellable(config.start_frame, sequence.as_ref(),
             &config.params, &mut scratch, Some(&cancel_flag)) else {
             let _ = progress_tx.send(ExportProgress {
                 current: 0, total, fps: 0.0, is_complete: true,
@@ -274,6 +274,39 @@ fn run_export(
             return false;
         };
         timing.advance(Stage::Rendering);
+        if config.params.pano.trim_loop {
+            let fps = sequence.fps();
+            let found = scratch.find_loop(sequence.as_ref(), &config.params,
+                config.start_frame..=config.end_frame, fps,
+                &|| cancel_flag.load(Ordering::Relaxed));
+            match found {
+                Some(found) => {
+                    eprintln!("Trim for loop: {}.", found.describe(fps));
+                    let moved = found.first != config.start_frame;
+                    config.start_frame = found.first;
+                    config.end_frame = found.last;
+                    total = found.frames();
+                    // The first frame was already rendered once to size the panorama.
+                    for (stage, frames) in [(Stage::Rendering, total + usize::from(moved)), (Stage::Writing, total)] {
+                        if let Some(phase) = export_plan(&sequence, &config).into_iter().find(|p| p.stage == stage) {
+                            timing.replan(PhasePlan { total: frames, ..phase });
+                        }
+                    }
+                    if moved {
+                        timing.enter(Stage::Rendering);
+                        // A failure here is reported by the loop below.
+                        if let Some(next) = render_frame_cancellable(found.first, sequence.as_ref(),
+                            &config.params, &mut scratch, Some(&cancel_flag)) {
+                            frame = next;
+                            timing.advance(Stage::Rendering);
+                        }
+                    }
+                }
+                None if !cancel_flag.load(Ordering::Relaxed) => eprintln!(
+                    "Trim for loop: too few frames to choose from. Exporting all of them."),
+                None => {}
+            }
+        }
         timing.frame_ready();
         timing.enter(Stage::Writing);
         if let Some(stats) = scratch.panogif_stats() {

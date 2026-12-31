@@ -13,6 +13,7 @@ pub enum Stage {
     Exposure,
     Panorama,
     Subject,
+    Looping,
     Rendering,
     Compressing,
     Writing,
@@ -30,6 +31,7 @@ impl Stage {
             Self::Exposure => "Match exposure",
             Self::Panorama => "Build panorama",
             Self::Subject => "Find subject",
+            Self::Looping => "Find loop",
             Self::Rendering => "Render frames",
             Self::Compressing => "Compress previews",
             Self::Writing => "Write frames",
@@ -48,6 +50,7 @@ impl Stage {
                 | Self::Exposure
                 | Self::Panorama
                 | Self::Subject
+                | Self::Looping
         )
     }
 }
@@ -357,6 +360,7 @@ fn compute_bound(stage: Stage) -> bool {
             | Stage::Optimizing
             | Stage::Exposure
             | Stage::Panorama
+            | Stage::Looping
             | Stage::Rendering
             | Stage::Compressing
     )

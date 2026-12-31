@@ -4,8 +4,8 @@ use super::pipeline::{
 };
 use crate::math::Mat3;
 use crate::panogif::{
-    CanvasMode, CleanPlate, Diagnostic, LiveCompositeMode, PlateFrame, ProjectedPlan, Projection,
-    SubjectExtent, PANOGIF_BUDGET_CELLS,
+    CanvasMode, CleanPlate, Diagnostic, LiveCompositeMode, LoopTrim, PlateFrame, ProjectedPlan,
+    Projection, SubjectExtent, PANOGIF_BUDGET_CELLS,
 };
 use crate::ofx::OfxRectI;
 use crate::params::MotionMode;
@@ -13,6 +13,7 @@ use crate::photometric::TransferFn;
 use crate::progress::Stage;
 use crate::solver::{self, CameraPath, TrackSolver};
 use crate::tracking::TrackModel;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 #[derive(PartialEq)]
@@ -32,12 +33,26 @@ struct PlateKey {
     polish: bool,
 }
 
+/// Room around the subject in which a cropped shot is compared. Fixed, so that
+/// adjusting the crop does not repeat the search.
+const LOOP_ROOM: f32 = 0.25;
+
+#[derive(PartialEq)]
+struct TrimKey {
+    live: LiveCompositeMode,
+    show_live: bool,
+    crop: bool,
+    range: (usize, usize),
+}
+
 pub(super) struct Shot {
     key: SolveKey,
     path: CameraPath,
     plate: Option<(PlateKey, CleanPlate)>,
     /// Where the subject goes on `plate`, once a crop has asked for it.
     subject: Option<Option<SubjectExtent>>,
+    /// The loop last found on `plate`.
+    trim: Option<(TrimKey, Option<LoopTrim>)>,
     unsupported: usize,
     anchor: usize,
     pub stats: Option<PanogifStats>,
@@ -49,6 +64,7 @@ pub(super) fn legacy(p: &GuiParams) -> bool {
         && p.pano.canvas == CanvasMode::FirstWriter
         && !p.pano.full_canvas
         && !p.pano.crop_subject
+        && !p.pano.trim_loop
         && p.pano.live == LiveCompositeMode::FullBox
         && p.pano.diagnostic == Diagnostic::None
 }
@@ -58,6 +74,69 @@ impl GuiParams {
     /// so a seek can let a render in flight finish instead of cancelling it.
     pub fn seek_keeps_setup(&self) -> bool {
         self.panogif && !legacy(self)
+    }
+}
+
+impl PipelineScratch {
+    /// Find the frames in `range` that loop best, with `params` as last given to
+    /// a panogif render, whose camera path and panorama this uses. The result
+    /// counts source frames. `None` if cancelled, not rendered, or too short.
+    pub fn find_loop(
+        &mut self,
+        source: &impl FrameSource,
+        params: &GuiParams,
+        range: RangeInclusive<usize>,
+        fps: f32,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<LoopTrim> {
+        let shot = self.shot.as_mut()?;
+        let lo = shot.stats.as_ref()?.run_lo as usize;
+        let plate = &shot.plate.as_ref()?.1;
+        let from = (*range.start()).max(lo) - lo;
+        let to = (*range.end()).checked_sub(lo)?.min(plate.plan.frames.len() - 1);
+        if from > to {
+            return None;
+        }
+        // Without the live frame the output is one still picture.
+        if !params.panogif_show_live {
+            return Some(LoopTrim { first: from + lo, last: to + lo, seam: 0.0 });
+        }
+        let subject = shot.subject.flatten().filter(|_| params.pano.crop_subject);
+        let key = TrimKey {
+            live: params.pano.live,
+            show_live: params.panogif_show_live,
+            crop: subject.is_some(),
+            range: (from, to),
+        };
+        if let Some((_, found)) = shot.trim.as_ref().filter(|t| t.0 == key) {
+            self.progress.reuse(&[Stage::Looping]);
+            return *found;
+        }
+        let area = subject.map_or_else(
+            || OfxRectI { x1: 0, y1: 0, x2: plate.plan.w as i32, y2: plate.plan.h as i32 },
+            |s| s.crop(LOOP_ROOM, (plate.plan.w, plate.plan.h)),
+        );
+        let progress = &self.progress;
+        progress.enter(Stage::Looping);
+        let found = plate
+            .find_loop(
+                &shot.path,
+                area,
+                params.pano.live,
+                fps,
+                from..=to,
+                |n| {
+                    progress.advance(Stage::Looping);
+                    source.get_frame((n + lo) as isize)
+                },
+                cancelled,
+            )
+            .map(|t| LoopTrim { first: t.first + lo, last: t.last + lo, ..t });
+        if cancelled() {
+            return None;
+        }
+        shot.trim = Some((key, found));
+        found
     }
 }
 
@@ -149,6 +228,7 @@ pub(super) fn render(
             path,
             plate: None,
             subject: None,
+            trim: None,
             unsupported: 0,
             anchor: lo,
             stats: None,
@@ -168,6 +248,7 @@ pub(super) fn render(
     if !shot.plate.as_ref().is_some_and(|p| p.0 == plate_key) {
         shot.plate = None;
         shot.subject = None;
+        shot.trim = None;
         let progress = &scratch.progress;
         progress.set(Stage::Panorama, 0, hi - lo + 1);
         let build_plan = if opts.mesh {
@@ -263,7 +344,7 @@ pub(super) fn render(
         _ => [0., 0., 0., 1.],
     };
     let n = index - lo;
-    let revealed = if opts.full_canvas { hi - lo } else { n };
+    let revealed = if opts.full_canvas || opts.trim_loop { hi - lo } else { n };
     plate.render(
         &writer,
         n,
@@ -400,6 +481,27 @@ mod tests {
         fn get_track_frame(&self, i: isize) -> Option<Arc<TrackFrame>> {
             self.get_frame(i).map(|f| Arc::new(tracking_image(&f)))
         }
+    }
+
+    #[test]
+    fn a_loop_is_cut_from_the_shot_and_shows_the_whole_panorama() {
+        let mut params = GuiParams::default();
+        params.pano.solver = TrackSolver::KltRotationBa;
+        params.pano.canvas = CanvasMode::Medoid;
+        params.pano.trim_loop = true;
+        assert!(!legacy(&GuiParams {
+            pano: PanoOptions { trim_loop: true, ..PanoOptions::default() },
+            ..GuiParams::default()
+        }));
+        let mut scratch = PipelineScratch::default();
+        render_frame(0, &Walk, &params, &mut scratch).unwrap();
+        assert_eq!(scratch.panogif_stats().unwrap().through, Some(7));
+        let found = scratch.find_loop(&Walk, &params, 0..=7, 4.0, &|| false).unwrap();
+        assert!(found.first < found.last && found.last <= 7, "{found:?}");
+        assert_eq!(scratch.find_loop(&Walk, &params, 0..=7, 4.0, &|| false), Some(found));
+        params.panogif_show_live = false;
+        let still = scratch.find_loop(&Walk, &params, 1..=6, 4.0, &|| false).unwrap();
+        assert_eq!((still.first, still.last, still.seam), (1, 6, 0.0));
     }
 
     #[test]

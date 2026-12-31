@@ -256,7 +256,7 @@ fn process(
         }
         Ok(())
     })?;
-    let total = video.frame_count();
+    let mut total = video.frame_count();
 
     let mut params = settings.params;
     params.debug = DebugView::Off;
@@ -278,7 +278,8 @@ fn process(
         on_event(BatchEvent::Rendering { timing: Arc::clone(&handle.timing), written, total });
         match handle.progress_rx.recv_timeout(Duration::from_millis(250)) {
             Ok(progress) if progress.is_complete => break progress.error.map_or(Ok(()), Err),
-            Ok(progress) => written = progress.current,
+            // Trimming for a loop exports fewer frames than the video has.
+            Ok(progress) => (written, total) = (progress.current, progress.total),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 break Err("The export worker stopped before finishing".into());

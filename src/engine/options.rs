@@ -18,6 +18,9 @@ pub struct PanoOptions {
     pub crop_subject: bool,
     /// Space around the subject when cropping, as a multiple of its size.
     pub crop_room: f32,
+    /// Cut the shot to the frames that loop best. The whole panorama shows
+    /// throughout, or what a later frame revealed would vanish at the jump.
+    pub trim_loop: bool,
 }
 
 impl Default for PanoOptions {
@@ -33,6 +36,7 @@ impl Default for PanoOptions {
             polish: false,
             crop_subject: false,
             crop_room: 0.25,
+            trim_loop: false,
         }
     }
 }

@@ -851,11 +851,15 @@ mod tests {
 #[cfg(feature = "cli")]
 mod clean;
 #[cfg(feature = "cli")]
+mod looping;
+#[cfg(feature = "cli")]
 mod projection;
 #[cfg(feature = "cli")]
 mod subject;
 #[cfg(feature = "cli")]
 pub use clean::{CanvasMode, CleanPlate, Diagnostic, ForegroundMask, LiveCompositeMode, PlateFrame};
+#[cfg(feature = "cli")]
+pub use looping::LoopTrim;
 #[cfg(feature = "cli")]
 pub use projection::{ProjectedPlan, Projection};
 #[cfg(feature = "cli")]

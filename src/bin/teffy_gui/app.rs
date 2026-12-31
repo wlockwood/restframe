@@ -15,6 +15,7 @@ use teffy::engine::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, 
 use teffy::tracking::TrackModel;
 use teffy::engine::sequence::{ImageSequence, MediaSequence};
 use teffy::engine::video::VideoSequence;
+use teffy::panogif::LoopTrim;
 use crate::batch::BatchPanel;
 use teffy::params::{DebugView, FallbackFill, MotionMode, TransformMode};
 
@@ -142,6 +143,7 @@ impl CompressedPreview {
     fn decode(&self) -> image::ImageResult<RenderSuccess> {
         let start = Instant::now();
         Ok(RenderSuccess {
+            loop_search: None,
             output: PreviewImage::decode(&self.output)?,
             original: self.original.as_deref().map(PreviewImage::decode).transpose()?,
             panogif_stats: self.panogif_stats,
@@ -328,8 +330,17 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
             CanvasMode::Medoid => "Use typical colors from across the shot to remove passing objects.",
             _ => "Prefer background samples where the subject moves away.",
         });
-        ui.checkbox(&mut params.pano.full_canvas, "Show the whole panorama from the start")
-            .on_hover_text("Show the finished panorama from the first frame. When off, it fills in as the camera moves.");
+        // A loop needs the same background at both ends, so it decides this.
+        let mut shown = params.pano.full_canvas || params.pano.trim_loop;
+        if ui.add_enabled(!params.pano.trim_loop, egui::Checkbox::new(&mut shown, "Show the whole panorama from the start"))
+            .on_hover_text("Show the finished panorama from the first frame. When off, it fills in as the camera moves.")
+            .on_disabled_hover_text("Always on with Trim for loop, because a loop needs the same background at both ends.")
+            .changed()
+        {
+            params.pano.full_canvas = shown;
+        }
+        ui.checkbox(&mut params.pano.trim_loop, "Trim for loop")
+            .on_hover_text("Keep only the frames that loop with the least visible jump from the end back to the start. Longer loops are preferred. Turn on Loop to watch the result.");
         ui.checkbox(&mut params.pano.crop_subject, "Crop to the subject")
             .on_hover_text("Trim the panorama to the area the moving subject passes through. The crop stays put for the whole clip.");
         if params.pano.crop_subject {
@@ -579,6 +590,8 @@ struct RenderSuccess {
     original: Option<PreviewImage>,
     render_time_ms: f32,
     panogif_stats: Option<PanogifStats>,
+    /// Set if this render looked for a loop.
+    loop_search: Option<Option<LoopTrim>>,
 }
 
 enum RenderOutput {
@@ -631,6 +644,19 @@ fn perform_render(req: &RenderRequest, scratch: &mut PipelineScratch) -> Option<
     if req.cancel_token.load(Ordering::Relaxed) {
         return None;
     }
+    // Pre-rendered frames are stored without it; the live render finds it.
+    let loop_search = (!pre_render && target.params.panogif && target.params.pano.trim_loop).then(|| {
+        scratch.find_loop(
+            req.sequence.as_ref(),
+            &target.params,
+            0..=req.sequence.frame_count().saturating_sub(1),
+            req.sequence.fps(),
+            &|| req.cancel_token.load(Ordering::Relaxed),
+        )
+    });
+    if req.cancel_token.load(Ordering::Relaxed) {
+        return None;
+    }
     progress.enter(Stage::Rendering);
     progress.frame_ready();
     if pre_render {
@@ -640,6 +666,7 @@ fn perform_render(req: &RenderRequest, scratch: &mut PipelineScratch) -> Option<
     let original = original
         .map(|frame| PreviewImage::from_framebuffer(&frame, max_dim));
     let frame = RenderSuccess {
+        loop_search,
         output,
         original,
         render_time_ms: t0.elapsed().as_secs_f32() * 1000.0,
@@ -892,6 +919,8 @@ pub struct TeffyGuiApp {
     /// beats four invented ones.
     render_time_samples: std::collections::VecDeque<f32>,
     panogif_stats: Option<PanogifStats>,
+    /// The frames "Trim for loop" chose for the current settings.
+    loop_trim: Option<LoopTrim>,
 
     seq_gen: u64,
 
@@ -1024,6 +1053,7 @@ impl TeffyGuiApp {
             last_render_time_ms: 0.0,
             render_time_samples: std::collections::VecDeque::new(),
             panogif_stats: None,
+            loop_trim: None,
             seq_gen: 0,
             render_tx: req_tx,
             render_rx: resp_rx,
@@ -1220,6 +1250,15 @@ impl TeffyGuiApp {
                 });
 
                 let last = seq.frame_count().saturating_sub(1);
+                let trimming = self.params.panogif && self.params.pano.trim_loop;
+                if trimming {
+                    let found = self.loop_trim.map_or_else(
+                        || "found during export".into(),
+                        |found| found.describe(seq.fps()),
+                    );
+                    ui.label(format!("Loop: {found}"))
+                        .on_hover_text("Trim for loop chooses the frames to export. Turn it off to choose them yourself.");
+                } else {
                 ui.horizontal(|ui| {
                     ui.label("Frames")
                         .on_hover_text("Inclusive range to render");
@@ -1245,6 +1284,7 @@ impl TeffyGuiApp {
                             .color(theme::INK_DIM),
                     );
                 });
+                }
 
                 ui.separator();
 
@@ -1264,8 +1304,8 @@ impl TeffyGuiApp {
                             filename: self.export_filename.clone(),
                             format: self.export_format,
                             retain_audio: self.export_retain_audio,
-                            start_frame: self.export_start,
-                            end_frame: self.export_end,
+                            start_frame: if trimming { 0 } else { self.export_start },
+                            end_frame: if trimming { last } else { self.export_end },
                             params: self.params,
                         };
                         let folder = config.output_dir.clone();
@@ -1324,6 +1364,8 @@ impl TeffyGuiApp {
             return;
         };
         let written = status.map_or(0, |status| status.current);
+        // Fewer than were asked for, once a loop has been chosen.
+        let total = status.map_or(job.total, |status| status.total);
         let complete = status.is_some_and(|status| status.is_complete && status.error.is_none());
         let running = self.export_handle.is_some();
         let cancelling = self.export_handle.as_ref().is_some_and(|handle| handle.cancel_flag.load(Ordering::Relaxed));
@@ -1343,9 +1385,9 @@ impl TeffyGuiApp {
                 let frames = if let Some(encoded) = self.export_handle.as_ref().and_then(ExportHandle::encoded_frames) {
                     let rendered = run.phases.iter().find(|phase| phase.stage == Stage::Rendering)
                         .map_or(written, |phase| phase.done);
-                    format!("{}/{} encoded · {}/{} rendered", encoded.min(job.total), job.total, rendered, job.total)
+                    format!("{}/{total} encoded · {}/{total} rendered", encoded.min(total), rendered.min(total))
                 } else {
-                    format!("{written}/{} frames written", job.total)
+                    format!("{written}/{total} frames written")
                 };
                 ui.label(frames);
             }
@@ -1364,7 +1406,7 @@ impl TeffyGuiApp {
             } else if let Some(eta) = run.remaining {
                 (run.elapsed.as_secs_f64() / (run.elapsed + eta).as_secs_f64().max(0.001)) as f32
             } else {
-                written as f32 / job.total.max(1) as f32
+                written as f32 / total.max(1) as f32
             };
             let fraction = if running { fraction.clamp(0.0, 0.99) } else { fraction };
             ui.add(egui::ProgressBar::new(fraction).show_percentage())
@@ -1584,6 +1626,7 @@ impl TeffyGuiApp {
         if self.preview_cache_params != target.params {
             self.clear_previews();
             self.preview_cache_params = target.params;
+            self.loop_trim = None;
         }
         if let Some((active, _)) = self.active_render {
             let seek_only = active.seq_gen == target.seq_gen && active.params == target.params;
@@ -1710,6 +1753,10 @@ impl TeffyGuiApp {
                         self.record_render_time(success.render_time_ms);
                     }
                     self.panogif_stats = success.panogif_stats;
+                    // Cached frames do not search, and leave the loop as it was.
+                    if let Some(found) = success.loop_search {
+                        self.loop_trim = found;
+                    }
                     self.load_preview_textures(ctx, &success.output, success.original.as_ref());
                     self.displayed_target = Some(target);
                     self.displayed_preview = !live_render;
@@ -1754,10 +1801,17 @@ impl TeffyGuiApp {
 
         let elapsed = start.elapsed().as_secs_f64();
         let frame = self.playback_start_frame + (elapsed * self.playback_fps as f64).floor() as usize;
-        if frame >= total {
+        // Loop over the trimmed frames. Playback started after them runs on to
+        // the end of the clip first.
+        let trim = self.loop_trim.filter(|_| self.loop_playback);
+        let end = trim
+            .filter(|t| self.playback_start_frame <= t.last)
+            .map_or(total, |t| (t.last + 1).min(total));
+        if frame >= end {
             if self.loop_playback {
-                self.current_frame = 0;
-                self.playback_start_frame = 0;
+                let first = trim.map_or(0, |t| t.first);
+                self.current_frame = first;
+                self.playback_start_frame = first;
                 self.playback_start_instant = Some(Instant::now());
                 self.queue_audio_seek();
                 self.last_audio_start = Instant::now() - AUDIO_SEEK_COALESCE;
@@ -1798,6 +1852,7 @@ impl TeffyGuiApp {
         self.playback_fps = fps;
         self.params.rotation_degrees = self.source_rotation();
         self.sequence = Some(Arc::new(seq));
+        self.loop_trim = None;
         self.current_frame = 0;
         self.export_start = 0;
         self.export_end = count.saturating_sub(1);
@@ -2652,6 +2707,15 @@ impl TeffyGuiApp {
                             egui::vec2(step_width.max(1.0), bar.height()),
                         );
                         painter.rect_filled(mark.intersect(bar), 0.0, theme::OK);
+                    }
+
+                    // Shade what "Trim for loop" leaves out.
+                    if let Some(found) = self.loop_trim {
+                        let edge = |frame: usize| bar.left() + frame as f32 * step_width;
+                        for (from, to) in [(bar.left(), edge(found.first)), (edge(found.last + 1), bar.right())] {
+                            let cut = egui::Rect::from_x_y_ranges(from..=to, track_rect.y_range());
+                            painter.rect_filled(cut, 0.0, egui::Color32::from_black_alpha(150));
+                        }
                     }
 
                     // Second ticks, so the track reads as time and not just as
@@ -3631,6 +3695,7 @@ mod tests {
         let expected = preview.rgba8.clone();
         let original = PreviewImage::from_framebuffer(&frame, PRERENDER_DIM);
         let entry = CompressedPreview::encode(RenderSuccess {
+            loop_search: None,
             output: preview,
             original: Some(original),
             panogif_stats: None,

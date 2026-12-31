@@ -134,6 +134,8 @@ fn print_help() {
     println!("                             Default: ml if MODNet and ONNX Runtime are installed, or else medoid.");
     println!("                             With affine-lk the default is always first-writer");
     println!("    --full-canvas            Show the whole panorama from the first frame instead of revealing it");
+    println!("    --trim-for-loop          Cut to the frames that loop with the least visible jump.");
+    println!("                             Shows the whole panorama throughout. --start-frame and --end-frame limit the search");
     println!("    --crop-to-subject        Show only the part of the panorama the subject passes through");
     println!("    --crop-room <PERCENT>    Space around the subject, as a percentage of its size (default: 25).");
     println!("                             Lower is tighter. Turns on --crop-to-subject");
@@ -296,6 +298,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--polish-to-canvas" => args.pano.polish = true,
             "--mesh" => args.pano.mesh = true,
             "--full-canvas" => args.pano.full_canvas = true,
+            "--trim-for-loop" => args.pano.trim_loop = true,
             "--crop-to-subject" => args.pano.crop_subject = true,
             "--crop-room" => {
                 i += 1;

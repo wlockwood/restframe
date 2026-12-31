@@ -433,7 +433,8 @@ fn describe(params: &GuiParams) -> String {
     if params.panogif {
         let solver = SOLVERS.iter().find(|choice| choice.0 == params.pano.solver).map_or("", |choice| choice.2);
         let canvas = CANVASES.iter().find(|choice| choice.0 == params.pano.canvas).map_or("", |choice| choice.2);
-        return format!("Panogif · {solver} · {canvas}");
+        let trim = if params.pano.trim_loop { " · trimmed for loop" } else { "" };
+        return format!("Panogif · {solver} · {canvas}{trim}");
     }
     let mut text = "Border fill".to_string();
     if params.rotation_degrees != 0.0 {
