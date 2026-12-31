@@ -1282,6 +1282,7 @@ pub fn render_frame_cancellable(
         }
         let holes_count = scratch.holes.len();
         scratch.ensure_holes(holes_count);
+        build_row_index(&scratch.holes, w, h, &mut scratch.row_start);
 
         let mut pano_ready = false;
         if holes_count > 0 {
@@ -1293,11 +1294,6 @@ pub fn render_frame_cancellable(
                 &mut off[..w * h],
                 dt,
             );
-
-            let PipelineScratch {
-                holes, row_start, ..
-            } = scratch;
-            build_row_index(holes, w, h, row_start);
 
             let total_span = params.temporal_window.max(params.pano_span) as isize;
             if total_span > 0 {
@@ -1590,6 +1586,19 @@ mod tests {
             }
             Some(Arc::new(TrackFrame { width: w, height: h, luma, scale: 2.0 }))
         }
+    }
+
+    #[test]
+    fn border_fill_resolves_native_rows_on_the_first_frame() {
+        let source = Clip::new(false);
+        let params = GuiParams {
+            panogif: false,
+            rotation_degrees: 0.0,
+            ..GuiParams::default()
+        };
+        let original = source.get_frame(0).unwrap();
+        let output = render_frame(0, &source, &params, &mut PipelineScratch::default()).unwrap();
+        assert_eq!(output.data, original.data);
     }
 
     /// `W(a -> b)` from pyramids built fresh for this pair alone.
