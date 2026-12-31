@@ -14,6 +14,7 @@ use teffy::engine::pipeline::GuiParams;
 use teffy::progress::Progress;
 use teffy::solver::TrackSolver;
 
+use crate::tips::{Tip, WithTip};
 use crate::app::{export_format_combo, reveal_in_file_manager, show_phase_rows, theme, time_text};
 
 #[derive(Clone, PartialEq)]
@@ -216,7 +217,7 @@ impl BatchPanel {
             });
             let fraction = (finished as f64 + share.min(0.99)) / total.max(1) as f64;
             ui.add(egui::ProgressBar::new(fraction as f32).show_percentage())
-                .on_hover_text("Share of the batch, counting every video equally.");
+                .tip("Share of the batch, counting every video equally.");
         } else if finished > 0 {
             let failed = self.count(|outcome| matches!(outcome, Outcome::Failed(_)));
             let mut parts = vec![format!("{} saved", self.count(|outcome| matches!(outcome, Outcome::Done { .. })))];
@@ -247,7 +248,9 @@ impl BatchPanel {
         ui.horizontal(|ui| {
             ui.heading("Batch videos");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.button("Back to settings").clicked();
+                close = ui.button("Back to settings")
+                    .tip(Tip::new("Close this and go back to the picture settings. A running batch carries on.").keys("Esc"))
+                    .clicked();
             });
         });
         ui.separator();
@@ -258,7 +261,7 @@ impl BatchPanel {
                 let cancelling = run.cancel.load(Ordering::Relaxed);
                 let label = if cancelling { "Cancelling…" } else { "Cancel batch" };
                 if ui.add_enabled(!cancelling, egui::Button::new(label))
-                    .on_hover_text("Stop now. Finished videos are kept.")
+                    .tip_or("Stop now. Finished videos are kept.", "Stopping. This can take a moment.")
                     .clicked()
                 {
                     run.cancel.store(true, Ordering::Relaxed);
@@ -290,7 +293,7 @@ impl BatchPanel {
         blocked: Option<&str>,
     ) {
         ui.horizontal(|ui| {
-            if ui.button("Add videos…").on_hover_text("Select one or more video files").clicked() {
+            if ui.button("Add videos…").tip("Pick one or more video files. You can also drop them on the window.").clicked() {
                 let picked = rfd::FileDialog::new()
                     .add_filter("Video files", batch::VIDEO_EXTENSIONS)
                     .pick_files();
@@ -298,12 +301,14 @@ impl BatchPanel {
                     self.add(&paths);
                 }
             }
-            if ui.button("Add folder…").on_hover_text("Add every video directly inside a folder").clicked() {
+            if ui.button("Add folder…").tip("Add every video in a folder. Folders inside it are not searched.").clicked() {
                 if let Some(path) = rfd::FileDialog::new().pick_folder() {
                     self.add(&[path]);
                 }
             }
-            if ui.add_enabled(!self.inputs.is_empty(), egui::Button::new("Clear")).clicked() {
+            if ui.add_enabled(!self.inputs.is_empty(), egui::Button::new("Clear"))
+                .tip_or("Empty the list. The video files are not deleted.", "The list is already empty.")
+                .clicked() {
                 self.inputs.clear();
                 self.message = None;
                 self.planned = None;
@@ -315,31 +320,34 @@ impl BatchPanel {
         ui.separator();
 
         ui.label("Save results");
-        ui.radio_value(&mut self.beside_source, true, "Beside each video");
+        ui.radio_value(&mut self.beside_source, true, "Beside each video")
+            .tip("Save each result in the same folder as its video, with _teffy added to the name.");
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.beside_source, false, "In one folder");
+            ui.radio_value(&mut self.beside_source, false, "In one folder")
+                .tip("Save all results together in a folder you choose.");
             if !self.beside_source {
-                if ui.button("Browse…").clicked() {
+                if ui.button("Browse…").tip("Choose the folder to save in.").clicked() {
                     if let Some(path) = rfd::FileDialog::new().set_directory(&self.folder).pick_folder() {
                         self.folder = path;
                     }
                 }
                 let folder = self.folder.to_string_lossy();
                 ui.add(egui::Label::new(egui::RichText::new(folder.as_ref()).monospace()).truncate())
-                    .on_hover_text(folder.as_ref());
+                    .tip(folder.to_string());
             }
         });
         ui.horizontal(|ui| {
             ui.label("Format");
             export_format_combo(ui, "batch_fmt_combo", format);
         });
-        ui.checkbox(retain_audio, "Keep audio");
+        ui.checkbox(retain_audio, "Keep audio")
+            .tip("Keep the sound of each video. Works for MP4 and MOV. GIFs and pictures have no sound.");
         ui.checkbox(&mut self.overwrite, "Replace existing results")
-            .on_hover_text("When off, videos that already have a result are skipped, even if it was made with other settings.");
+            .tip("Make every result again and overwrite the old ones. When off, videos that already have a result are skipped, even if you have changed the settings.");
 
         ui.separator();
         ui.label(egui::RichText::new(describe(&params)).color(theme::ACCENT))
-            .on_hover_text("Every video uses the settings from the main panel, as they are when you start.");
+            .tip("Every video uses your settings from the main panel, as they are when you start.");
         if params.panogif && params.pano.solver == TrackSolver::AffineLk {
             ui.label(egui::RichText::new(
                 "Affine LK fails on videos with cuts or whip pans. KLT + rotation BA copes with more footage.",
@@ -364,13 +372,13 @@ impl BatchPanel {
                 "Every video already has a result. Turn on Replace existing results to redo them."
             });
             if ui.add_enabled(ready > 0 && blocked.is_none(), egui::Button::new(label))
-                .on_disabled_hover_text(reason)
+                .tip_or("Start working through the list. You can keep using Teffy while it runs.", reason.to_string())
                 .clicked()
             {
                 self.start(settings, ui.ctx());
             }
             if self.count(|outcome| matches!(outcome, Outcome::Done { .. })) > 0
-                && ui.button("Show in folder").clicked()
+                && ui.button("Show in folder").tip("Open the folder with the finished videos.").clicked()
             {
                 let saved = self.rows.iter().position(|row| matches!(row, Row::Finished(Outcome::Done { .. })));
                 if let Some(folder) = saved.and_then(|index| self.jobs[index].output.parent()) {
@@ -404,13 +412,13 @@ impl BatchPanel {
             };
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !running && ui.small_button("×").on_hover_text("Remove from the batch").clicked() {
+                    if !running && ui.small_button("×").tip("Take this video off the list. The file is not deleted.").clicked() {
                         remove = Some(index);
                     }
                     ui.label(egui::RichText::new(status).small().color(tint));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(file_name(&job.input)).truncate())
-                            .on_hover_text(format!("{}\nSaves to {}", job.input.display(), job.output.display()));
+                            .tip(format!("{}\nSaves to {}", job.input.display(), job.output.display()));
                     });
                 });
             });

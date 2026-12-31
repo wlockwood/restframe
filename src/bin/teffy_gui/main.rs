@@ -5,6 +5,8 @@
 
 mod app;
 mod batch;
+mod tip_pictures;
+mod tips;
 
 use app::TeffyGuiApp;
 use eframe::egui;

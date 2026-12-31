@@ -17,6 +17,8 @@ use teffy::engine::sequence::{ImageSequence, MediaSequence};
 use teffy::engine::video::VideoSequence;
 use teffy::panogif::LoopTrim;
 use crate::batch::BatchPanel;
+use crate::tip_pictures::Picture;
+use crate::tips::{self, Tip, WithTip, NEEDS_FFMPEG};
 use teffy::params::{DebugView, FallbackFill, MotionMode, TransformMode};
 
 /// Shortest gap between two audio restarts while scrubbing.
@@ -217,7 +219,9 @@ pub(crate) fn show_phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnap
                     ui.spinner();
                 }
             }
-        });
+        })
+        .header_response
+        .tip("The steps of the current job and how long each takes. Click to show or hide them.");
 }
 
 fn show_phase_progress(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
@@ -239,7 +243,7 @@ fn show_phase_progress(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
             (run.elapsed.as_secs_f64() / (run.elapsed + eta).as_secs_f64().max(0.001)) as f32
         };
         ui.add(egui::ProgressBar::new(fraction).desired_height(8.0))
-            .on_hover_text("Estimated fraction of total work time.");
+            .tip("Estimated fraction of total work time.");
     }
 }
 
@@ -257,14 +261,18 @@ use teffy::progress::{PhasePlan, Progress, ProgressSnapshot, Stage};
 use teffy::engine::timing::{megapixel_ratio, preview_compression_plan, render_plan};
 use teffy::solver::TrackSolver;
 
+/// A labeled menu. `explain` gives the tooltip of each option.
 fn pano_choice<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     label: &str,
+    tip: impl Into<Tip>,
     selected: &mut T,
     choices: &[Choice<T>],
+    explain: impl Fn(T) -> Tip,
 ) {
+    let tip = tip.into();
     ui.horizontal(|ui| {
-        ui.add_sized([82.0, 20.0], egui::Label::new(label));
+        ui.add_sized([82.0, 20.0], egui::Label::new(label)).tip(tip.clone());
         let text = choices.iter().find(|c| c.0 == *selected).map_or("", |c| c.2);
         egui::ComboBox::from_id_salt(label)
             .width(ui.available_width().min(240.0))
@@ -276,18 +284,27 @@ fn pano_choice<T: Copy + PartialEq>(
                         "ml" => ml_available(true),
                         _ => true,
                     };
+                    let mut tip = explain(value);
+                    if !available {
+                        tip = tip.needs(if cfg!(feature = "ml") {
+                            "Needs AI model files and ONNX Runtime, which are separate downloads. See \"ML models and GPU\" in the README."
+                        } else {
+                            "This copy of Teffy was built without AI support."
+                        });
+                    }
                     ui.add_enabled_ui(available, |ui| {
-                        ui.selectable_value(selected, value, title)
-                            .on_disabled_hover_text(if cfg!(feature = "ml") {
-                                "Needs the ONNX models in the Teffy models directory, and ONNX Runtime. See the README."
-                            } else {
-                                "Requires a build with ML (the default) and the ONNX models."
-                            });
+                        ui.selectable_value(selected, value, title).tip_beside(tip);
                     });
                 }
-            });
+            })
+            .response
+            .tip(tip);
     });
 }
+
+const TRACK_MODEL_TIP: &str = "How tracking copes when the picture gets brighter or darker between frames.";
+const MOTION_TIP: &str = "Whether to follow the camera through the clip or assume it stood still.";
+const OVERLAY_TIP: &str = "Draws a check over the picture to help you find problems. It also appears in exports, so set it to Off before exporting.";
 
 fn starting_params() -> GuiParams {
     GuiParams { pano: PanoOptions::recommended(), ..GuiParams::default() }
@@ -298,25 +315,28 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
     ui.group(|ui| {
         ui.set_min_width(ui.available_width());
         ui.label(egui::RichText::new("Camera tracking").strong().color(theme::STAGE_TRACK));
-        pano_choice(ui, "Solver", &mut params.pano.solver, SOLVERS);
+        pano_choice(ui, "Solver",
+            "How Teffy works out where the camera was pointing in each frame. If the background wobbles or doubles up, try another one. Those ending in BA also fine-tune the whole path at once, so small errors do not add up.",
+            &mut params.pano.solver, SOLVERS, tips::solver);
         if params.pano.solver == TrackSolver::AffineLk {
-            pano_choice(ui, "Track model", &mut params.track_model, &[
+            pano_choice(ui, "Track model", TRACK_MODEL_TIP, &mut params.track_model, &[
                 (TrackModel::Auto, "auto", "Auto"),
                 (TrackModel::Raw, "raw", "Raw luma"),
                 (TrackModel::LocalContrast, "local-contrast", "Local contrast"),
                 (TrackModel::GainBias, "gain-bias", "Gain + bias"),
                 (TrackModel::StaticPrior, "static-prior", "Static prior"),
-            ]);
-            pano_choice(ui, "Motion", &mut params.motion_mode, &[
+            ], tips::track_model);
+            pano_choice(ui, "Motion", MOTION_TIP, &mut params.motion_mode, &[
                 (MotionMode::Hybrid, "hybrid", "Hybrid"),
                 (MotionMode::Estimated, "estimated", "Estimated"),
                 (MotionMode::Analytic, "analytic", "Analytic"),
-            ]);
+            ], tips::motion_mode);
             ui.small("Planar projection. Choose a rotation solver for wide pans.");
         } else {
             ui.checkbox(&mut params.pano.mesh, "Correct parallax (experimental)")
-                .on_hover_text("Adjust small local shifts between near and distant objects.");
-            pano_choice(ui, "Projection", &mut params.pano.projection, PROJECTIONS);
+                .tip("When the camera moves sideways, near things shift more than far ones. This bends the picture slightly to line up both. It only helps with small shifts.");
+            pano_choice(ui, "Projection", "How a wide scene is laid out on one flat picture.",
+                &mut params.pano.projection, PROJECTIONS, tips::projection);
             ui.small("Auto uses a cylinder for wide rotation paths.");
         }
     });
@@ -324,7 +344,9 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
     ui.group(|ui| {
         ui.set_min_width(ui.available_width());
         ui.label(egui::RichText::new("Panorama").strong().color(theme::STAGE_PANO));
-        pano_choice(ui, "Canvas", &mut params.pano.canvas, CANVASES);
+        pano_choice(ui, "Canvas",
+            "What the background shows where something moved through the shot. A clean plate is the scene without the things that moved.",
+            &mut params.pano.canvas, CANVASES, tips::canvas);
         ui.small(match params.pano.canvas {
             CanvasMode::FirstWriter => "Keep the first view of each area as it appears.",
             CanvasMode::Medoid => "Use typical colors from across the shot to remove passing objects.",
@@ -333,40 +355,47 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
         // A loop needs the same background at both ends, so it decides this.
         let mut shown = params.pano.full_canvas || params.pano.trim_loop;
         if ui.add_enabled(!params.pano.trim_loop, egui::Checkbox::new(&mut shown, "Show the whole panorama from the start"))
-            .on_hover_text("Show the finished panorama from the first frame. When off, it fills in as the camera moves.")
-            .on_disabled_hover_text("Always on with Trim for loop, because a loop needs the same background at both ends.")
+            .tip_or(
+                Tip::new("Show the finished panorama from the first frame. When off, it fills in as the camera moves.").picture(Picture::FullCanvas),
+                "Always on with Trim for loop, because a loop needs the same background at both ends.",
+            )
             .changed()
         {
             params.pano.full_canvas = shown;
         }
         ui.checkbox(&mut params.pano.trim_loop, "Trim for loop")
-            .on_hover_text("Keep only the frames that loop with the least visible jump from the end back to the start. Longer loops are preferred. Turn on Loop to watch the result.");
+            .tip("Keep only the frames that loop with the least visible jump from the end back to the start. Longer loops are preferred. Turn on Loop to watch the result.");
         ui.checkbox(&mut params.pano.crop_subject, "Crop to the subject")
-            .on_hover_text("Trim the panorama to the area the moving subject passes through. The crop stays put for the whole clip.");
+            .tip(Tip::new("Trim the panorama to the area the moving subject passes through. The crop stays put for the whole clip.").picture(Picture::Crop));
         if params.pano.crop_subject {
             ui.horizontal(|ui| {
-                let tip = "How much space to leave around the subject, compared with its size. Lower is tighter.";
-                ui.add_sized([82.0, 20.0], egui::Label::new("Breathing room")).on_hover_text(tip);
+                let tip = Tip::new("How much space to leave around the subject, compared with its size. Lower is tighter.")
+                    .picture(Picture::CropRoom);
+                ui.add_sized([82.0, 20.0], egui::Label::new("Breathing room")).tip(tip.clone());
                 let mut percent = params.pano.crop_room * 100.0;
-                if ui.add(egui::Slider::new(&mut percent, 0.0..=300.0).step_by(5.0).suffix("%")).on_hover_text(tip).changed() {
+                if ui.add(egui::Slider::new(&mut percent, 0.0..=300.0).step_by(5.0).suffix("%")).tip(tip).changed() {
                     params.pano.crop_room = percent / 100.0;
                 }
             });
         }
         ui.checkbox(&mut params.pano.polish, "Refine alignment against the canvas")
-            .on_hover_text("Correct small seams by matching each frame to the revealed background. Limits adjustments to two pixels.");
-        ui.checkbox(&mut params.panogif_exposure, "Match exposure across the canvas");
-        pano_choice(ui, "Background", &mut params.panogif_bg_mode, &[
+            .tip(Tip::new("Nudge each frame by up to two pixels so it lines up with the background. Try it if you see small breaks or doubled edges.").picture(Picture::Polish));
+        ui.checkbox(&mut params.panogif_exposure, "Match exposure across the canvas")
+            .tip(Tip::new("Even out brightness and color as the camera adjusts itself, so the panorama has no light and dark patches.").picture(Picture::PanoramaExposure));
+        pano_choice(ui, "Background", "What to show where the camera has not looked.", &mut params.panogif_bg_mode, &[
             (0, "black", "Black"), (1, "charcoal", "Charcoal"), (2, "transparent", "Transparent")
-        ]);
+        ], tips::background);
     });
     ui.add_space(4.0);
     ui.group(|ui| {
         ui.set_min_width(ui.available_width());
         ui.label(egui::RichText::new("Live frame").strong().color(theme::STAGE_GEOM));
-        ui.checkbox(&mut params.panogif_show_live, "Show current frame over the panorama");
+        ui.checkbox(&mut params.panogif_show_live, "Show current frame over the panorama")
+            .tip(Tip::new("Play the video on top of the panorama. When off, you see only the background. The video is tinted here so you can see where it is.").picture(Picture::ShowLive));
         ui.add_enabled_ui(params.panogif_show_live, |ui| {
-            pano_choice(ui, "Composite", &mut params.pano.live, LIVE_MODES);
+            let tip = Tip::new("How much of the current frame to show, and how it blends into the panorama.");
+            let tip = if params.panogif_show_live { tip } else { tip.needs("Turn on \"Show current frame over the panorama\" first.") };
+            pano_choice(ui, "Composite", tip, &mut params.pano.live, LIVE_MODES, tips::live);
         });
         if params.panogif_show_live && params.pano.canvas == CanvasMode::FirstWriter &&
             matches!(params.pano.live, LiveCompositeMode::SubjectCutout | LiveCompositeMode::SubjectPlusViewfinder) {
@@ -376,9 +405,9 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
             if params.pano.diagnostic == Diagnostic::Tracks {
                 params.pano.diagnostic = Diagnostic::None;
             }
-            pano_choice(ui, "Overlay", &mut params.pano.diagnostic, &[DIAGNOSTICS[0], DIAGNOSTICS[2], DIAGNOSTICS[3]]);
+            pano_choice(ui, "Overlay", OVERLAY_TIP, &mut params.pano.diagnostic, &[DIAGNOSTICS[0], DIAGNOSTICS[2], DIAGNOSTICS[3]], tips::overlay);
         } else {
-            pano_choice(ui, "Overlay", &mut params.pano.diagnostic, DIAGNOSTICS);
+            pano_choice(ui, "Overlay", OVERLAY_TIP, &mut params.pano.diagnostic, DIAGNOSTICS, tips::overlay);
         }
         if params.pano.diagnostic != Diagnostic::None {
             ui.colored_label(theme::WARN, "Diagnostic overlay will appear in exports.");
@@ -405,21 +434,20 @@ pub(crate) fn export_format_combo(ui: &mut egui::Ui, salt: &str, format: &mut Ex
         .truncate()
         .selected_text(format.label())
         .show_ui(ui, |ui| {
-            ui.selectable_value(format, ExportFormat::Gif, ExportFormat::Gif.label())
-                .on_hover_text("High-quality animated GIF (.gif) with optimized differential palette — ideal for looping Panogif animations");
-            ui.selectable_value(format, ExportFormat::Mp4H264, ExportFormat::Mp4H264.label())
-                .on_hover_text("MP4 container with H.264 video encoding and AAC audio — universally compatible");
-            ui.selectable_value(format, ExportFormat::Mp4H265, ExportFormat::Mp4H265.label())
-                .on_hover_text("MP4 container with H.265/HEVC video encoding and AAC audio — high efficiency and smaller file size");
-            ui.selectable_value(format, ExportFormat::MovProRes, ExportFormat::MovProRes.label())
-                .on_hover_text("QuickTime MOV with Apple ProRes 422 HQ and uncompressed PCM audio — editing/post-production master");
-            ui.selectable_value(format, ExportFormat::PngSequence, ExportFormat::PngSequence.label())
-                .on_hover_text("Lossless 8-bit PNG image sequence (one image file per frame)");
-            ui.selectable_value(format, ExportFormat::JpegSequence, ExportFormat::JpegSequence.label())
-                .on_hover_text("High-quality JPEG image sequence (one image file per frame)");
-            ui.selectable_value(format, ExportFormat::TiffSequence, ExportFormat::TiffSequence.label())
-                .on_hover_text("Uncompressed 8-bit TIFF image sequence (one image file per frame)");
-        });
+            for (option, tip) in [
+                (ExportFormat::Gif, "A short looping animation that plays almost anywhere, such as chats and web pages. No sound, fewer colors and large files."),
+                (ExportFormat::Mp4H264, "The safe choice. Plays on nearly every phone, computer and website."),
+                (ExportFormat::Mp4H265, "Smaller files than H.264 at similar quality. Some older devices and browsers cannot play it."),
+                (ExportFormat::MovProRes, "Very high quality for further editing in programs such as DaVinci Resolve or Final Cut. Files are very large."),
+                (ExportFormat::PngSequence, "One picture per frame, with no quality loss. Keeps see-through areas."),
+                (ExportFormat::JpegSequence, "One picture per frame. Smaller than PNG, with a slight loss of quality."),
+                (ExportFormat::TiffSequence, "One picture per frame, with no quality loss. Larger than PNG, for programs that prefer TIFF. Keeps see-through areas."),
+            ] {
+                ui.selectable_value(format, option, option.label()).tip_beside(tip);
+            }
+        })
+        .response
+        .tip("The kind of file to save. MP4 (H.264) suits most uses. GIF suits short loops.");
 }
 
 /// Open a folder in the platform's file manager.
@@ -442,6 +470,7 @@ fn stage_section<R>(
     ui: &mut egui::Ui,
     index: u8,
     title: &str,
+    tip: &'static str,
     tint: egui::Color32,
     default_open: bool,
     body: impl FnOnce(&mut egui::Ui) -> R,
@@ -456,7 +485,9 @@ fn stage_section<R>(
             ui.add_space(2.0);
             body(ui);
             ui.add_space(2.0);
-        });
+        })
+        .header_response
+        .tip(tip);
 }
 
 /// A label/control row on a shared grid.
@@ -466,13 +497,19 @@ fn stage_section<R>(
 fn param_row<R>(
     ui: &mut egui::Ui,
     label: &str,
-    hover: &str,
+    tip: impl Into<Tip>,
     control: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
-    ui.label(label).on_hover_text(hover);
+    ui.label(label).tip(tip);
     let r = control(ui);
     ui.end_row();
     r
+}
+
+/// A [`param_row`] with one slider. Returns whether it changed.
+fn slider_row(ui: &mut egui::Ui, label: &str, tip: impl Into<Tip>, slider: egui::Slider) -> bool {
+    let tip = tip.into();
+    param_row(ui, label, tip.clone(), |ui| ui.add(slider).tip(tip).changed())
 }
 
 fn param_grid<R>(ui: &mut egui::Ui, salt: &str, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -554,7 +591,7 @@ impl ViewMode {
     ///
     /// The comparison modes (wipe, side-by-side, original) all read the
     /// ordinary render, so only the three debug views ask for anything.
-    fn debug_view(self) -> DebugView {
+    pub(crate) fn debug_view(self) -> DebugView {
         match self {
             ViewMode::DebugFillMask => DebugView::FillMask,
             ViewMode::DebugTemporalDepth => DebugView::TemporalDepth,
@@ -1173,7 +1210,10 @@ impl TeffyGuiApp {
         ui.horizontal(|ui| {
             ui.heading("Export");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Back to settings").clicked() {
+                if ui.button("Back to settings")
+                    .tip(Tip::new("Close this and go back to the picture settings. A running export carries on.").keys("Esc"))
+                    .clicked()
+                {
                     self.show_export_panel = false;
                 }
             });
@@ -1187,7 +1227,7 @@ impl TeffyGuiApp {
                     let cancelling = handle.cancel_flag.load(Ordering::Relaxed);
                     if ui.add_enabled(!cancelling, egui::Button::new(
                         if cancelling { "Cancelling…" } else { "Cancel export" },
-                    )).clicked() {
+                    )).tip_or("Stop the export. An unfinished video is deleted.", "Stopping. This can take a moment.").clicked() {
                         handle.cancel();
                     }
                 });
@@ -1211,7 +1251,7 @@ impl TeffyGuiApp {
                         None => "Progressive panorama canvas".to_string(),
                     };
                     ui.label(egui::RichText::new(label).color(theme::WARN))
-                        .on_hover_text("Renders in stationary canvas space across the swept scene.");
+                        .tip("What will be exported: the panorama, at this size.");
                 } else {
                     ui.label(
                         egui::RichText::new(format!(
@@ -1221,25 +1261,25 @@ impl TeffyGuiApp {
                         ))
                         .color(theme::ACCENT),
                     )
-                    .on_hover_text("Every frame is exported with its borders filled, at the source resolution.");
+                    .tip("What will be exported: every frame with its gaps filled, at the size of the original.");
                 }
                 ui.separator();
 
                 ui.label("Destination folder");
                 ui.horizontal(|ui| {
-                    if ui.button("Browse…").on_hover_text("Choose a destination folder").clicked() {
+                    if ui.button("Browse…").tip("Choose the folder to save in.").clicked() {
                         if let Some(path) = pick_folder(&self.export_dir) {
                             self.export_dir = path;
                         }
                     }
                     let folder = self.export_dir.to_string_lossy();
                     ui.add(egui::Label::new(egui::RichText::new(folder.as_ref()).monospace()).truncate())
-                        .on_hover_text(folder.as_ref());
+                        .tip(folder.to_string());
                 });
                 ui.add_space(6.0);
                 ui.label("Filename");
                 ui.add(egui::TextEdit::singleline(&mut self.export_filename).desired_width(f32::INFINITY))
-                    .on_hover_text("Enter the base filename for the export");
+                    .tip("The name to save under. The file ending, such as .mp4, is added for you.");
                 ui.horizontal(|ui| {
                     ui.label("Format");
                     export_format_combo(ui, "export_fmt_combo", &mut self.export_format);
@@ -1247,13 +1287,13 @@ impl TeffyGuiApp {
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.export_retain_audio, "🔊 Retain Audio Track")
-                        .on_hover_text("Preserve and multiplex original source audio into exported video file");
+                        .tip("Keep the sound of the original clip. Works for MP4 and MOV. GIFs and pictures have no sound.");
                     if let Some(audio) = seq.audio_info() {
                         ui.label(format!("({} audio found)", audio.codec.to_uppercase()))
-                            .on_hover_text("Audio track is present in source media and will be muxed into export");
+                            .tip("Your clip has sound, stored in this format.");
                     } else {
                         ui.label("(No audio stream in source)")
-                            .on_hover_text("Source media has no audio stream");
+                            .tip("Your clip has no sound to keep.");
                     }
                 });
 
@@ -1265,24 +1305,24 @@ impl TeffyGuiApp {
                         |found| found.describe(seq.fps()),
                     );
                     ui.label(format!("Loop: {found}"))
-                        .on_hover_text("Trim for loop chooses the frames to export. Turn it off to choose them yourself.");
+                        .tip("Trim for loop chooses the frames to export. Turn it off to choose them yourself.");
                 } else {
-                ui.horizontal(|ui| {
+                    ui.horizontal(|ui| {
                     ui.label("Frames")
-                        .on_hover_text("Inclusive range to render");
+                        .tip("Which part of the clip to export, counted in frames from 0.");
                     // Clamped against each other. They used to be two
                     // independent ranges, so start could exceed end.
                     ui.add(
                         egui::DragValue::new(&mut self.export_start)
                             .range(0..=self.export_end.min(last)),
                     )
-                    .on_hover_text("First frame");
+                    .tip("The first frame to export. Drag sideways, or click to type a number.");
                     ui.label("to");
                     ui.add(
                         egui::DragValue::new(&mut self.export_end)
                             .range(self.export_start..=last),
                     )
-                    .on_hover_text("Last frame, included");
+                    .tip("The last frame to export. Drag sideways, or click to type a number.");
 
                     let count = self.export_end.saturating_sub(self.export_start) + 1;
                     let secs = count as f32 / self.playback_fps.max(1.0);
@@ -1300,10 +1340,10 @@ impl TeffyGuiApp {
                     let batching = self.batch.is_running();
                     let ready = !self.export_filename.trim().is_empty() && !batching;
                     if ui.add_enabled(ready, egui::Button::new("Export"))
-                        .on_disabled_hover_text(if batching {
+                        .tip_or("Start saving. You can keep working while it runs.", if batching {
                             "Wait for the batch to finish."
                         } else {
-                            "Enter an output filename."
+                            "Enter a filename first."
                         })
                         .clicked()
                     {
@@ -1343,7 +1383,7 @@ impl TeffyGuiApp {
                     if finished_ok
                         && ui
                             .button("Show in folder")
-                            .on_hover_text("Open the destination folder")
+                            .tip("Open the folder with the finished export.")
                             .clicked()
                     {
                         if let Some(job) = &self.export_run {
@@ -1418,7 +1458,7 @@ impl TeffyGuiApp {
             };
             let fraction = if running { fraction.clamp(0.0, 0.99) } else { fraction };
             ui.add(egui::ProgressBar::new(fraction).show_percentage())
-                .on_hover_text("Estimated overall export progress, including tracking and finalizing.");
+                .tip("Estimated overall export progress, including tracking and finalizing.");
         }
         if show_phases {
             show_phase_rows(ui, "Export phases", &run);
@@ -1532,6 +1572,7 @@ impl TeffyGuiApp {
         style.spacing.interact_size.y = 24.0;
         style.spacing.indent = 16.0;
         style.spacing.window_margin = egui::Margin::same(12.0);
+        style.spacing.tooltip_width = tips::WIDTH;
 
         use egui::{FontFamily::Proportional, FontId, TextStyle};
         style.text_styles.insert(TextStyle::Heading, FontId::new(19.0, Proportional));
@@ -2013,16 +2054,16 @@ impl TeffyGuiApp {
             return;
         }
 
-        const COMPARE: [(ViewMode, &str, &str); 4] = [
-            (ViewMode::Result, "Result", "The filled frame  (1)"),
-            (ViewMode::Original, "Original", "The untouched source frame  (2)"),
-            (ViewMode::WipeSplit, "Wipe", "Drag the divider across the image to compare  (3)"),
-            (ViewMode::SideBySide, "Side by side", "Source and result as two panes  (4)"),
+        const COMPARE: [(ViewMode, &str, &str, &str); 4] = [
+            (ViewMode::Result, "Result", "1", "The finished frame, with its gaps filled."),
+            (ViewMode::Original, "Original", "2", "The frame as it is in your clip, before any changes."),
+            (ViewMode::WipeSplit, "Wipe", "3", "Original on the left, result on the right. Drag the divider across the picture to compare."),
+            (ViewMode::SideBySide, "Side by side", "4", "Original and result next to each other."),
         ];
-        const DIAGNOSE: [(ViewMode, &str, &str); 3] = [
-            (ViewMode::DebugFillMask, "Fill mask", "Green where the border was filled, magenta where nothing reached  (5)"),
-            (ViewMode::DebugTemporalDepth, "Depth", "How many frames contributed to each pixel: cool is few, warm is many  (6)"),
-            (ViewMode::DebugBorderOrigin, "Origin", "Blue where a pixel came from a neighbouring frame, amber from the panorama  (7)"),
+        const DIAGNOSE: [(ViewMode, &str, &str, &str); 3] = [
+            (ViewMode::DebugFillMask, "Fill mask", "5", "Shows which gaps were filled. Green came from other frames. Pink had nothing to use, so the fallback fills it."),
+            (ViewMode::DebugTemporalDepth, "Depth", "6", "Shows how many frames saw each filled spot, from blue for few to red for many. More frames usually means a steadier fill."),
+            (ViewMode::DebugBorderOrigin, "Origin", "7", "Shows where each filled spot came from. Blue is a nearby frame, orange is the combined background, green is both and pink is neither."),
         ];
 
         let strip = egui::Rect::from_min_size(
@@ -2038,16 +2079,16 @@ impl TeffyGuiApp {
             |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let mut cluster = |ui: &mut egui::Ui, label: &str, items: &[(ViewMode, &str, &str)]| {
+                    let mut cluster = |ui: &mut egui::Ui, label: &str, items: &[(ViewMode, &str, &'static str, &'static str)]| {
                         ui.label(
                             egui::RichText::new(label)
                                 .small()
                                 .color(theme::INK_DIM),
                         );
-                        for (mode, text, hover) in items {
+                        for (mode, text, key, about) in items {
                             if ui
                                 .selectable_label(self.view_mode == *mode, *text)
-                                .on_hover_text(*hover)
+                                .tip(Tip::new(*about).keys(key).picture(Picture::View(*mode)))
                                 .clicked()
                             {
                                 picked = Some(*mode);
@@ -2097,7 +2138,7 @@ impl TeffyGuiApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         if ui
                             .small_button("×")
-                            .on_hover_text("Dismiss  (Esc)")
+                            .tip(Tip::new("Hide this message.").keys("Esc"))
                             .clicked()
                         {
                             dismissed = true;
@@ -2214,7 +2255,7 @@ impl TeffyGuiApp {
                 let mut auto = chosen.is_none();
                 if ui
                     .checkbox(&mut auto, format!("Pick AI CPU cores automatically ({automatic} of {cores})"))
-                    .on_hover_text("Use about three quarters of this computer's cores, and no more than 12.")
+                    .tip("Use about three quarters of this computer's cores, and no more than 12.")
                     .changed()
                 {
                     chosen = (!auto).then_some(automatic);
@@ -2225,10 +2266,8 @@ impl TeffyGuiApp {
                     ui.label("AI CPU cores");
                     let slider = ui
                         .add_enabled(!auto, egui::Slider::new(&mut count, 1..=cores))
-                        .on_hover_text(
+                        .tip_or(
                             "How many cores AI tracking and masking use. More is not always faster.",
-                        )
-                        .on_disabled_hover_text(
                             "Turn off automatic picking to choose a number.",
                         );
                     if slider.changed() {
@@ -2240,7 +2279,7 @@ impl TeffyGuiApp {
                         .small()
                         .color(theme::INK_DIM),
                 );
-                if ui.button("Close").on_hover_text("Close this window. Your choice is kept.").clicked() {
+                if ui.button("Close").tip("Close this window. Your choice is kept.").clicked() {
                     self.show_settings = false;
                 }
             });
@@ -2413,9 +2452,9 @@ impl TeffyGuiApp {
                 // Mode Tabs
                 let previous = self.params.panogif;
                 ui.selectable_value(&mut self.params.panogif, true, "Panogif")
-                    .on_hover_text("Build a stationary panorama as the camera moves.");
+                    .tip(Tip::new("Turn a moving camera shot into one wide, still scene with the action playing on top.").picture(Picture::Panogif));
                 ui.selectable_value(&mut self.params.panogif, false, "Border Fill (experimental)")
-                    .on_hover_text("Reconstruct missing edges after rotation or stabilization.");
+                    .tip(Tip::new("Fill the empty corners left by rotating or stabilizing a clip, using what nearby frames saw there.").picture(Picture::BorderFill));
                 if previous != self.params.panogif {
                     self.request_render();
                 }
@@ -2429,7 +2468,8 @@ impl TeffyGuiApp {
                         };
 
                         if matches!(seq.as_ref(), MediaSequence::Video(video) if !video.is_extraction_done()) {
-                            ui.label(egui::RichText::new("Decoding source").small().color(theme::WARN));
+                            ui.label(egui::RichText::new("Decoding source").small().color(theme::WARN))
+                                .tip("Teffy is still unpacking the video. You can start working, but later frames may take a moment to appear.");
                             ctx.request_repaint_after(std::time::Duration::from_millis(200));
                         }
                         ui.label(format!(
@@ -2440,7 +2480,7 @@ impl TeffyGuiApp {
                             seq.fps(),
                             audio_tag
                         ))
-                        .on_hover_text("Sequence information: filename, dimensions, frame rate, and audio stream properties");
+                        .tip("The open clip: its name, picture size, frames per second and sound.");
                     }
                 });
             });
@@ -2453,19 +2493,14 @@ impl TeffyGuiApp {
             ui.horizontal(|ui| {
                 let video_btn = ui
                     .add_enabled(self.ffmpeg_available, egui::Button::new("Open video…"))
-                    .on_hover_text("Open a video file. Audio is extracted and frames decode in the background.");
-                if !self.ffmpeg_available {
-                    video_btn.clone().on_disabled_hover_text(
-                        "Requires FFmpeg on PATH. Install it and restart Teffy.",
-                    );
-                }
+                    .tip_or("Open a video file, such as MP4 or MOV. You can also drop one on the window.", NEEDS_FFMPEG);
                 if video_btn.clicked() {
                     self.open_video_dialog();
                 }
 
                 if ui
                     .button("Open image sequence…")
-                    .on_hover_text("Open a folder of numbered images (PNG, JPEG, TIFF, EXR)")
+                    .tip("Open a folder of numbered pictures, such as shot_001.png and shot_002.png, and treat them as a video.")
                     .clicked()
                 {
                     self.open_folder_dialog();
@@ -2473,7 +2508,7 @@ impl TeffyGuiApp {
 
                 if ui
                     .button("Demo footage")
-                    .on_hover_text("Load the built-in synthetic clip with simulated pan and rotation")
+                    .tip("Open a short made-up clip to try things out. It replaces the clip you have open.")
                     .clicked()
                 {
                     self.load_demo();
@@ -2481,8 +2516,7 @@ impl TeffyGuiApp {
 
                 if ui
                     .add_enabled(self.ffmpeg_available, egui::Button::new("Batch videos…"))
-                    .on_hover_text("Process several videos, or a whole folder of them, with the current settings")
-                    .on_disabled_hover_text("Requires FFmpeg on PATH. Install it and restart Teffy.")
+                    .tip_or("Run your current settings on several videos, or a whole folder, one after another.", NEEDS_FFMPEG)
                     .clicked()
                 {
                     self.open_batch();
@@ -2497,11 +2531,7 @@ impl TeffyGuiApp {
                 };
                 if ui
                     .button(export_btn_label)
-                    .on_hover_text(if self.params.panogif {
-                        "Export the full progressive panorama canvas animation to GIF or video"
-                    } else {
-                        "Open export settings to render the reconstructed sequence to video or image files"
-                    })
+                    .tip(Tip::new("Choose a file type and folder, then save the result as a GIF, video or pictures.").keys("Ctrl+E"))
                     .clicked()
                 {
                     self.show_export_panel = true;
@@ -2511,7 +2541,7 @@ impl TeffyGuiApp {
                     ui.separator();
                     if ui
                         .button("Settings…")
-                        .on_hover_text("Choose how much of this computer Teffy's AI features use.")
+                        .tip("Choose how much of this computer Teffy's AI features use.")
                         .clicked()
                     {
                         self.show_settings = true;
@@ -2527,10 +2557,10 @@ impl TeffyGuiApp {
             egui::TopBottomPanel::top("export_status").show(ctx, |ui| {
                 self.export_status(ui, false);
                 ui.horizontal(|ui| {
-                    if ui.button("Export details").clicked() {
+                    if ui.button("Export details").tip("Show the export panel, with every step and its progress.").clicked() {
                         self.show_export_panel = true;
                     }
-                    if self.export_handle.is_none() && ui.button("Dismiss").clicked() {
+                    if self.export_handle.is_none() && ui.button("Dismiss").tip("Hide this message. Your files stay where they are.").clicked() {
                         self.export_progress = None;
                         self.export_run = None;
                     }
@@ -2542,10 +2572,10 @@ impl TeffyGuiApp {
             egui::TopBottomPanel::top("batch_status").show(ctx, |ui| {
                 self.batch.show_status(ui);
                 ui.horizontal(|ui| {
-                    if ui.button("Batch details").clicked() {
+                    if ui.button("Batch details").tip("Show the list of videos and their progress.").clicked() {
                         self.open_batch();
                     }
-                    if !self.batch.is_running() && ui.button("Dismiss").clicked() {
+                    if !self.batch.is_running() && ui.button("Dismiss").tip("Hide this message. Your files stay where they are.").clicked() {
                         self.batch.dismiss();
                     }
                 });
@@ -2573,7 +2603,7 @@ impl TeffyGuiApp {
 
                     if ui
                         .add_enabled(!at_start, egui::Button::new("⏮"))
-                        .on_hover_text("Go to the first frame  (Home)")
+                        .tip(Tip::new("Go to the first frame.").keys("Home"))
                         .clicked()
                     {
                         self.seek_to(0);
@@ -2581,7 +2611,7 @@ impl TeffyGuiApp {
 
                     if ui
                         .add_enabled(!at_start, egui::Button::new("◀"))
-                        .on_hover_text("Step back one frame  (Left arrow, or Shift for ten)")
+                        .tip(Tip::new("Go back one frame.").keys("Left arrow. Add Shift for ten frames"))
                         .clicked()
                     {
                         self.seek_to(self.current_frame.saturating_sub(1));
@@ -2592,7 +2622,7 @@ impl TeffyGuiApp {
                     let play_label = if self.is_playing { "⏸ Pause" } else { "▶ Play" };
                     if ui
                         .add_sized([80.0, 24.0], egui::Button::new(play_label))
-                        .on_hover_text("Play or pause, with synchronised audio  (Space)")
+                        .tip(Tip::new("Play or pause the preview.").keys("Space"))
                         .clicked()
                     {
                         let now_playing = !self.is_playing;
@@ -2601,7 +2631,7 @@ impl TeffyGuiApp {
 
                     if ui
                         .add_enabled(!at_end, egui::Button::new("▶"))
-                        .on_hover_text("Step forward one frame  (Right arrow, or Shift for ten)")
+                        .tip(Tip::new("Go forward one frame.").keys("Right arrow. Add Shift for ten frames"))
                         .clicked()
                     {
                         self.seek_to(self.current_frame + 1);
@@ -2609,7 +2639,7 @@ impl TeffyGuiApp {
 
                     if ui
                         .add_enabled(!at_end, egui::Button::new("⏭"))
-                        .on_hover_text("Go to the last frame  (End)")
+                        .tip(Tip::new("Go to the last frame.").keys("End"))
                         .clicked()
                     {
                         self.seek_to(max_frame);
@@ -2617,9 +2647,10 @@ impl TeffyGuiApp {
 
                     ui.separator();
                     ui.checkbox(&mut self.loop_playback, "Loop")
-                        .on_hover_text("Return to the first frame instead of stopping at the end");
+                        .tip("Start again from the beginning when the preview reaches the end.");
 
-                    ui.label("Rate:").on_hover_text("Preview playback rate");
+                    const RATE_TIP: &str = "How many frames per second the preview plays. Exports always use the speed of the original clip.";
+                    ui.label("Rate:").tip(RATE_TIP);
                     let source_fps = self.sequence.as_ref().map(|s| s.fps());
                     egui::ComboBox::from_id_salt("fps_combo")
                         .selected_text(format_fps(self.playback_fps))
@@ -2634,29 +2665,31 @@ impl TeffyGuiApp {
                                     fps,
                                     format!("Source ({})", format_fps(fps)),
                                 )
-                                .on_hover_text("Play at the rate the media was recorded at");
+                                .tip_beside("The speed your clip was recorded at.");
                                 ui.separator();
                             }
                             for (rate, note) in [
-                                (23.976_f32, "Cinema"),
-                                (24.0, "Film"),
-                                (25.0, "PAL"),
-                                (29.97, "NTSC"),
-                                (30.0, "Video"),
-                                (50.0, "PAL high rate"),
-                                (59.94, "NTSC high rate"),
-                                (60.0, "High rate"),
+                                (23.976_f32, "Movies made for TV and streaming."),
+                                (24.0, "Movies in the cinema."),
+                                (25.0, "TV in Europe and much of Asia, Africa and Australia (PAL)."),
+                                (29.97, "TV in North America and Japan (NTSC)."),
+                                (30.0, "Most phones and web video."),
+                                (50.0, "Smooth motion, for 25 fps regions."),
+                                (59.94, "Smooth motion, for 29.97 fps regions."),
+                                (60.0, "Smooth motion, such as games and sports."),
                             ] {
                                 ui.selectable_value(&mut self.playback_fps, rate, format_fps(rate))
-                                    .on_hover_text(note);
+                                    .tip_beside(note);
                             }
-                        });
+                        })
+                        .response
+                        .tip(RATE_TIP);
 
                     // Audio controls if audio is present
                     if let Some(codec) = &audio_codec {
                         ui.separator();
                         let mute_label = if self.audio_player.muted { "🔇" } else { "🔊" };
-                        if ui.button(mute_label).on_hover_text("Mute / Unmute audio playback").clicked() {
+                        if ui.button(mute_label).tip(Tip::new("Turn the preview sound off or on. Exports are not affected.").keys("M")).clicked() {
                             let new_m = !self.audio_player.muted;
                             self.audio_player.set_muted(new_m);
                         }
@@ -2664,22 +2697,22 @@ impl TeffyGuiApp {
                         let vol_pct = (vol * 100.0).round();
                         if ui
                             .add_sized([60.0, 18.0], egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false))
-                            .on_hover_text(format!("Audio Volume: {:.0}%", vol_pct))
+                            .tip(format!("Preview volume: {vol_pct:.0}%. Exports are not affected."))
                             .changed()
                         {
                             self.audio_player.set_volume(vol);
                         }
                         if !compact {
                             ui.label(format!("{} Audio", codec.to_uppercase()))
-                                .on_hover_text("Detected audio stream codec in loaded video");
+                                .tip("Your clip has sound, stored in this format.");
                         }
                     }
 
                     ui.separator();
                     ui.monospace(format_timecode(self.current_frame, self.playback_fps))
-                        .on_hover_text("Timecode at the playhead (hours : minutes : seconds : frames)");
+                        .tip("Where you are in the clip: hours, minutes, seconds and frames.");
                     ui.monospace(format!("{} / {}", self.current_frame, max_frame))
-                        .on_hover_text("Playhead frame and last frame of the sequence");
+                        .tip("The current frame and the last one, counted from 0.");
 
                     ui.separator();
                     let cached = self.preview_cache.frames.len();
@@ -2687,7 +2720,7 @@ impl TeffyGuiApp {
                     let budget_mib = PRERENDER_BUDGET / (1024 * 1024);
                     if self.pre_render_remaining.is_some() {
                         if ui.button("Stop Pre-render")
-                            .on_hover_text("Stop preparing previews and keep the frames already in RAM.")
+                            .tip("Stop preparing frames. Those already done stay ready to play.")
                             .clicked()
                         {
                             self.stop_pre_render();
@@ -2695,17 +2728,16 @@ impl TeffyGuiApp {
                     } else {
                         let enabled = !self.is_playing && cached < total && !self.pre_render_full;
                         let tip = if self.is_playing {
-                            "Pause playback to pre-render previews."
+                            "Pause the preview first."
                         } else if self.pre_render_full {
-                            "Clear previews, then pre-render from the playhead to prepare a different range."
+                            "The memory for previews is full. To prepare another part of the clip, clear them, move there and start again."
                         } else if cached == total {
-                            "Every frame has a pre-rendered preview."
+                            "Every frame is ready to play."
                         } else {
-                            "Prepare compressed previews from the playhead at up to 720 pixels on the longest edge."
+                            "Prepare frames ahead of time so the preview plays smoothly. They are shown at a lower resolution, but exports stay full size."
                         };
                         if ui.add_enabled(enabled, egui::Button::new("Pre-render"))
-                            .on_hover_text(tip)
-                            .on_disabled_hover_text(tip)
+                            .tip(tip)
                             .clicked()
                         {
                             if let Some(sequence) = &self.sequence {
@@ -2731,12 +2763,12 @@ impl TeffyGuiApp {
                     }
                     if cached > 0 {
                         ui.label(format!("{cached}/{total} previews, {used_mib:.0}/{budget_mib} MiB"))
-                            .on_hover_text(if self.pre_render_full {
-                                "Preview memory limit reached."
+                            .tip(if self.pre_render_full {
+                                "Frames ready to play, and the memory they use. The limit has been reached."
                             } else {
-                                "RAM used by compressed previews."
+                                "Frames ready to play, and the memory they use."
                             });
-                        if ui.button("Clear Previews").clicked() {
+                        if ui.button("Clear Previews").tip("Free the memory used by prepared frames. You can prepare them again at any time.").clicked() {
                             self.clear_previews();
                             if self.displayed_preview {
                                 self.displayed_target = None;
@@ -2744,7 +2776,7 @@ impl TeffyGuiApp {
                             }
                         }
                     } else if self.pre_render_remaining.is_some() && self.active_render.is_none() {
-                        ui.label("Waiting for source frames");
+                        ui.label("Waiting for source frames").tip("The video is still being unpacked. This starts by itself when it is done.");
                     }
                 });
 
@@ -2757,7 +2789,7 @@ impl TeffyGuiApp {
                 );
                 let track_response = track_response
                     .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-                    .on_hover_text("Click or drag to scrub. Green marks indicate pre-rendered frames.");
+                    .tip("Click or drag to move through the clip. Green marks the frames that are ready to play smoothly.");
 
                 // `interact_pointer_pos` keeps the drag alive past the ends of
                 // the track; `hover_pos` used to abandon it.
@@ -2885,10 +2917,7 @@ impl TeffyGuiApp {
                             .small()
                             .color(theme::INK_MID),
                     )
-                    .on_hover_text(
-                        "Measured from the last few renders, so it reflects the resolution, \
-                         search window and span actually in use.",
-                    );
+                    .tip("How long the last few preview frames took to draw. 1000 ms is one second.");
                     ui.add_space(6.0);
 
                     let purple = theme::STAGE_TRACK;
@@ -2905,17 +2934,17 @@ impl TeffyGuiApp {
                         if let Some(stats) = self.panogif_stats {
                             ui.group(|ui| {
                                 ui.label(egui::RichText::new("Live Canvas Diagnostics").strong().color(green))
-                                    .on_hover_text("Real-time metrics for progressive panorama canvas dimensions, memory consumption, scale factor, and scene accumulation");
+                                    .tip("Facts about the panorama as it is right now.");
                                 ui.label(
                                     egui::RichText::new(format!("Dimensions: {} × {} px", stats.canvas_w, stats.canvas_h))
                                         .strong()
                                 )
-                                .on_hover_text("Total pixel width and height of the accumulated global panorama canvas");
+                                .tip("The size of the whole panorama.");
 
                                 match stats.crop {
                                     SubjectCrop::Off => {}
                                     SubjectCrop::Cropped { w, h } => {
-                                        ui.label(format!("Cropped to {w} × {h} px")).on_hover_text("The size of the part that is shown and exported.");
+                                        ui.label(format!("Cropped to {w} × {h} px")).tip("The size of the part that is shown and exported.");
                                     }
                                     SubjectCrop::NotFound => {
                                         ui.colored_label(theme::WARN, "No subject stood out from the scene. Showing the whole panorama.");
@@ -2924,47 +2953,51 @@ impl TeffyGuiApp {
 
                                 let mb = stats.memory_bytes as f64 / (1024.0 * 1024.0);
                                 ui.label(format!("Memory Usage: {:.1} MB / 2,048 MB (2 GB ceiling)", mb))
-                                    .on_hover_text("RAM allocated for the global panorama accumulation canvas (bounded by 2 GB safety ceiling)");
+                                    .tip("Memory used by the panorama. Very large ones are shrunk to stay under the limit.");
 
                                 if (stats.scale - 1.0).abs() > 1e-4 {
                                     ui.label(egui::RichText::new(format!("Scale: {:.1}% (fitted to 2GB budget)", stats.scale * 100.0)).color(amber))
-                                        .on_hover_text("Resolution scale factor applied to fit within the 2 GB memory ceiling (100% = full native resolution)");
+                                        .tip("The panorama was shrunk to fit in memory. 100% would match your clip.");
                                 } else {
                                     ui.label("Scale: 100% (1:1 native source pixel scale)")
-                                        .on_hover_text("Full 1:1 native source pixel scale maintained across canvas");
+                                        .tip("The panorama has the same detail as your clip.");
                                 }
 
                                 ui.label(format!("Frames {}–{} · Anchor {}", stats.run_lo, stats.run_hi, stats.anchor))
-                                    .on_hover_text("Range used to build the panorama. Unsupported frames may be skipped.");
+                                    .tip("The frames the panorama is built from. The anchor is the one the others are lined up with.");
 
-                                ui.label(format!("{:?} projection", stats.projection));
+                                ui.label(format!("{:?} projection", stats.projection))
+                                    .tip("How the scene is laid out. Planar is flat, cylindrical is curved like a phone panorama.");
                                 if stats.missing_pose {
-                                    ui.colored_label(theme::WARN, "Tracking lost here. Showing the accumulated background.");
+                                    ui.colored_label(theme::WARN, "Tracking lost here. Showing the accumulated background.")
+                                        .tip("Teffy could not tell where the camera was pointing in this frame. Another solver may help.");
                                 } else if stats.unsupported > 0 {
-                                    ui.colored_label(theme::WARN, format!("{} frames lack a reliable camera pose.", stats.unsupported));
+                                    ui.colored_label(theme::WARN, format!("{} frames lack a reliable camera pose.", stats.unsupported))
+                                        .tip("Teffy could not tell where the camera was pointing in these frames, so they are left out. Another solver may help.");
                                 }
                                 if let Some((error, fraction, sweep)) = stats.tracking {
-                                    ui.label(format!("Residual {error:.2} px  ·  {:.0}% inliers  ·  {sweep:.1}° sweep", fraction * 100.0));
+                                    ui.label(format!("Residual {error:.2} px  ·  {:.0}% inliers  ·  {sweep:.1}° sweep", fraction * 100.0))
+                                        .tip("How well the camera was followed. Residual is the typical error, where lower is better. Inliers are the details that agree, where higher is better. Sweep is how far the camera turned.");
                                 }
                                 let through_str = stats.through.map_or("None".to_string(), |t| format!("Frame {}", t));
                                 ui.label(format!("Accumulated Through: {}", through_str))
-                                    .on_hover_text("Latest video frame folded into the stationary canvas accumulator");
+                                    .tip("The panorama shows everything the camera saw up to this frame.");
 
                                 ui.add_space(2.0);
                                 let cov_pct = (stats.coverage * 100.0).clamp(0.0, 100.0);
                                 ui.add(egui::ProgressBar::new(stats.coverage as f32).text(format!("Scene Coverage: {:.1}%", cov_pct)))
-                                    .on_hover_text(format!("{:.1}% of the swept panorama canvas has been visited and filled by footage", cov_pct));
+                                    .tip("How much of the panorama has been filled in so far. The corners often stay empty, so it may never reach 100%.");
                             });
                         }
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            if ui.button("Re-fold canvas").on_hover_text("Discard the accumulated canvas and rebuild it from the current run. Use this after the tracking model or exposure settings change, or if the canvas has drifted.").clicked() {
+                            if ui.button("Re-fold canvas").tip("Build the panorama again from scratch, including following the camera. Try it if the picture looks wrong.").clicked() {
                                 refold_requested = true;
                             }
                             if ui
                                 .button("Export…")
-                                .on_hover_text("Open export settings, preset to animated GIF")
+                                .tip(Tip::new("Save the result. Opens the export settings with animated GIF selected."))
                                 .clicked()
                             {
                                 // The tooltip used to promise canvas presets and
@@ -2975,13 +3008,13 @@ impl TeffyGuiApp {
                         });
                     } else {
                         ui.checkbox(&mut self.show_advanced, "Advanced controls")
-                            .on_hover_text("Show ghost rejection, first-writer weight, temporal decay, nearest-frame priority and the tracking model.");
+                            .tip("Show extra settings for fine-tuning. The defaults suit most clips.");
                         // Stages 1 and 2 are set-once-and-forget; 3 and 4 are
                         // the ones you iterate on, so only those start open.
                         // Everything used to render expanded at all times —
                         // about 1,400px of controls in a panel a third that
                         // tall at the minimum window size.
-                        stage_section(ui, 1, "Motion tracking", purple, false, |ui| {
+                        stage_section(ui, 1, "Motion tracking", "How Teffy follows the camera, so it knows which part of another frame belongs in each gap.", purple, false, |ui| {
                             ui.label(
                                 egui::RichText::new(
                                     "Solves the camera path between consecutive frames with pyramidal \
@@ -2993,24 +3026,20 @@ impl TeffyGuiApp {
 
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
-                                changed |= ui
-                                    .radio_value(&mut self.params.motion_mode, MotionMode::Hybrid, "Hybrid")
-                                    .on_hover_text("Hybrid: Seeds the Lucas-Kanade optical flow solver with the analytic transform, then refines it. Best accuracy and recommended default.")
-                                    .changed();
-                                changed |= ui
-                                    .radio_value(&mut self.params.motion_mode, MotionMode::Estimated, "Estimated")
-                                    .on_hover_text("Estimated: Pure optical flow tracking using multi-resolution pyramidal Lucas-Kanade without prior transform assumptions.")
-                                    .changed();
-                                changed |= ui
-                                    .radio_value(&mut self.params.motion_mode, MotionMode::Analytic, "Analytic")
-                                    .on_hover_text("Analytic: Strictly trust the geometry transform parameters without optical flow tracking. Best for exact stabilized camera keyframes.")
-                                    .changed();
+                                for (mode, label) in [
+                                    (MotionMode::Hybrid, "Hybrid"),
+                                    (MotionMode::Estimated, "Estimated"),
+                                    (MotionMode::Analytic, "Analytic"),
+                                ] {
+                                    changed |= ui.radio_value(&mut self.params.motion_mode, mode, label)
+                                        .tip(tips::motion_mode(mode)).changed();
+                                }
                             });
                         });
 
                         ui.add_space(4.0);
 
-                        stage_section(ui, 2, "Panorama background", amber, false, |ui| {
+                        stage_section(ui, 2, "Panorama background", "Many frames combined into one background, which can fill gaps that nearby frames miss.", amber, false, |ui| {
                             ui.label(
                                 egui::RichText::new(
                                     "Folds every frame in the span into one stationary background \
@@ -3022,53 +3051,30 @@ impl TeffyGuiApp {
 
                             ui.add_space(3.0);
                             param_grid(ui, "stage2_grid", |ui| {
-                                param_row(
+                                changed |= slider_row(
                                     ui,
                                     "Span",
-                                    "How many frames around the playhead are folded into the background canvas. Zero turns the panorama off.",
-                                    |ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(&mut self.params.pano_span, 0..=120)
-                                                    .suffix(" frames"),
-                                            )
-                                            .changed();
-                                    },
+                                    "How many frames before and after this one go into the combined background. 0 turns it off.",
+                                    egui::Slider::new(&mut self.params.pano_span, 0..=120).suffix(" frames"),
                                 );
-
                                 if show_advanced {
-                                    param_row(
+                                    changed |= slider_row(
                                         ui,
                                         "Ghost rejection",
-                                        "How far a sample's brightness may stray from the consensus before it is treated as something that moved through the shot rather than part of the scene. Lower is stricter.",
-                                        |ui| {
-                                            changed |= ui
-                                                .add(egui::Slider::new(
-                                                    &mut self.params.ghost_threshold,
-                                                    0.01..=1.00,
-                                                ))
-                                                .changed();
-                                        },
+                                        "How different a spot may look before it counts as something passing by and is left out. Lower is stricter.",
+                                        egui::Slider::new(&mut self.params.ghost_threshold, 0.01..=1.00),
                                     );
-
-                                    param_row(
+                                    changed |= slider_row(
                                         ui,
                                         "First writer",
-                                        "0 averages every frame that saw a cell, which is quieter on noise. 1 keeps whichever frame got there first, which stays sharp but cannot vote out a passing object.",
-                                        |ui| {
-                                            changed |= ui
-                                                .add(egui::Slider::new(
-                                                    &mut self.params.pano_first_writer,
-                                                    0.0..=1.0,
-                                                ))
-                                                .changed();
-                                        },
+                                        "What to do when several frames saw the same spot. 0 averages them, which hides noise. 1 keeps a single one, which is sharper but can keep a passing object.",
+                                        egui::Slider::new(&mut self.params.pano_first_writer, 0.0..=1.0),
                                     );
                                 }
                             });
                         });
 
-                        stage_section(ui, 3, "Geometry and search", blue, true, |ui| {
+                        stage_section(ui, 3, "Geometry and search", "Rotate, resize or move the picture, and choose how far to look for what is missing.", blue, true, |ui| {
                             ui.label(
                                 egui::RichText::new(
                                     "Applies the transform, works out which pixels are missing, \
@@ -3080,156 +3086,125 @@ impl TeffyGuiApp {
 
                             ui.add_space(3.0);
                             ui.label(egui::RichText::new("Geometry").strong())
-                                .on_hover_text("Choose whether rotation and translation are applied directly in Teffy or were applied upstream in your NLE");
+                                .tip("Whether Teffy moves the picture, or another program already did.");
                             ui.horizontal(|ui| {
                                 changed |= ui
                                     .radio_value(&mut self.params.transform_mode, TransformMode::ApplyHere, "Apply Rotation Here")
-                                    .on_hover_text("Teffy rotates and shifts the footage directly. Uncovered border holes are calculated analytically with mathematical precision.")
+                                    .tip("Rotate, resize and move the picture with the controls below. Teffy fills the gaps this leaves.")
                                     .changed();
                                 changed |= ui
                                     .radio_value(&mut self.params.transform_mode, TransformMode::PreTransformed, "Pre-Transformed")
-                                    .on_hover_text("Footage was already rotated or stabilized upstream in an NLE/compositor. Border holes and black edges are detected automatically from image data.")
+                                    .tip("Choose this if another program already rotated or stabilized your clip. Teffy finds the black or see-through edges and fills them.")
                                     .changed();
                             });
 
                             if self.params.transform_mode == TransformMode::ApplyHere {
                                 param_grid(ui, "stage3_geom", |ui| {
-                                    param_row(
-                                        ui,
-                                        "Rotation",
-                                        "Counter-clockwise rotation. The corners this uncovers are what gets filled.",
-                                        |ui| {
-                                            ui.horizontal(|ui| {
-                                                changed |= ui
-                                                    .add(
-                                                        egui::Slider::new(
-                                                            &mut self.params.rotation_degrees,
-                                                            -180.0..=180.0,
-                                                        )
+                                    let tip = Tip::new("Turn the picture. Above 0 turns it clockwise. This leaves empty corners, which Teffy fills.")
+                                        .picture(Picture::Rotation);
+                                    param_row(ui, "Rotation", tip.clone(), |ui| {
+                                        ui.horizontal(|ui| {
+                                            changed |= ui
+                                                .add(
+                                                    egui::Slider::new(&mut self.params.rotation_degrees, -180.0..=180.0)
                                                         .suffix("°")
                                                         .step_by(0.1),
-                                                    )
-                                                    .changed();
-                                                for (angle, label) in
-                                                    [(-90.0, "-90"), (0.0, "0"), (90.0, "+90"), (180.0, "180")]
-                                                {
-                                                    if ui
-                                                        .small_button(label)
-                                                        .on_hover_text(format!("Set rotation to {}°", angle))
-                                                        .clicked()
-                                                    {
-                                                        self.params.rotation_degrees = angle;
-                                                        changed = true;
-                                                    }
-                                                }
-                                            });
-                                        },
-                                    );
-
-                                    param_row(
-                                        ui,
-                                        "Scale",
-                                        "Zoom about the centre. Below 1.0 pulls the frame in and exposes border all the way round.",
-                                        |ui| {
-                                            ui.horizontal(|ui| {
-                                                changed |= ui
-                                                    .add(egui::Slider::new(&mut self.params.scale, 0.5..=2.0))
-                                                    .changed();
-                                                if ui.small_button("1.0").on_hover_text("Back to 100%").clicked() {
-                                                    self.params.scale = 1.0;
+                                                )
+                                                .tip(tip)
+                                                .changed();
+                                            for (angle, label, tip) in [
+                                                (-90.0, "-90", "A quarter turn counter-clockwise."),
+                                                (0.0, "0", "Back to level."),
+                                                (90.0, "+90", "A quarter turn clockwise."),
+                                                (180.0, "180", "Upside down."),
+                                            ] {
+                                                if ui.small_button(label).tip(tip).clicked() {
+                                                    self.params.rotation_degrees = angle;
                                                     changed = true;
                                                 }
-                                            });
-                                        },
-                                    );
+                                            }
+                                        });
+                                    });
 
-                                    param_row(ui, "Pan X", "Horizontal shift, in pixels.", |ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(&mut self.params.pan_x, -200.0..=200.0)
-                                                    .suffix(" px"),
-                                            )
-                                            .changed();
+                                    let tip = Tip::new("Resize the picture. Below 1 shrinks it, which leaves a gap all around for Teffy to fill. Above 1 zooms in.")
+                                        .picture(Picture::Scale);
+                                    param_row(ui, "Scale", tip.clone(), |ui| {
+                                        ui.horizontal(|ui| {
+                                            changed |= ui
+                                                .add(egui::Slider::new(&mut self.params.scale, 0.5..=2.0))
+                                                .tip(tip)
+                                                .changed();
+                                            if ui.small_button("1.0").tip("Back to the original size.").clicked() {
+                                                self.params.scale = 1.0;
+                                                changed = true;
+                                            }
+                                        });
                                     });
-                                    param_row(ui, "Pan Y", "Vertical shift, in pixels.", |ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(&mut self.params.pan_y, -200.0..=200.0)
-                                                    .suffix(" px"),
-                                            )
-                                            .changed();
-                                    });
+
+                                    changed |= slider_row(
+                                        ui,
+                                        "Pan X",
+                                        Tip::new("Move the picture sideways. Above 0 moves it right.").picture(Picture::PanX),
+                                        egui::Slider::new(&mut self.params.pan_x, -200.0..=200.0).suffix(" px"),
+                                    );
+                                    changed |= slider_row(
+                                        ui,
+                                        "Pan Y",
+                                        Tip::new("Move the picture up or down. Above 0 moves it down.").picture(Picture::PanY),
+                                        egui::Slider::new(&mut self.params.pan_y, -200.0..=200.0).suffix(" px"),
+                                    );
                                 });
                             }
 
                             ui.add_space(6.0);
                             ui.label(egui::RichText::new("Temporal search").strong());
                             param_grid(ui, "stage3_search", |ui| {
-                                param_row(
+                                changed |= slider_row(
                                     ui,
                                     "Window",
-                                    "How far in time to look for a frame that saw the missing pixel. Reaching further fills bigger holes and costs more.",
-                                    |ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(&mut self.params.temporal_window, 0..=32)
-                                                    .suffix(" frames"),
-                                            )
-                                            .changed();
-                                    },
+                                    Tip::new("How many frames away to look for the missing parts. More can fill bigger gaps, but takes longer.")
+                                        .picture(Picture::Reach),
+                                    egui::Slider::new(&mut self.params.temporal_window, 0..=32).suffix(" frames"),
                                 );
                             });
 
                             changed |= ui
                                 .checkbox(&mut self.params.use_future, "Search forward in time too")
-                                .on_hover_text("Look at T+1, T+2 … as well as T-1, T-2 …, which doubles the reach and fills border that is only revealed later in the shot.")
+                                .tip(Tip::new("Look at later frames as well as earlier ones. This fills gaps the camera only shows later in the clip.").picture(Picture::SearchAhead))
                                 .changed();
 
                             changed |= ui
                                 .checkbox(&mut self.params.match_exposure, "Match exposure")
-                                .on_hover_text("Measure how each borrowed frame was exposed relative to this one, over the region they share and in linear light, then correct it before it fills the border.
-
-Auto-exposure and auto-white-balance drift otherwise leave the border a different brightness and colour from the frame around it, which feathering the seam cannot fix. Also makes ghost rejection meaningful: that gate compares luma, and cannot otherwise tell an exposure change from a moving object.")
+                                .tip(Tip::new("Match the brightness and color of the filled parts to the current frame. Without it, they can look like darker or lighter strips.").picture(Picture::BorderExposure))
                                 .changed();
 
                             if show_advanced {
                                 param_grid(ui, "stage3_adv", |ui| {
-                                    param_row(
-                                        ui,
-                                        "Tracking model",
-                                        "What the motion solver assumes about brightness. Lucas-Kanade expects a pixel to keep its value between frames, and auto-exposure breaks that across the whole frame at once, so the solve chases the light instead of the scene.",
-                                        |ui| {
-                                            let before = self.params.track_model;
-                                            egui::ComboBox::from_id_salt("track_model")
-                                                .selected_text(track_model_label(self.params.track_model))
-                                                .show_ui(ui, |ui| {
-                                                    ui.selectable_value(&mut self.params.track_model, TrackModel::Auto, "Auto")
-                                                        .on_hover_text("Solve the first few pairs with every model, score each on the original frames, and commit to the best supported. Four solves per probed pair, then nothing.");
-                                                    ui.selectable_value(&mut self.params.track_model, TrackModel::Raw, "Raw luma")
-                                                        .on_hover_text("The original behaviour. Fastest, and fine wherever exposure is steady.");
-                                                    ui.selectable_value(&mut self.params.track_model, TrackModel::LocalContrast, "Local contrast")
-                                                        .on_hover_text("Rewrites the tracking signal as local contrast, removing any gain constant over a small window - including light falling on one side of the scene only. Costs contrast in genuinely flat regions.");
-                                                    ui.selectable_value(&mut self.params.track_model, TrackModel::GainBias, "Gain + bias")
-                                                        .on_hover_text("Keeps the texture and fits a brightness change inside the solve. Better on clean flat footage; cannot describe a change that varies across the frame.");
-                                                    ui.selectable_value(&mut self.params.track_model, TrackModel::StaticPrior, "Static prior")
-                                                        .on_hover_text("Lets the panorama consensus decide which pixels get a vote, so moving objects do not steer the camera path. Needs a panorama to exist first.");
-                                                });
-                                            changed |= before != self.params.track_model;
-                                        },
-                                    );
-
-                                    param_row(
+                                    param_row(ui, "Tracking model", TRACK_MODEL_TIP, |ui| {
+                                        let before = self.params.track_model;
+                                        egui::ComboBox::from_id_salt("track_model")
+                                            .selected_text(track_model_label(before))
+                                            .show_ui(ui, |ui| {
+                                                for model in [
+                                                    TrackModel::Auto,
+                                                    TrackModel::Raw,
+                                                    TrackModel::LocalContrast,
+                                                    TrackModel::GainBias,
+                                                    TrackModel::StaticPrior,
+                                                ] {
+                                                    ui.selectable_value(&mut self.params.track_model, model, track_model_label(model))
+                                                        .tip_beside(tips::track_model(model));
+                                                }
+                                            })
+                                            .response
+                                            .tip(TRACK_MODEL_TIP);
+                                        changed |= before != self.params.track_model;
+                                    });
+                                    changed |= slider_row(
                                         ui,
                                         "Decay",
-                                        "How sharply the weight falls off with temporal distance. Around 0.70 favours the nearest frames and stays sharp; around 0.95 averages more of them and stays quiet.",
-                                        |ui| {
-                                            changed |= ui
-                                                .add(egui::Slider::new(
-                                                    &mut self.params.temporal_decay,
-                                                    0.50..=1.00,
-                                                ))
-                                                .changed();
-                                        },
+                                        "How quickly frames count for less the further away they are. Lower favors the closest frames and stays sharp. Higher mixes more frames and hides noise.",
+                                        egui::Slider::new(&mut self.params.temporal_decay, 0.50..=1.00),
                                     );
                                 });
                             }
@@ -3237,7 +3212,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
 
                         ui.add_space(4.0);
 
-                        stage_section(ui, 4, "Composite and blend", green, true, |ui| {
+                        stage_section(ui, 4, "Composite and blend", "How the pieces are put together, and what to do with gaps that nothing can fill.", green, true, |ui| {
                             ui.label(
                                 egui::RichText::new(
                                     "The final resolve. Changes here re-blend the frame without \
@@ -3255,81 +3230,46 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                             ui.add_space(2.0);
                             param_grid(ui, "stage4_grid", |ui| {
                                 if show_advanced {
-                                    param_row(
+                                    changed |= slider_row(
                                         ui,
                                         "Nearest wins",
-                                        "Who owns a border pixel when several frames saw it.\n\n1.0 = the temporally nearest frame that actually saw the pixel owns it outright, so the border is made of real pixels from one moment.\n0.0 = the whole search window is averaged: quieter on noisy footage, but it smears anything that moved or changed exposure between frames.\n\nA frame that only grazes a pixel with the edge of its own rectangle never owns it while a frame that saw it properly is still available, whatever this is set to.",
-                                        |ui| {
-                                            changed |= ui
-                                                .add(egui::Slider::new(
-                                                    &mut self.params.nearest_priority,
-                                                    0.0..=1.0,
-                                                ))
-                                                .changed();
-                                        },
+                                        "What to do when several frames saw the same gap. 1 uses the closest one in time, which stays crisp. 0 averages them, which hides noise but smears anything that moved.",
+                                        egui::Slider::new(&mut self.params.nearest_priority, 0.0..=1.0),
                                     );
                                 }
-
-                                param_row(
+                                changed |= slider_row(
                                     ui,
                                     "Border source",
-                                    "0 takes the border from the nearest frame that saw it: sharper, and better through movement. 1 takes it from the panorama's vote: steadier, and better on a slow pan over a static scene.",
-                                    |ui| {
-                                        changed |= ui
-                                            .add(egui::Slider::new(
-                                                &mut self.params.border_source,
-                                                0.0..=1.0,
-                                            ))
-                                            .changed();
-                                    },
+                                    "What fills the gaps. 0 uses nearby frames, which is sharper and better when things move. 1 uses the combined background, which is steadier and suits slow shots of still scenes.",
+                                    egui::Slider::new(&mut self.params.border_source, 0.0..=1.0),
                                 );
-
-                                param_row(
+                                changed |= slider_row(
                                     ui,
                                     "Feather",
-                                    "Width of the soft transition where filled border meets original frame. Zero cuts hard.",
-                                    |ui| {
-                                        changed |= ui
-                                            .add(
-                                                egui::Slider::new(&mut self.params.feather, 0.0..=50.0)
-                                                    .suffix(" px"),
-                                            )
-                                            .changed();
-                                    },
+                                    "Softens the joins between pieces taken from different frames, inside the filled area. 0 leaves hard joins. The original picture is not blurred.",
+                                    egui::Slider::new(&mut self.params.feather, 0.0..=50.0).suffix(" px"),
                                 );
-
-                                param_row(
-                                    ui,
-                                    "Fallback",
-                                    "What happens to border that no frame and no panorama ever reached.",
-                                    |ui| {
-                                        ui.vertical(|ui| {
-                                            changed |= ui
-                                                .radio_value(&mut self.params.fallback, FallbackFill::Diffuse, "Diffuse")
-                                                .on_hover_text("Interpolates the surrounding content smoothly into what is left. Unlike Extend and Mirror it has no direction, so a deep hole goes soft instead of growing radial streaks. The default.")
+                                param_row(ui, "Fallback", "What to do with gaps that no other frame can fill.", |ui| {
+                                    ui.vertical(|ui| {
+                                        for (fallback, label, tip) in [
+                                            (FallbackFill::Diffuse, "Diffuse", "Spread the surrounding colors into the gap as a soft blur. The least distracting choice for most clips."),
+                                            (FallbackFill::Extend, "Extend", "Stretch the edge of the picture outward. Big gaps show streaks."),
+                                            (FallbackFill::Mirror, "Mirror", "Reflect the picture at its edge."),
+                                            (FallbackFill::Transparent, "Transparent", "Leave the gap empty, so you can fill it in another program. Stays see-through in GIF, PNG and TIFF exports. Other formats show black."),
+                                        ] {
+                                            changed |= ui.radio_value(&mut self.params.fallback, fallback, label)
+                                                .tip(Tip::new(tip).picture(Picture::Fallback(fallback)))
                                                 .changed();
-                                            changed |= ui
-                                                .radio_value(&mut self.params.fallback, FallbackFill::Extend, "Extend")
-                                                .on_hover_text("Stretches the nearest valid border pixel outward. Every hole along a ray from the boundary gets the same pixel, so deep holes come out as radial streaks.")
-                                                .changed();
-                                            changed |= ui
-                                                .radio_value(&mut self.params.fallback, FallbackFill::Mirror, "Mirror")
-                                                .on_hover_text("Reflects the edge pixels back across the seam.")
-                                                .changed();
-                                            changed |= ui
-                                                .radio_value(&mut self.params.fallback, FallbackFill::Transparent, "Transparent")
-                                                .on_hover_text("Leaves it at zero alpha, for compositing downstream.")
-                                                .changed();
-                                        });
-                                    },
-                                );
+                                        }
+                                    });
+                                });
                             });
                         });
 
                         ui.add_space(8.0);
                         if ui
                             .button("Reset parameters")
-                            .on_hover_text("Return every processing parameter to its default. Does not touch the view or the loaded footage.")
+                            .tip("Set everything in this panel back to its default. Your clip stays open.")
                             .clicked()
                         {
                             // Preserve the mode: resetting parameters should not
@@ -3562,12 +3502,12 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                 .rect_filled(btn_rect, 6.0, egui::Color32::from_black_alpha(170));
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_rect.shrink2(egui::vec2(7.0, 4.0))), |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Fit").on_hover_text("Fit the image to the viewport and recentre it  (F)").clicked() {
+                    if ui.button("Fit").tip(Tip::new("Show the whole picture, centered.").keys("F")).clicked() {
                         self.fit_view();
                     }
                     if ui
                         .add_enabled(self.fit_basis.is_some(), egui::Button::new("1:1"))
-                        .on_hover_text("Show the image at preview pixel scale  (Ctrl+1)")
+                        .tip(Tip::new("Show the picture at its actual size, for judging fine detail.").keys("Ctrl+1"))
                         .clicked()
                     {
                         self.zoom_one_to_one();
@@ -3577,7 +3517,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                             .monospace()
                             .color(theme::INK_MID),
                     )
-                    .on_hover_text("Scale of one preview pixel on screen. Scroll to zoom toward the cursor; drag to pan.");
+                    .tip("The current zoom. Scroll over the picture to zoom, and drag it to move around.");
                 });
             });
 
@@ -3643,6 +3583,174 @@ mod tests {
             assert_eq!(export_heading, export_open);
             assert_eq!(drop_hint, drag_hover);
         }
+    }
+
+    /// The window with a mouse, for finding out what has a tooltip. egui only
+    /// names its widgets in debug builds.
+    #[cfg(debug_assertions)]
+    struct Hover {
+        ctx: egui::Context,
+        app: TeffyGuiApp,
+        time: f64,
+    }
+
+    #[cfg(debug_assertions)]
+    impl Hover {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let mut app = TeffyGuiApp::new_with_context(&ctx, None);
+            // Without results or progress, nothing moves while it is being hovered.
+            app.render_rx = crossbeam_channel::never();
+            app.progress = None;
+            app.show_advanced = true;
+            app.ffmpeg_available = true;
+            // Makes egui keep the name of each widget.
+            ctx.style_mut(|style| style.debug.show_interactive_widgets = true);
+            Self { ctx, app, time: 0.0 }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            // Longer than the delay before a tooltip.
+            self.time += 1.0;
+            // Tall, so that nothing has to be scrolled to.
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 2400.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, ..Default::default() };
+            self.ctx.clone().run(input, |ctx| self.app.update_editor(ctx, |_| None))
+        }
+
+        /// Every control in the window, or in the open menu, with its name.
+        fn controls(&self, menu: bool) -> Vec<(egui::WidgetRect, String)> {
+            use egui::WidgetType;
+            self.ctx.viewport(|viewport| {
+                let widgets = &viewport.prev_pass.widgets;
+                let mut found = Vec::new();
+                for (layer, rects) in widgets.layers() {
+                    if (layer.order == egui::Order::Foreground) != menu || layer.order == egui::Order::Tooltip {
+                        continue;
+                    }
+                    for widget in rects.iter().filter(|w| w.sense.interactive() && w.interact_rect.is_positive()) {
+                        let Some(info) = widgets.info(widget.id) else { continue };
+                        if !matches!(info.typ, WidgetType::Label | WidgetType::Other) {
+                            let name = info.label.clone().or(info.current_text_value.clone()).unwrap_or_default();
+                            found.push((*widget, format!("{:?} {name:?} {:?}", info.typ, widget.rect)));
+                        }
+                    }
+                }
+                found
+            })
+        }
+
+        /// Whether resting the mouse on a widget brings up a tooltip.
+        fn explains(&mut self, widget: &egui::WidgetRect) -> bool {
+            self.frame(vec![egui::Event::PointerMoved(egui::pos2(-50.0, -50.0))]);
+            let at = widget.interact_rect.center();
+            for events in [vec![egui::Event::PointerMoved(at)], vec![], vec![]] {
+                self.frame(events);
+            }
+            self.ctx.memory(|memory| memory.areas().visible_layer_ids().iter()
+                .any(|layer| layer.order == egui::Order::Tooltip))
+        }
+
+        /// Hover everything, including the options of every menu.
+        fn check(&mut self, place: &str) -> usize {
+            self.frame(vec![]);
+            self.frame(vec![]);
+            let controls = self.controls(false);
+            for (widget, name) in &controls {
+                assert!(self.explains(widget), "{place}: {name} has no tooltip");
+            }
+            let mut count = controls.len();
+            let menus = controls.iter().filter(|(_, name)| name.starts_with("ComboBox"));
+            for (menu, name) in menus {
+                let popup = menu.id.with("popup");
+                self.ctx.memory_mut(|memory| memory.open_popup(popup));
+                self.frame(vec![]);
+                self.frame(vec![]);
+                let options = self.controls(true);
+                if menu.enabled {
+                    assert!(options.len() > 1, "{place}: {name} did not open");
+                }
+                for (option, option_name) in &options {
+                    assert!(self.explains(option), "{place}: {option_name} in {name} has no tooltip");
+                }
+                count += options.len();
+                self.ctx.memory_mut(|memory| memory.close_popup());
+                self.frame(vec![]);
+            }
+            count
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn hover_panogif(solver: TrackSolver) -> usize {
+        let mut hover = Hover::new();
+        hover.app.params.pano.solver = solver;
+        hover.app.params.pano.crop_subject = true;
+        hover.app.notice = Some(Notice::warning("Something happened."));
+        hover.check("Panogif")
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn every_panogif_control_has_a_tooltip() {
+        assert!(hover_panogif(TrackSolver::KltRotationBa) > 40);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn every_affine_panogif_control_has_a_tooltip() {
+        assert!(hover_panogif(TrackSolver::AffineLk) > 40);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn every_border_fill_control_has_a_tooltip() {
+        let mut hover = Hover::new();
+        hover.app.params.panogif = false;
+        hover.frame(vec![]);
+        // Two of the sections start closed.
+        for title in ["1  Motion tracking", "2  Panorama background"] {
+            let header = hover.controls(false).into_iter().find(|(_, name)| name.contains(title)).expect(title).0;
+            let pos = header.interact_rect.center();
+            for pressed in [true, false] {
+                hover.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+        }
+        assert!(hover.check("Border Fill") > 60);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn every_settings_control_has_a_tooltip() {
+        let mut hover = Hover::new();
+        hover.app.show_settings = true;
+        hover.check("Settings, automatic");
+        hover.app.ml_cores = Some(1);
+        hover.check("Settings, chosen");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn every_export_and_batch_control_has_a_tooltip() {
+        let folder = std::env::temp_dir().join(format!("teffy-tips-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("one.mp4"), "").unwrap();
+
+        let mut hover = Hover::new();
+        hover.app.show_export_panel = true;
+        hover.check("Export");
+        hover.app.show_export_panel = false;
+        hover.app.export_progress = Some(ExportProgress {
+            current: 1, total: 1, fps: 0.0, is_complete: true, error: None,
+        });
+        hover.app.open_batch();
+        // Empty, then with a video in it.
+        hover.check("Batch");
+        hover.app.batch.add(std::slice::from_ref(&folder));
+        hover.check("Batch");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -3771,10 +3879,10 @@ mod tests {
         let expected = preview.rgba8.clone();
         let original = PreviewImage::from_framebuffer(&frame, PRERENDER_DIM);
         let entry = CompressedPreview::encode(RenderSuccess {
-            loop_search: None,
             output: preview,
             original: Some(original),
             panogif_stats: None,
+            loop_search: None,
             render_time_ms: 0.0,
         })
         .unwrap();
