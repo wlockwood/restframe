@@ -951,6 +951,10 @@ pub struct TeffyGuiApp {
 
     show_batch_panel: bool,
     batch: BatchPanel,
+
+    show_settings: bool,
+    /// CPU cores for ML. `None` is automatic.
+    ml_cores: Option<usize>,
 }
 
 impl TeffyGuiApp {
@@ -1008,6 +1012,8 @@ impl TeffyGuiApp {
                 volume: 1.0,
                 ..Default::default()
             });
+
+        teffy::engine::options::set_ml_cores(saved.ml_cores);
 
         let demo_seq = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(960, 540, 60)));
 
@@ -1069,6 +1075,8 @@ impl TeffyGuiApp {
             show_export_panel: false,
             batch: BatchPanel::new(export_dir.clone()),
             show_batch_panel: false,
+            show_settings: false,
+            ml_cores: saved.ml_cores,
             export_dir,
             export_filename: "teffy".to_string(),
             export_format: ExportFormat::Mp4H264,
@@ -2119,6 +2127,7 @@ struct Settings {
     loop_playback: bool,
     volume: f32,
     muted: bool,
+    ml_cores: Option<usize>,
 }
 
 fn paint_drop_hint(ctx: &egui::Context) {
@@ -2162,6 +2171,7 @@ impl eframe::App for TeffyGuiApp {
             loop_playback: self.loop_playback,
             volume: self.audio_player.volume,
             muted: self.audio_player.muted,
+            ml_cores: self.ml_cores,
         };
         eframe::set_value(storage, "teffy_settings", &settings);
     }
@@ -2189,6 +2199,57 @@ impl eframe::App for TeffyGuiApp {
 }
 
 impl TeffyGuiApp {
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let cores = teffy::engine::options::physical_cores();
+        let automatic = teffy::engine::options::default_ml_cores(cores);
+        let mut chosen = self.ml_cores;
+        egui::Window::new("Settings")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let mut auto = chosen.is_none();
+                if ui
+                    .checkbox(&mut auto, format!("Pick AI CPU cores automatically ({automatic} of {cores})"))
+                    .on_hover_text("Use about three quarters of this computer's cores, and no more than 12.")
+                    .changed()
+                {
+                    chosen = (!auto).then_some(automatic);
+                }
+                // A saved choice may come from a computer with more cores.
+                let mut count = chosen.unwrap_or(automatic).min(cores);
+                ui.horizontal(|ui| {
+                    ui.label("AI CPU cores");
+                    let slider = ui
+                        .add_enabled(!auto, egui::Slider::new(&mut count, 1..=cores))
+                        .on_hover_text(
+                            "How many cores AI tracking and masking use. More is not always faster.",
+                        )
+                        .on_disabled_hover_text(
+                            "Turn off automatic picking to choose a number.",
+                        );
+                    if slider.changed() {
+                        chosen = Some(count);
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Applies to work started from now on. Not used when AI runs on an NVIDIA GPU.")
+                        .small()
+                        .color(theme::INK_DIM),
+                );
+                if ui.button("Close").on_hover_text("Close this window. Your choice is kept.").clicked() {
+                    self.show_settings = false;
+                }
+            });
+        if chosen != self.ml_cores {
+            self.ml_cores = chosen;
+            teffy::engine::options::set_ml_cores(chosen);
+        }
+    }
+
     fn update_editor(
         &mut self,
         ctx: &egui::Context,
@@ -2267,7 +2328,9 @@ impl TeffyGuiApp {
             });
 
             if dismiss {
-                if self.show_export_panel {
+                if self.show_settings {
+                    self.show_settings = false;
+                } else if self.show_export_panel {
                     self.show_export_panel = false;
                 } else if self.show_batch_panel {
                     self.show_batch_panel = false;
@@ -2443,9 +2506,22 @@ impl TeffyGuiApp {
                 {
                     self.show_export_panel = true;
                 }
+
+                if cfg!(feature = "ml") {
+                    ui.separator();
+                    if ui
+                        .button("Settings…")
+                        .on_hover_text("Choose how much of this computer Teffy's AI features use.")
+                        .clicked()
+                    {
+                        self.show_settings = true;
+                    }
+                }
             });
             ui.add_space(2.0);
         });
+
+        self.settings_window(ctx);
 
         if !self.show_export_panel && (self.export_handle.is_some() || self.export_progress.is_some()) {
             egui::TopBottomPanel::top("export_status").show(ctx, |ui| {

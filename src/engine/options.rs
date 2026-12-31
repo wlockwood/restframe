@@ -2,6 +2,7 @@
 use crate::panogif::{CanvasMode, Diagnostic, LiveCompositeMode, Projection};
 use crate::solver::TrackSolver;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PanoOptions {
@@ -60,6 +61,29 @@ impl PanoOptions {
             ..Self::default()
         }
     }
+}
+
+/// The user's choice of CPU cores for ML, or 0 for automatic.
+static ML_CORES: AtomicUsize = AtomicUsize::new(0);
+
+pub fn physical_cores() -> usize {
+    num_cpus::get_physical().max(1)
+}
+
+/// Three quarters of the physical cores, from 2 to 12. Tuned on a 16-core,
+/// 32-thread desktop, where exports slowed down with 8 or fewer threads.
+pub fn default_ml_cores(physical: usize) -> usize {
+    (physical * 3 / 4).clamp(2, 12).min(physical.max(1))
+}
+
+/// Sets how many CPU cores ML uses in work started from now on. `None` is
+/// automatic. It has no effect on inference running on a GPU.
+pub fn set_ml_cores(cores: Option<usize>) {
+    ML_CORES.store(cores.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub fn chosen_ml_cores() -> Option<usize> {
+    Some(ML_CORES.load(Ordering::Relaxed)).filter(|&cores| cores > 0)
 }
 
 pub fn models_dir() -> Option<PathBuf> {
@@ -152,3 +176,9 @@ pub const DIAGNOSTICS: &[Choice<Diagnostic>] = &[
     (Diagnostic::ForegroundMatte, "matte", "Foreground matte"),
     (Diagnostic::SeamDiff, "seam", "Seam difference"),
 ];
+
+#[test]
+fn automatic_ml_cores_scale_with_the_machine() {
+    let picks = [1, 2, 4, 8, 12, 16, 64].map(default_ml_cores);
+    assert_eq!(picks, [1, 2, 3, 6, 9, 12, 12]);
+}

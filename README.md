@@ -156,7 +156,7 @@ This was tested with ONNX Runtime 1.32.0 and an RTX 4070 Ti. A 150-frame 720×12
 | Variable | Effect |
 |---|---|
 | `TEFFY_ML_DEVICE=cpu` | Skip CUDA. |
-| `TEFFY_ML_THREADS=<n>` | ONNX Runtime threads. The default is 2 with CUDA. On CPU it is three eighths of the logical CPUs, from 2 to 12. |
+| `TEFFY_ML_THREADS=<n>` | ONNX Runtime threads. The default is 2 with CUDA. On CPU it is three quarters of the physical cores, from 2 to 12. A core count chosen in the GUI's **Settings** overrides this on CPU. |
 
 ### Experimental border fill
 

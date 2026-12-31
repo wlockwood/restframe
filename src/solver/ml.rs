@@ -1,7 +1,10 @@
 //! Dynamic ONNX inference for separate SuperPoint, LightGlue and MODNet graphs.
 //! The model file and tensor contracts are documented in README.md.
 use crate::{
-    engine::pipeline::{FrameBuffer, TrackFrame},
+    engine::{
+        options,
+        pipeline::{FrameBuffer, TrackFrame},
+    },
     panogif::ForegroundMask,
 };
 use ort::{session::Session, value::Tensor};
@@ -88,10 +91,13 @@ fn session(path: &Path) -> Option<Session> {
 }
 
 fn open(path: &Path, cuda: bool) -> ort::Result<Session> {
-    let threads = std::env::var("TEFFY_ML_THREADS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| if cuda { 2 } else { cpu_threads() });
+    // The user's core count is for CPU inference. CUDA has its own default.
+    let chosen = if cuda { None } else { options::chosen_ml_cores() };
+    let threads = chosen
+        .or_else(|| std::env::var("TEFFY_ML_THREADS").ok()?.parse().ok())
+        .unwrap_or_else(|| {
+            if cuda { 2 } else { options::default_ml_cores(options::physical_cores()) }
+        });
     let mut builder = Session::builder()?.with_intra_threads(threads)?;
     if cuda {
         preload_cudnn()?;
@@ -99,12 +105,6 @@ fn open(path: &Path, cuda: bool) -> ort::Result<Session> {
             .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?;
     }
     builder.commit_from_file(path)
-}
-
-/// Three eighths of the logical CPUs, from 2 to 12. Tuned on a 16-core,
-/// 32-thread desktop, where exports slowed down with 8 or fewer.
-fn cpu_threads() -> usize {
-    std::thread::available_parallelism().map_or(2, |n| (n.get() * 3 / 8).clamp(2, 12))
 }
 
 /// ONNX Runtime loads cuDNN by bare name, on first inference. Without this a

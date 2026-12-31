@@ -72,6 +72,11 @@ optional = true
 version = "0.5"
 optional = true
 
+# Physical core count, which `std` does not report.
+[dependencies.num_cpus]
+version = "1.16"
+optional = true
+
 # Ctrl+C has to stop FFmpeg and delete the extracted frames.
 [dependencies.ctrlc]
 version = "3.5"
@@ -98,7 +103,7 @@ features = ["derive"]
 default = ["ml"]
 ml = ["cli", "dep:ort", "dep:libloading"]
 glam-interop = ["dep:glam"]
-cli = ["dep:image", "dep:crossbeam-channel", "dep:ctrlc"]
+cli = ["dep:image", "dep:crossbeam-channel", "dep:ctrlc", "dep:num_cpus"]
 gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]
 
 [[bin]]
