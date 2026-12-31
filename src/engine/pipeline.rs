@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::progress::{Progress, Stage};
 use crate::image::{Component, ImageView, RowWriter};
 use crate::math::{v2, Mat3, Vec2};
 use crate::motion::{estimate_affine, Pyramid};
@@ -244,6 +245,8 @@ impl Default for GuiParams {
 /// Scratch buffers to reuse across render passes and avoid allocations.
 #[derive(Default)]
 pub struct PipelineScratch {
+    /// Shared with the UI so a long first render can say what it is doing.
+    pub progress: Arc<Progress>,
     pub mask: Vec<u8>,
     pub candidate: Vec<u8>,
     pub off: Vec<[i16; 2]>,
@@ -647,7 +650,10 @@ fn ensure_pipeline_links(
         return;
     }
 
-    if track_model == TrackModel::Auto {
+    let link_total = (hi - lo).max(0) as usize;
+    let mut attempted = 0;
+    if track_model == TrackModel::Auto && scratch.auto_track.is_probing() {
+        scratch.progress.enter(Stage::Tracking);
         probe_track_model(source, reference, lo, hi, scratch, cancel);
         if is_cancelled(cancel) {
             return;
@@ -706,6 +712,8 @@ fn ensure_pipeline_links(
                 // Prefer the solving-resolution copy, and when it exists do not
                 // touch the delivery frames at all — decoding both would make
                 // the tracking copy pure overhead instead of a saving.
+                scratch.progress.set(Stage::Tracking, attempted, link_total);
+                attempted += 1;
                 let tb = source.get_track_frame(n);
                 let ta = source.get_track_frame(n + 1);
                 let tracked = ta.is_some() && tb.is_some();
@@ -780,6 +788,8 @@ fn ensure_pipeline_links(
                     }
                     continue;
                 }
+                scratch.progress.set(Stage::Tracking, attempted, link_total);
+                attempted += 1;
                 let ta = source.get_track_frame(n);
                 let tb = source.get_track_frame(n + 1);
                 let tracked = ta.is_some() && tb.is_some();
@@ -880,7 +890,10 @@ pub fn ensure_pipeline_panorama(
         .match_exposure
         .then(|| source.get_frame(reference))
         .flatten();
-    for n in scratch.panorama.fold_order() {
+    let order = scratch.panorama.fold_order();
+    let total = order.len();
+    for (done, n) in order.into_iter().enumerate() {
+        scratch.progress.set(Stage::Panorama, done, total);
         if is_cancelled(cancel) {
             return false;
         }
@@ -963,13 +976,15 @@ pub fn ensure_photo_links(
     };
     // Reuse the previous step's `n + 1` frame as `n` to halve cache lookups.
     let mut prev: Option<(i64, Arc<FrameBuffer>)> = None;
-    for n in lo..hi {
+    let total = (hi - lo).max(0) as usize;
+    for (done, n) in (lo..hi).enumerate() {
         if scratch.photo.has(n) {
             continue;
         }
         if is_cancelled(cancel) {
             return;
         }
+        scratch.progress.set(Stage::Exposure, done, total);
         let Some(link) = scratch.traj.chain(n, n + 1) else {
             scratch.photo.insert(n, PhotoLink::UNKNOWN, lo);
             prev = None;
@@ -1108,7 +1123,8 @@ pub fn render_panogif_frame(
         scratch.panogif.rewind_to(target);
     }
     let start = scratch.panogif.through().map_or(plan.lo, |t| t + 1);
-    for n in start..=target {
+    for (done, n) in (start..=target).enumerate() {
+        scratch.progress.set(Stage::Panorama, done, (target - start + 1) as usize);
         if is_cancelled(cancel) {
             return None;
         }
@@ -1124,6 +1140,7 @@ pub fn render_panogif_frame(
             .fold_under(n, &fb.view(), chain.warp, 0.5, &photo);
     }
 
+    scratch.progress.enter(Stage::Rendering);
     let mut dst_fb = FrameBuffer::new(plan.w as u32, plan.h as u32);
     let live_view = current_fb.view();
     let live_photo = photo_into_anchor(scratch, params, current_index as i64, scratch.photo_reference);
@@ -1323,6 +1340,7 @@ pub fn render_frame_cancellable(
                 return None;
             }
 
+            scratch.progress.enter(Stage::Rendering);
             let run_streaming = params.border_source < 1.0 || !pano_ready;
             let template_ready = if run_streaming && params.motion_mode == MotionMode::Estimated {
                 let ok = scratch.template.build(&src_view, win, ALIGN_BASE_WIDTH, ALIGN_LEVELS);

@@ -42,6 +42,7 @@ fn main() -> std::io::Result<()> {
             solver,
             None,
             &|| false,
+            &Default::default(),
         );
         let elapsed = now.elapsed().as_secs_f64() * 1000.0;
         let mut result = [f64::NAN; 15];

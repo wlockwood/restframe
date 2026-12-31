@@ -12,6 +12,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::progress::{Progress, Stage};
 use crate::engine::pipeline::TrackFrame;
 use crate::math::Mat3;
 
@@ -367,6 +368,7 @@ fn schedule(
     matcher: &mut Matcher<'_>,
     solver: TrackSolver,
     cancel: &dyn Fn() -> bool,
+    progress: &Progress,
 ) {
     let frames = matcher.frames;
     let mut keys = Vec::new();
@@ -387,10 +389,12 @@ fn schedule(
         solver,
         TrackSolver::KltRotationBa | TrackSolver::SuperPointLightGlueBa
     );
+    progress.set(Stage::Tracking, 0, frames.len());
     for (b, frame) in frames.iter().enumerate() {
         if cancel() {
             return;
         }
+        progress.set(Stage::Tracking, b, frames.len());
         let Some(frame) = frame else {
             tracker = None;
             observed.clear();
@@ -494,7 +498,9 @@ fn schedule(
         }
     }
     if solver == TrackSolver::DisKeyframeBa {
-        for a in (0..frames.len()).step_by(5) {
+        let total = frames.len().div_ceil(5);
+        for (done, a) in (0..frames.len()).step_by(5).enumerate() {
+            progress.set(Stage::Revisits, done, total);
             for step in [5, 10, 15, 30] {
                 if cancel() {
                     return;
@@ -508,6 +514,7 @@ fn schedule(
         return;
     }
 
+    progress.set(Stage::Revisits, 0, keys.len());
     let prediction = initial(graph, frames.len(), keys[0], 1.0, false);
     let thumbnails: Vec<_> = keys
         .iter()
@@ -517,6 +524,7 @@ fn schedule(
         if cancel() {
             return;
         }
+        progress.set(Stage::Revisits, key_index, keys.len());
         let mut tried = HashSet::new();
         for stride in [5, 15, 30] {
             if let Some(a) = b.checked_sub(stride) {
@@ -671,7 +679,10 @@ fn remove_inconsistent_skips(graph: &mut Graph) {
     graph.links.retain(|edge| edge.h.is_some());
 }
 
-fn fit_path(graph: &mut Graph, count: usize, anchor: usize, cancel: &dyn Fn() -> bool) -> State {
+pub(crate) const OPTIMIZATION_STEPS: usize = ba::MAX_ITERATIONS + 2;
+
+fn fit_path(graph: &mut Graph, count: usize, anchor: usize, cancel: &dyn Fn() -> bool, progress: &Progress) -> State {
+    progress.set(Stage::Optimizing, 0, OPTIMIZATION_STEPS);
     remove_inconsistent_skips(graph);
     let focal = graph.focal();
     graph.fit_rotations(focal, cancel);
@@ -696,15 +707,18 @@ fn fit_path(graph: &mut Graph, count: usize, anchor: usize, cancel: &dyn Fn() ->
         }
     }
     let cutoff = graph.coords.threshold * 0.85;
-    if n_rotation * 100 < n_homography * 95 || mismatches * 3 > tested.max(1) {
+    let report = |iteration| progress.set(Stage::Optimizing, iteration + 1, OPTIMIZATION_STEPS);
+    let (state, iterations) = if n_rotation * 100 < n_homography * 95 || mismatches * 3 > tested.max(1) {
         let mut state = homography;
-        ba::optimize::<8>(&mut state, &graph.links, anchor, cutoff, cancel);
-        state
+        let iterations = ba::optimize::<8>(&mut state, &graph.links, anchor, cutoff, cancel, report);
+        (state, iterations)
     } else {
         let mut state = rotation;
-        ba::optimize::<3>(&mut state, &graph.links, anchor, cutoff, cancel);
-        state
-    }
+        let iterations = ba::optimize::<3>(&mut state, &graph.links, anchor, cutoff, cancel, report);
+        (state, iterations)
+    };
+    progress.set(Stage::Optimizing, iterations + 1, iterations + 2);
+    state
 }
 
 fn output(graph: Graph, state: State, size: (usize, usize)) -> CameraPath {
@@ -803,6 +817,7 @@ pub fn solve_camera_path(
     solver: TrackSolver,
     models: Option<&Path>,
     cancel: &dyn Fn() -> bool,
+    progress: &Progress,
 ) -> Option<CameraPath> {
     if solver == TrackSolver::AffineLk || size.0 == 0 || size.1 == 0 || cancel() {
         return None;
@@ -829,11 +844,11 @@ pub fn solve_camera_path(
         &frames,
         models.filter(|_| solver == TrackSolver::SuperPointLightGlueBa),
     );
-    schedule(&mut graph, &mut matcher, solver, cancel);
+    schedule(&mut graph, &mut matcher, solver, cancel, progress);
     if cancel() {
         return None;
     }
-    let state = fit_path(&mut graph, frames.len(), anchor, cancel);
+    let state = fit_path(&mut graph, frames.len(), anchor, cancel, progress);
     if cancel() {
         return None;
     }
@@ -938,7 +953,7 @@ mod tests {
             let warp = intrinsics(transpose(known[b]) * known[a], focal);
             assert!(graph.add(a, b, matches(warp, true), 0.20));
         }
-        let state = fit_path(&mut graph, known.len(), 0, &|| false);
+        let state = fit_path(&mut graph, known.len(), 0, &|| false, &Progress::default());
         assert!(state.rotational);
         assert!(
             (state.focal - focal).abs() * (SIZE.0 as f64) < 0.05,
@@ -969,7 +984,7 @@ mod tests {
             let pair = Mat3::affine(1.12, 0.01, 0.01, 0.0, 1.12, -0.01);
             assert!(graph.add(i, i + 1, matches(pair, false), 0.20));
         }
-        let state = fit_path(&mut graph, 4, 0, &|| false);
+        let state = fit_path(&mut graph, 4, 0, &|| false, &Progress::default());
         assert!(!state.rotational);
         let h = state.relative(2, 3).unwrap();
         let expected = Mat3::affine(1.12, 0.01, 0.01, 0.0, 1.12, -0.01);
@@ -998,7 +1013,7 @@ mod tests {
         let mut state = initial(&graph, 3, 0, 0.95, true);
         ba::optimize::<3>(&mut state, &graph.links, 0, graph.coords.threshold, &|| {
             false
-        });
+        }, |_| {});
         assert!(
             (state.focal - focal).abs() * (SIZE.0 as f64) < 0.05,
             "{}",

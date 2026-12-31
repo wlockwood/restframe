@@ -9,6 +9,7 @@ use crate::panogif::{
 };
 use crate::params::MotionMode;
 use crate::photometric::TransferFn;
+use crate::progress::Stage;
 use crate::solver::{self, CameraPath, TrackSolver};
 use crate::tracking::TrackModel;
 use std::sync::Arc;
@@ -109,10 +110,12 @@ pub(super) fn render(
             CameraPath::from_affine(poses, size)
         } else {
             let mut frames = Vec::with_capacity(len);
+            scratch.progress.set(Stage::Reading, 0, len);
             for i in 0..len {
                 if cancelled() {
                     return None;
                 }
+                scratch.progress.set(Stage::Reading, i, len);
                 frames.push(source.get_track_frame(i as isize).or_else(|| {
                     source
                         .get_frame(i as isize)
@@ -125,6 +128,7 @@ pub(super) fn render(
                 opts.solver,
                 super::options::models_dir().as_deref(),
                 cancelled,
+                &scratch.progress,
             )?
         };
         scratch.shot = Some(Shot {
@@ -147,6 +151,8 @@ pub(super) fn render(
     };
     if !shot.plate.as_ref().is_some_and(|p| p.0 == plate_key) {
         shot.plate = None;
+        let progress = &scratch.progress;
+        progress.set(Stage::Panorama, 0, hi - lo + 1);
         let build_plan = if opts.mesh {
             ProjectedPlan::with_mesh_padding
         } else {
@@ -173,6 +179,7 @@ pub(super) fn render(
                 if cancelled() {
                     return Err(());
                 }
+                progress.set(Stage::Panorama, n, hi - lo + 1);
                 let Some(pixels) = source.get_frame((n + lo) as isize) else {
                     return Ok(None);
                 };
@@ -189,6 +196,7 @@ pub(super) fn render(
     if cancelled() {
         return None;
     }
+    scratch.progress.enter(Stage::Rendering);
     let plate = &shot.plate.as_ref()?.1;
     let plan = &plate.plan;
     let mut dst = FrameBuffer::new(plan.w as u32, plan.h as u32);

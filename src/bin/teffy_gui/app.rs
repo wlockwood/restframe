@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -6,6 +6,8 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use rayon::prelude::*;
 
 use teffy::engine::export::{start_export, ExportConfig, ExportFormat, ExportHandle, ExportProgress};
@@ -18,29 +20,18 @@ use teffy::params::{DebugView, FallbackFill, MotionMode, TransformMode};
 /// Shortest gap between two audio restarts while scrubbing.
 const AUDIO_SEEK_COALESCE: std::time::Duration = std::time::Duration::from_millis(120);
 
-/// Hard RAM ceiling for the GUI preview cache (1.5 GB).
-const RENDER_CACHE_BUDGET_BYTES: usize = 1_500_000_000;
-
-/// Maximum width or height for GUI preview textures and cached preview images.
-/// Full-resolution exports bypass this completely.
+/// Maximum width or height for a preview texture.
 const MAX_PREVIEW_DIM: usize = 8192;
+const PRERENDER_DIM: usize = 720;
+const PRERENDER_BUDGET: usize = 384 * 1024 * 1024;
 
-type CacheKey = (bool, DebugView, usize);
-
-/// Compact 8-bit RGBA preview image stored in the GUI cache instead of a full
-/// `f32` `FrameBuffer` (4× smaller, and never pins `VideoSequence` frames).
-#[derive(Clone)]
-struct CachedImage {
+struct PreviewImage {
     width: usize,
     height: usize,
-    rgba8: Arc<[u8]>,
+    rgba8: Vec<u8>,
 }
 
-impl CachedImage {
-    fn byte_len(&self) -> usize {
-        self.rgba8.len()
-    }
-
+impl PreviewImage {
     fn from_framebuffer(fb: &FrameBuffer, max_dim: usize) -> Self {
         let src_w = fb.width as usize;
         let src_h = fb.height as usize;
@@ -48,14 +39,14 @@ impl CachedImage {
             return Self {
                 width: 0,
                 height: 0,
-                rgba8: Arc::from([]),
+                rgba8: Vec::new(),
             };
         }
         if src_w <= max_dim && src_h <= max_dim {
             return Self {
                 width: src_w,
                 height: src_h,
-                rgba8: Arc::from(fb.as_rgba8()),
+                rgba8: fb.to_rgba8(),
             };
         }
 
@@ -107,139 +98,146 @@ impl CachedImage {
         Self {
             width: dst_w,
             height: dst_h,
-            rgba8: Arc::from(out),
+            rgba8: out,
         }
     }
 }
 
-#[derive(Clone)]
-struct CachedRenderEntry {
-    output: CachedImage,
-    original: Option<CachedImage>,
+impl PreviewImage {
+    fn encode(&self) -> image::ImageResult<Vec<u8>> {
+        let mut compressed = Vec::new();
+        PngEncoder::new_with_quality(&mut compressed, CompressionType::Fast, FilterType::Adaptive)
+            .write_image(&self.rgba8, self.width as u32, self.height as u32, ExtendedColorType::Rgba8)?;
+        Ok(compressed)
+    }
+
+    fn decode(compressed: &[u8]) -> image::ImageResult<Self> {
+        let image = image::load_from_memory_with_format(compressed, ImageFormat::Png)?.into_rgba8();
+        Ok(Self {
+            width: image.width() as usize,
+            height: image.height() as usize,
+            rgba8: image.into_raw(),
+        })
+    }
+}
+
+struct CompressedPreview {
+    output: Box<[u8]>,
+    original: Option<Box<[u8]>>,
     panogif_stats: Option<PanogifStats>,
-    render_time_ms: f32,
 }
 
-impl CachedRenderEntry {
+impl CompressedPreview {
+    fn encode(frame: RenderSuccess) -> image::ImageResult<Self> {
+        Ok(Self {
+            output: frame.output.encode()?.into_boxed_slice(),
+            original: frame.original.map(|image| image.encode().map(Vec::into_boxed_slice)).transpose()?,
+            panogif_stats: frame.panogif_stats,
+        })
+    }
+
+    fn decode(&self) -> image::ImageResult<RenderSuccess> {
+        let start = Instant::now();
+        Ok(RenderSuccess {
+            output: PreviewImage::decode(&self.output)?,
+            original: self.original.as_deref().map(PreviewImage::decode).transpose()?,
+            panogif_stats: self.panogif_stats,
+            render_time_ms: start.elapsed().as_secs_f32() * 1000.0,
+        })
+    }
+
     fn byte_len(&self) -> usize {
-        self.output.byte_len() + self.original.as_ref().map_or(0, CachedImage::byte_len)
+        self.output.len() + self.original.as_ref().map_or(0, |png| png.len())
     }
 }
 
-/// Byte-budgeted LRU cache for rendered preview frames.
-struct RenderCache {
-    entries: HashMap<CacheKey, CachedRenderEntry>,
-    lru: VecDeque<CacheKey>,
-    total_bytes: usize,
-    budget_bytes: usize,
+#[derive(Default)]
+struct PreviewCache {
+    frames: HashMap<usize, Arc<CompressedPreview>>,
+    bytes: usize,
 }
 
-impl RenderCache {
-    fn new(budget_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
-            total_bytes: 0,
-            budget_bytes: budget_bytes.max(1),
+impl PreviewCache {
+    fn insert(&mut self, index: usize, frame: CompressedPreview, budget: usize) -> bool {
+        let previous = self.frames.get(&index).map_or(0, |frame| frame.byte_len());
+        let bytes = self.bytes - previous + frame.byte_len();
+        if bytes > budget {
+            return false;
         }
-    }
-
-    fn get_and_touch(&mut self, key: &CacheKey) -> Option<&CachedRenderEntry> {
-        if !self.entries.contains_key(key) {
-            return None;
-        }
-        self.touch(*key);
-        self.entries.get(key)
-    }
-
-    fn contains_key(&self, key: &CacheKey) -> bool {
-        self.entries.contains_key(key)
-    }
-
-    fn count_for_view(&self, panogif: bool, debug: DebugView) -> usize {
-        self.entries
-            .keys()
-            .filter(|(pano, view, _)| *pano == panogif && *view == debug)
-            .count()
-    }
-
-    fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
-
-    fn budget_bytes(&self) -> usize {
-        self.budget_bytes
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.lru.clear();
-        self.total_bytes = 0;
-    }
-
-    fn would_exceed_budget(&self, incoming_bytes: usize) -> bool {
-        self.total_bytes.saturating_add(incoming_bytes) > self.budget_bytes && !self.entries.is_empty()
-    }
-
-    fn estimated_entry_bytes(&self, panogif: bool, debug: DebugView) -> usize {
-        self.entries
-            .iter()
-            .find(|((p, d, _), _)| *p == panogif && *d == debug)
-            .map_or(0, |(_, entry)| entry.byte_len())
-    }
-
-    fn touch(&mut self, key: CacheKey) {
-        if let Some(pos) = self.lru.iter().position(|k| *k == key) {
-            self.lru.remove(pos);
-        }
-        self.lru.push_back(key);
-    }
-
-    /// Insert `entry` and evict least-recently-used entries until within budget.
-    /// Returns `true` if any entry from the same `(panogif, debug)` view was evicted.
-    fn insert(
-        &mut self,
-        key: CacheKey,
-        entry: CachedRenderEntry,
-        protected_key: Option<CacheKey>,
-    ) -> bool {
-        if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len());
-            if let Some(pos) = self.lru.iter().position(|k| *k == key) {
-                self.lru.remove(pos);
-            }
-        }
-
-        self.total_bytes = self.total_bytes.saturating_add(entry.byte_len());
-        self.entries.insert(key, entry);
-        self.lru.push_back(key);
-
-        let mut evicted_same_view = false;
-        while self.total_bytes > self.budget_bytes && self.entries.len() > 1 {
-            let candidate_pos = self
-                .lru
-                .iter()
-                .position(|k| *k != key && Some(*k) != protected_key)
-                .or_else(|| self.lru.iter().position(|k| *k != key));
-            let Some(pos) = candidate_pos else {
-                break;
-            };
-            let Some(evict_key) = self.lru.remove(pos) else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&evict_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len());
-                if evict_key.0 == key.0 && evict_key.1 == key.1 {
-                    evicted_same_view = true;
-                }
-            }
-        }
-
-        evicted_same_view
+        self.bytes = bytes;
+        self.frames.insert(index, Arc::new(frame));
+        true
     }
 }
 
 /// Frame rate as an editor writes it: `23.98`, `25`, `59.94`.
+fn time_text(time: std::time::Duration) -> String {
+    let seconds = time.as_secs();
+    match seconds {
+        0 if time.is_zero() => "0s".into(),
+        0 => format!("{:.1}s", time.as_secs_f64()),
+        1..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+fn show_phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
+    egui::CollapsingHeader::new(title)
+        .default_open(true)
+        .show(ui, |ui| {
+            for phase in &run.phases {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(phase.stage.label()).small());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status = if phase.skipped {
+                            "Skipped".into()
+                        } else if phase.complete {
+                            time_text(phase.elapsed)
+                        } else if run.finished {
+                            format!("{} elapsed", time_text(phase.elapsed))
+                        } else {
+                            let eta = phase.remaining.map(time_text).unwrap_or_else(|| "estimating".into());
+                            format!("{} · ETA {eta}", time_text(phase.elapsed))
+                        };
+                        ui.label(egui::RichText::new(status).small().color(theme::INK_MID));
+                    });
+                });
+                if !phase.skipped && phase.total > 0 {
+                    let ratio = phase.done as f32 / phase.total as f32;
+                    ui.add(egui::ProgressBar::new(ratio.clamp(0.0, 1.0))
+                        .desired_height(10.0)
+                        .text(format!("{} / {}", phase.done, phase.total)));
+                } else if phase.active {
+                    ui.spinner();
+                }
+            }
+        });
+}
+
+fn show_phase_progress(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
+    show_phase_rows(ui, title, run);
+    ui.separator();
+    let status = if run.finished {
+        if run.success { "Complete".into() } else { "Stopped".into() }
+    } else {
+        match run.remaining {
+            Some(eta) => format!("ETA {}", time_text(eta)),
+            None => "ETA estimating".into(),
+        }
+    };
+    ui.label(egui::RichText::new(format!("Total {} elapsed · {status}", time_text(run.elapsed))).strong());
+    if let Some(eta) = run.remaining {
+        let fraction = if run.finished {
+            1.0
+        } else {
+            (run.elapsed.as_secs_f64() / (run.elapsed + eta).as_secs_f64().max(0.001)) as f32
+        };
+        ui.add(egui::ProgressBar::new(fraction).desired_height(8.0))
+            .on_hover_text("Estimated fraction of total work time.");
+    }
+}
+
 fn format_fps(fps: f32) -> String {
     if (fps - fps.round()).abs() < 0.001 {
         format!("{:.0}", fps)
@@ -250,6 +248,8 @@ fn format_fps(fps: f32) -> String {
 
 use teffy::engine::options::*;
 use teffy::panogif::{CanvasMode, Diagnostic, LiveCompositeMode};
+use teffy::progress::{PhasePlan, Progress, ProgressSnapshot, Stage};
+use teffy::engine::timing::{megapixel_ratio, preview_compression_plan, render_plan};
 use teffy::solver::TrackSolver;
 
 fn pano_choice<T: Copy + PartialEq>(
@@ -481,8 +481,6 @@ mod theme {
 
     /// Timeline track bands.
     pub const TRACK_EMPTY: Color32 = Color32::from_rgb(30, 34, 41);
-    pub const TRACK_DECODED: Color32 = Color32::from_rgb(44, 62, 82);
-    pub const TRACK_CACHED: Color32 = OK;
     pub const PLAYHEAD: Color32 = Color32::from_rgb(255, 200, 60);
 }
 
@@ -512,29 +510,114 @@ impl ViewMode {
     }
 }
 
-struct RenderRequest {
+#[derive(Clone, Copy, PartialEq)]
+struct RenderTarget {
     frame_idx: usize,
     params: GuiParams,
-    sequence: Arc<MediaSequence>,
-    cancel_token: Arc<AtomicBool>,
-    /// Which loaded media this render belongs to. Bumped every time a sequence
-    /// is opened, so a result computed from the previous one can be recognised
-    /// and dropped instead of being cached under the new one's frame numbers.
     seq_gen: u64,
 }
 
+enum RenderWork {
+    Live,
+    PreRender,
+    ReadPreview(Arc<CompressedPreview>),
+}
+
+struct RenderRequest {
+    target: RenderTarget,
+    work: RenderWork,
+    progress: Arc<Progress>,
+    sequence: Arc<MediaSequence>,
+    cancel_token: Arc<AtomicBool>,
+}
+
 struct RenderSuccess {
-    output: CachedImage,
-    original: Option<CachedImage>,
+    output: PreviewImage,
+    original: Option<PreviewImage>,
     render_time_ms: f32,
     panogif_stats: Option<PanogifStats>,
 }
 
+enum RenderOutput {
+    Live(RenderSuccess),
+    Preview(RenderSuccess),
+    Compressed(CompressedPreview),
+}
+
 struct RenderResponse {
-    frame_idx: usize,
-    params: GuiParams,
-    result: Option<RenderSuccess>,
-    seq_gen: u64,
+    target: RenderTarget,
+    result: Option<RenderOutput>,
+}
+
+fn perform_render(req: &RenderRequest, scratch: &mut PipelineScratch) -> Option<RenderOutput> {
+    let target = req.target;
+    let t0 = Instant::now();
+    if req.cancel_token.load(Ordering::Relaxed) {
+        return None;
+    }
+    if let RenderWork::ReadPreview(preview) = &req.work {
+        req.progress.enter(Stage::Reading);
+        let result = preview.decode().ok().map(RenderOutput::Preview);
+        if result.is_some() {
+            req.progress.advance(Stage::Reading);
+        }
+        return result;
+    }
+    let pre_render = matches!(req.work, RenderWork::PreRender);
+    let progress = &req.progress;
+    progress.enter(Stage::Rendering);
+    let max_dim = if pre_render { PRERENDER_DIM } else { MAX_PREVIEW_DIM };
+    if !target.params.panogif && target.params.temporal_window > 0 {
+        req.sequence.prefetch_around(
+            target.frame_idx,
+            target.params.temporal_window as usize + 2,
+        );
+    }
+    let original = if target.params.panogif {
+        None
+    } else {
+        Some(req.sequence.get_or_load(target.frame_idx)?)
+    };
+    let output = render_frame_cancellable(
+        target.frame_idx,
+        req.sequence.as_ref(),
+        &target.params,
+        scratch,
+        Some(&req.cancel_token),
+    )?;
+    if req.cancel_token.load(Ordering::Relaxed) {
+        return None;
+    }
+    progress.enter(Stage::Rendering);
+    progress.frame_ready();
+    if pre_render {
+        progress.enter(Stage::Compressing);
+    }
+    let output = PreviewImage::from_framebuffer(&output, max_dim);
+    let original = original
+        .map(|frame| PreviewImage::from_framebuffer(&frame, max_dim));
+    let frame = RenderSuccess {
+        output,
+        original,
+        render_time_ms: t0.elapsed().as_secs_f32() * 1000.0,
+        panogif_stats: if target.params.panogif {
+            scratch.panogif_stats()
+        } else {
+            None
+        },
+    };
+    if pre_render {
+        let compressed = CompressedPreview::encode(frame).ok()?;
+        if req.cancel_token.load(Ordering::Relaxed) {
+            return None;
+        }
+        progress.advance(Stage::Rendering);
+        progress.advance(Stage::Compressing);
+        Some(RenderOutput::Compressed(compressed))
+    } else {
+        progress.advance(Stage::Rendering);
+        Some(RenderOutput::Live(frame))
+    }
 }
 
 struct AudioPlayer {
@@ -700,6 +783,13 @@ impl Notice {
     }
 }
 
+struct ExportRun {
+    filename: String,
+    folder: PathBuf,
+    total: usize,
+    timing: Arc<Progress>,
+}
+
 pub struct TeffyGuiApp {
     sequence: Option<Arc<MediaSequence>>,
     current_frame: usize,
@@ -713,7 +803,7 @@ pub struct TeffyGuiApp {
     is_playing: bool,
     playback_fps: f32,
     loop_playback: bool,
-    playback_start_instant: Instant,
+    playback_start_instant: Option<Instant>,
     playback_start_frame: usize,
 
     // Audio Engine
@@ -748,9 +838,8 @@ pub struct TeffyGuiApp {
     // Textures & Rendering
     result_texture: Option<egui::TextureHandle>,
     original_texture: Option<egui::TextureHandle>,
-    /// Tracks which `(seq_gen, panogif, debug, frame_idx)` is currently uploaded
-    /// to the GPU textures so repaints never re-upload unchanged frames.
-    displayed_texture_key: Option<(u64, bool, DebugView, usize)>,
+    displayed_target: Option<RenderTarget>,
+    displayed_preview: bool,
     last_render_time_ms: f32,
     /// Recent measured render times, newest last.
     ///
@@ -761,30 +850,23 @@ pub struct TeffyGuiApp {
     render_time_samples: std::collections::VecDeque<f32>,
     panogif_stats: Option<PanogifStats>,
 
-    // Byte-budgeted 8-bit preview cache in RAM.
-    //
-    // Keyed on the diagnostic view as well as the frame: switching between the
-    // filled result and a debug overlay changes nothing upstream of the final
-    // resolve, so the two must not evict each other.
-    rendered_cache: RenderCache,
-    /// Snapshot of the params the cache was filled under, with `debug`
-    /// normalised out — see [`TeffyGuiApp::cache_scope`].
-    rendered_cache_params: GuiParams,
-    /// Incremented every time media is opened. Renders in flight when that
-    /// happens belong to the old media and must not land in the new cache.
     seq_gen: u64,
-    is_pre_rendering: bool,
-    prerender_budget_reached: bool,
 
     // Worker channels & cancellation
     render_tx: Sender<RenderRequest>,
     render_rx: Receiver<RenderResponse>,
-    is_rendering: bool,
-    rendering_frame: Option<usize>,
+    progress: Option<Arc<Progress>>,
+    pre_render_progress: Option<Arc<Progress>>,
+    active_render: Option<(RenderTarget, bool)>,
+    preview_cache: PreviewCache,
+    preview_cache_params: GuiParams,
+    pre_render_remaining: Option<std::ops::Range<usize>>,
+    pre_render_full: bool,
+    decode_wait: Option<(usize, Instant)>,
     current_cancel_token: Arc<AtomicBool>,
 
     // Export UI state
-    show_export_modal: bool,
+    show_export_panel: bool,
     export_dir: PathBuf,
     export_filename: String,
     export_format: ExportFormat,
@@ -792,16 +874,22 @@ pub struct TeffyGuiApp {
     export_start: usize,
     export_end: usize,
     export_handle: Option<ExportHandle>,
+    export_run: Option<ExportRun>,
     export_progress: Option<ExportProgress>,
 }
 
 impl TeffyGuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::install_style(&cc.egui_ctx);
+        Self::new_with_context(&cc.egui_ctx, cc.storage)
+    }
 
-        let (req_tx, req_rx) = crossbeam_channel::unbounded::<RenderRequest>();
-        let (resp_tx, resp_rx) = crossbeam_channel::unbounded::<RenderResponse>();
+    fn new_with_context(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+        Self::install_style(ctx);
 
+        let (req_tx, req_rx) = crossbeam_channel::bounded::<RenderRequest>(1);
+        let (resp_tx, resp_rx) = crossbeam_channel::bounded::<RenderResponse>(1);
+
+        let worker_ctx = ctx.clone();
         std::thread::spawn(move || {
             teffy::priority::lower_current_thread_priority();
             let mut scratch = PipelineScratch::default();
@@ -810,104 +898,33 @@ impl TeffyGuiApp {
             // file should still start from a clean camera path.
             let mut last_seq_gen = u64::MAX;
             while let Ok(req) = req_rx.recv() {
-                let mut latest_req = req;
-                while let Ok(newer) = req_rx.try_recv() {
-                    latest_req.cancel_token.store(true, Ordering::Relaxed);
-                    let _ = resp_tx.send(RenderResponse {
-                        frame_idx: latest_req.frame_idx,
-                        params: latest_req.params,
-                        result: None,
-                        seq_gen: latest_req.seq_gen,
-                    });
-                    latest_req = newer;
-                }
-
-                if latest_req.cancel_token.load(Ordering::Relaxed) {
-                    let _ = resp_tx.send(RenderResponse {
-                        frame_idx: latest_req.frame_idx,
-                        params: latest_req.params,
-                        result: None,
-                        seq_gen: latest_req.seq_gen,
-                    });
-                    continue;
-                }
-
-                if latest_req.seq_gen != last_seq_gen {
+                let target = req.target;
+                if target.seq_gen != last_seq_gen {
                     // The trajectory, panorama, panogif canvas and exposure links
                     // are all indexed by frame number and belong to the media
                     // that produced them.
                     scratch = PipelineScratch::default();
-                    last_seq_gen = latest_req.seq_gen;
+                    last_seq_gen = target.seq_gen;
                 }
 
-                let t0 = Instant::now();
-                // Panogif builds its canvas from tracked links rather than the
-                // temporal window, so prefetching neighbours wastes decode work
-                // and evicts frames the canvas fold still needs.
-                if !latest_req.params.panogif && latest_req.params.temporal_window > 0 {
-                    latest_req.sequence.prefetch_around(
-                        latest_req.frame_idx,
-                        latest_req.params.temporal_window as usize + 2,
-                    );
+                scratch.progress = Arc::clone(&req.progress);
+                let pre_render = matches!(req.work, RenderWork::PreRender);
+                let result = perform_render(&req, &mut scratch);
+                req.progress.pause();
+                if !pre_render {
+                    req.progress.finish(result.is_some());
                 }
-
-                if latest_req.cancel_token.load(Ordering::Relaxed) {
-                    let _ = resp_tx.send(RenderResponse {
-                        frame_idx: latest_req.frame_idx,
-                        params: latest_req.params,
-                        result: None,
-                        seq_gen: latest_req.seq_gen,
-                    });
-                    continue;
+                if resp_tx.send(RenderResponse { target, result }).is_err() {
+                    break;
                 }
-
-                let mut success = None;
-                if let Some(orig_fb) = latest_req.sequence.get_or_load(latest_req.frame_idx) {
-                    if let Some(out_fb) = render_frame_cancellable(
-                        latest_req.frame_idx,
-                        latest_req.sequence.as_ref(),
-                        &latest_req.params,
-                        &mut scratch,
-                        Some(&latest_req.cancel_token),
-                    ) {
-                        if !latest_req.cancel_token.load(Ordering::Relaxed) {
-                            let panogif_stats = if latest_req.params.panogif {
-                                scratch.panogif_stats()
-                            } else {
-                                None
-                            };
-                            let output = CachedImage::from_framebuffer(&out_fb, MAX_PREVIEW_DIM);
-                            drop(out_fb);
-                            let original = if latest_req.params.panogif {
-                                None
-                            } else {
-                                Some(CachedImage::from_framebuffer(&orig_fb, MAX_PREVIEW_DIM))
-                            };
-                            drop(orig_fb);
-                            let render_time_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                            success = Some(RenderSuccess {
-                                output,
-                                original,
-                                render_time_ms,
-                                panogif_stats,
-                            });
-                        }
-                    }
-                }
-
-                let _ = resp_tx.send(RenderResponse {
-                    frame_idx: latest_req.frame_idx,
-                    params: latest_req.params,
-                    result: success,
-                    seq_gen: latest_req.seq_gen,
-                });
+                worker_ctx.request_repaint();
             }
         });
 
+
         let ffmpeg_available = Self::probe_ffmpeg();
 
-        let saved: Settings = cc
-            .storage
+        let saved: Settings = storage
             .and_then(|s| eframe::get_value::<Settings>(s, "teffy_settings"))
             .unwrap_or(Settings {
                 export_retain_audio: true,
@@ -930,7 +947,7 @@ impl TeffyGuiApp {
             is_playing: false,
             playback_fps: if saved.playback_fps > 0.0 { saved.playback_fps } else { 24.0 },
             loop_playback: saved.loop_playback,
-            playback_start_instant: Instant::now(),
+            playback_start_instant: None,
             playback_start_frame: 0,
             audio_player: {
                 let mut p = AudioPlayer::new();
@@ -953,21 +970,24 @@ impl TeffyGuiApp {
             fit_basis: None,
             result_texture: None,
             original_texture: None,
-            displayed_texture_key: None,
+            displayed_target: None,
+            displayed_preview: false,
             last_render_time_ms: 0.0,
             render_time_samples: std::collections::VecDeque::new(),
             panogif_stats: None,
-            rendered_cache: RenderCache::new(RENDER_CACHE_BUDGET_BYTES),
-            rendered_cache_params: default_params,
             seq_gen: 0,
-            is_pre_rendering: false,
-            prerender_budget_reached: false,
             render_tx: req_tx,
             render_rx: resp_rx,
-            is_rendering: false,
-            rendering_frame: None,
+            progress: None,
+            pre_render_progress: None,
+            active_render: None,
+            preview_cache: PreviewCache::default(),
+            preview_cache_params: default_params,
+            pre_render_remaining: None,
+            pre_render_full: false,
+            decode_wait: None,
             current_cancel_token: Arc::new(AtomicBool::new(false)),
-            show_export_modal: false,
+            show_export_panel: false,
             export_dir: saved.export_dir.unwrap_or_else(|| {
                 std::env::current_dir().unwrap_or_default().join("output")
             }),
@@ -978,6 +998,7 @@ impl TeffyGuiApp {
             // The demo clip is 60 frames; opening anything resets this anyway.
             export_end: 59,
             export_handle: None,
+            export_run: None,
             export_progress: None,
         };
 
@@ -1009,39 +1030,17 @@ impl TeffyGuiApp {
         Some(sum / self.render_time_samples.len() as f32)
     }
 
-    /// "Last frame 410 ms · whole clip about 2m 03s at these settings".
-    ///
-    /// Built from what the engine actually did, so it tracks resolution,
-    /// temporal window and span instead of pretending they don't matter.
-    fn cost_summary(&self, total_frames: usize) -> String {
-        let Some(mean) = self.mean_render_ms() else {
-            return "Render a frame to see timings.".to_string();
-        };
-        if self.params.panogif {
-            return format!("Last render {:.0} ms · {} of {} frames cached",
-                self.render_time_samples.back().copied().unwrap_or(mean), self.cached_count(), total_frames);
-        }
-        let uncached = total_frames.saturating_sub(self.cached_count());
-        let projected_s = mean * uncached as f32 / 1000.0;
-        let projected = if projected_s < 1.0 {
-            format!("{:.0} ms", projected_s * 1000.0)
-        } else if projected_s < 90.0 {
-            format!("{:.1}s", projected_s)
-        } else {
-            let mins = (projected_s / 60.0).floor() as u32;
-            format!("{}m {:02.0}s", mins, projected_s % 60.0)
-        };
-        if uncached == 0 {
-            format!("Last frame {:.0} ms · every frame is cached", mean)
-        } else {
-            format!(
-                "Last frame {:.0} ms · {} remaining frames about {}",
-                mean, uncached, projected
-            )
+    fn cost_summary(&self) -> String {
+        match self.mean_render_ms() {
+            Some(mean) => format!(
+                "Last frame {:.0} ms, average {:.0} ms",
+                self.last_render_time_ms, mean,
+            ),
+            None => "Render a frame to see timings.".to_string(),
         }
     }
 
-    /// Show the image at true source-pixel scale.
+    /// Show the image at preview pixel scale.
     ///
     /// `zoom == 1.0` is the *fit* size, not 1:1, so this button used to be an
     /// exact duplicate of Fit.
@@ -1053,7 +1052,7 @@ impl TeffyGuiApp {
         }
     }
 
-    /// Scale of one source pixel on screen, as a percentage.
+    /// Scale of one preview pixel on screen, as a percentage.
     fn pixel_scale_pct(&self) -> f32 {
         match self.fit_basis {
             Some((fit_w, img_w)) if img_w > 0.0 => fit_w * self.zoom / img_w * 100.0,
@@ -1079,6 +1078,265 @@ impl TeffyGuiApp {
         cmd.status().map(|s| s.success()).unwrap_or(false)
     }
 
+    fn show_export_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        pick_folder: impl FnOnce(&std::path::Path) -> Option<PathBuf>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.heading("Export");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Back to settings").clicked() {
+                    self.show_export_panel = false;
+                }
+            });
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt("export_controls").show(ui, |ui| {
+            if let Some(handle) = &self.export_handle {
+                self.export_status(ui, true);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let cancelling = handle.cancel_flag.load(Ordering::Relaxed);
+                    if ui.add_enabled(!cancelling, egui::Button::new(
+                        if cancelling { "Cancelling…" } else { "Cancel export" },
+                    )).clicked() {
+                        handle.cancel();
+                    }
+                });
+                return;
+            }
+            let finished_ok = self.export_progress.as_ref()
+                .is_some_and(|progress| progress.is_complete && progress.error.is_none());
+            if self.export_progress.is_some() {
+                self.export_status(ui, true);
+                ui.separator();
+            }
+            if let Some(seq) = &self.sequence {
+                if self.params.panogif {
+                    let label = match self.panogif_stats {
+                        Some(stats) => format!(
+                            "Progressive panorama canvas — {} × {} px",
+                            stats.canvas_w, stats.canvas_h
+                        ),
+                        None => "Progressive panorama canvas".to_string(),
+                    };
+                    ui.label(egui::RichText::new(label).color(theme::WARN))
+                        .on_hover_text("Renders in stationary canvas space across the swept scene.");
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Reconstructed video — {} × {} px",
+                            seq.width(),
+                            seq.height()
+                        ))
+                        .color(theme::ACCENT),
+                    )
+                    .on_hover_text("Every frame is exported with its borders filled, at the source resolution.");
+                }
+                ui.separator();
+
+                ui.label("Destination folder");
+                ui.horizontal(|ui| {
+                    if ui.button("Browse…").on_hover_text("Choose a destination folder").clicked() {
+                        if let Some(path) = pick_folder(&self.export_dir) {
+                            self.export_dir = path;
+                        }
+                    }
+                    let folder = self.export_dir.to_string_lossy();
+                    ui.add(egui::Label::new(egui::RichText::new(folder.as_ref()).monospace()).truncate())
+                        .on_hover_text(folder.as_ref());
+                });
+                ui.add_space(6.0);
+                ui.label("Filename");
+                ui.add(egui::TextEdit::singleline(&mut self.export_filename).desired_width(f32::INFINITY))
+                    .on_hover_text("Enter the base filename for the export");
+                ui.horizontal(|ui| {
+                    ui.label("Format");
+                    egui::ComboBox::from_id_salt("export_fmt_combo")
+                        .truncate()
+                        .selected_text(self.export_format.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.export_format, ExportFormat::Gif, ExportFormat::Gif.label())
+                                .on_hover_text("High-quality animated GIF (.gif) with optimized differential palette — ideal for looping Panogif animations");
+                            ui.selectable_value(&mut self.export_format, ExportFormat::Mp4H264, ExportFormat::Mp4H264.label())
+                                .on_hover_text("MP4 container with H.264 video encoding and AAC audio — universally compatible");
+                            ui.selectable_value(&mut self.export_format, ExportFormat::Mp4H265, ExportFormat::Mp4H265.label())
+                                .on_hover_text("MP4 container with H.265/HEVC video encoding and AAC audio — high efficiency and smaller file size");
+                            ui.selectable_value(&mut self.export_format, ExportFormat::MovProRes, ExportFormat::MovProRes.label())
+                                .on_hover_text("QuickTime MOV with Apple ProRes 422 HQ and uncompressed PCM audio — editing/post-production master");
+                            ui.selectable_value(&mut self.export_format, ExportFormat::PngSequence, ExportFormat::PngSequence.label())
+                                .on_hover_text("Lossless 8-bit PNG image sequence (one image file per frame)");
+                            ui.selectable_value(&mut self.export_format, ExportFormat::JpegSequence, ExportFormat::JpegSequence.label())
+                                .on_hover_text("High-quality JPEG image sequence (one image file per frame)");
+                            ui.selectable_value(&mut self.export_format, ExportFormat::TiffSequence, ExportFormat::TiffSequence.label())
+                                .on_hover_text("Uncompressed 8-bit TIFF image sequence (one image file per frame)");
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.export_retain_audio, "🔊 Retain Audio Track")
+                        .on_hover_text("Preserve and multiplex original source audio into exported video file");
+                    if let Some(audio) = seq.audio_info() {
+                        ui.label(format!("({} audio found)", audio.codec.to_uppercase()))
+                            .on_hover_text("Audio track is present in source media and will be muxed into export");
+                    } else {
+                        ui.label("(No audio stream in source)")
+                            .on_hover_text("Source media has no audio stream");
+                    }
+                });
+
+                let last = seq.frame_count().saturating_sub(1);
+                ui.horizontal(|ui| {
+                    ui.label("Frames")
+                        .on_hover_text("Inclusive range to render");
+                    // Clamped against each other. They used to be two
+                    // independent ranges, so start could exceed end.
+                    ui.add(
+                        egui::DragValue::new(&mut self.export_start)
+                            .range(0..=self.export_end.min(last)),
+                    )
+                    .on_hover_text("First frame");
+                    ui.label("to");
+                    ui.add(
+                        egui::DragValue::new(&mut self.export_end)
+                            .range(self.export_start..=last),
+                    )
+                    .on_hover_text("Last frame, included");
+
+                    let count = self.export_end.saturating_sub(self.export_start) + 1;
+                    let secs = count as f32 / self.playback_fps.max(1.0);
+                    ui.label(
+                        egui::RichText::new(format!("{} frames · {:.1}s", count, secs))
+                            .small()
+                            .color(theme::INK_DIM),
+                    );
+                });
+
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    let ready = !self.export_filename.trim().is_empty();
+                    if ui.add_enabled(ready, egui::Button::new("Export"))
+                        .on_disabled_hover_text("Enter an output filename.")
+                        .clicked()
+                    {
+                        let config = ExportConfig {
+                            output_dir: self.export_dir.clone(),
+                            filename: self.export_filename.clone(),
+                            format: self.export_format,
+                            retain_audio: self.export_retain_audio,
+                            start_frame: self.export_start,
+                            end_frame: self.export_end,
+                            params: self.params,
+                        };
+                        let folder = config.output_dir.clone();
+                        let filename = if config.format.is_video() {
+                            format!("{}.{}", config.filename, config.format.extension())
+                        } else {
+                            config.filename.clone()
+                        };
+                        let total = config.end_frame - config.start_frame + 1;
+                        self.export_run = None;
+                        match start_export(Arc::clone(seq), config) {
+                            Ok(handle) => {
+                                self.export_run = Some(ExportRun {
+                                    filename, folder, total, timing: Arc::clone(&handle.timing),
+                                });
+                                self.export_handle = Some(handle);
+                                self.export_progress = None;
+                            }
+                            Err(error) => {
+                                self.export_progress = Some(ExportProgress {
+                                    current: 0, total, fps: 0.0, is_complete: true, error: Some(error),
+                                });
+                            }
+                        }
+                    }
+
+                    if finished_ok
+                        && ui
+                            .button("Show in folder")
+                            .on_hover_text("Open the destination folder")
+                            .clicked()
+                    {
+                        if let Some(job) = &self.export_run {
+                            reveal_in_file_manager(&job.folder);
+                        }
+                    }
+
+                });
+            } else {
+                ui.label("Nothing is open to export.");
+            }
+            ui.add_space(4.0);
+        });
+    }
+
+    fn export_status(&self, ui: &mut egui::Ui, show_phases: bool) {
+        let status = self.export_progress.as_ref();
+        if let Some(error) = status.and_then(|status| status.error.as_deref()) {
+            ui.colored_label(theme::DANGER, error);
+        }
+
+        let Some(job) = &self.export_run else {
+            return;
+        };
+        let Some(run) = job.timing.snapshot() else {
+            return;
+        };
+        let written = status.map_or(0, |status| status.current);
+        let complete = status.is_some_and(|status| status.is_complete && status.error.is_none());
+        let running = self.export_handle.is_some();
+        let cancelling = self.export_handle.as_ref().is_some_and(|handle| handle.cancel_flag.load(Ordering::Relaxed));
+        let active = run.phases.iter().find(|phase| phase.active);
+        ui.horizontal_wrapped(|ui| {
+            let title = if complete {
+                format!("Exported {}", job.filename)
+            } else if cancelling {
+                "Cancelling export".into()
+            } else if running {
+                active.map_or_else(|| "Preparing export".into(), |phase| format!("Export · {}", phase.stage.label()))
+            } else {
+                "Export stopped".into()
+            };
+            ui.label(egui::RichText::new(title).strong());
+            if running {
+                let frames = if let Some(encoded) = self.export_handle.as_ref().and_then(ExportHandle::encoded_frames) {
+                    let rendered = run.phases.iter().find(|phase| phase.stage == Stage::Rendering)
+                        .map_or(written, |phase| phase.done);
+                    format!("{}/{} encoded · {}/{} rendered", encoded.min(job.total), job.total, rendered, job.total)
+                } else {
+                    format!("{written}/{} frames written", job.total)
+                };
+                ui.label(frames);
+            }
+            let remaining = run.remaining.map(time_text).unwrap_or_else(|| "estimating".into());
+            let elapsed = time_text(run.elapsed);
+            let time = if running && !cancelling {
+                format!("{elapsed} elapsed · ETA {remaining}")
+            } else {
+                format!("{elapsed} elapsed")
+            };
+            ui.label(egui::RichText::new(time).monospace());
+        });
+        if running || complete {
+            let fraction = if complete {
+                1.0
+            } else if let Some(eta) = run.remaining {
+                (run.elapsed.as_secs_f64() / (run.elapsed + eta).as_secs_f64().max(0.001)) as f32
+            } else {
+                written as f32 / job.total.max(1) as f32
+            };
+            let fraction = if running { fraction.clamp(0.0, 0.99) } else { fraction };
+            ui.add(egui::ProgressBar::new(fraction).show_percentage())
+                .on_hover_text("Estimated overall export progress, including tracking and finalizing.");
+        }
+        if show_phases {
+            show_phase_rows(ui, "Export phases", &run);
+        }
+    }
+
     fn report(&mut self, notice: Notice) {
         eprintln!("[Teffy] {}", notice.message);
         self.notice = Some(notice);
@@ -1099,9 +1357,8 @@ impl TeffyGuiApp {
             return;
         }
         self.current_frame = frame;
-        self.prerender_budget_reached = false;
-        if self.is_playing {
-            self.playback_start_instant = Instant::now();
+        if self.is_playing && self.playback_start_instant.is_some() {
+            self.playback_start_instant = Some(Instant::now());
             self.playback_start_frame = frame;
             self.queue_audio_seek();
         }
@@ -1152,8 +1409,8 @@ impl TeffyGuiApp {
         visuals.override_text_color = Some(theme::INK);
         visuals.hyperlink_color = theme::ACCENT;
         visuals.selection.bg_fill = theme::ACCENT.gamma_multiply(0.55);
-        visuals.selection.stroke = egui::Stroke::new(1.0, theme::INK);
-        visuals.window_stroke = egui::Stroke::new(1.0, theme::RULE);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, theme::INK);
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, theme::RULE);
         visuals.window_rounding = egui::Rounding::same(8.0);
         visuals.menu_rounding = egui::Rounding::same(6.0);
         visuals.window_shadow = egui::epaint::Shadow {
@@ -1172,10 +1429,10 @@ impl TeffyGuiApp {
         ] {
             widget.rounding = egui::Rounding::same(5.0);
         }
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, theme::RULE);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, theme::RULE);
         visuals.widgets.inactive.bg_fill = theme::SURFACE;
         visuals.widgets.inactive.weak_bg_fill = theme::SURFACE;
-        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6));
+        visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, theme::ACCENT.gamma_multiply(0.6));
 
         style.visuals = visuals;
 
@@ -1197,36 +1454,6 @@ impl TeffyGuiApp {
         ctx.set_style(style);
     }
 
-    /// The params with the diagnostic view normalised out.
-    ///
-    /// Everything upstream of the final resolve is identical between two
-    /// renders that differ only in `debug`, so `debug` belongs in the cache
-    /// *key*, not in the comparison that decides whether to throw the cache
-    /// away. Without this, picking a diagnostic view discards every frame.
-    fn cache_scope(mut params: GuiParams) -> GuiParams {
-        params.debug = DebugView::Off;
-        params.panogif = false;
-        params
-    }
-
-    fn check_param_cache_invalidation(&mut self) {
-        let scope = Self::cache_scope(self.params);
-        if scope != self.rendered_cache_params {
-            self.rendered_cache.clear();
-            self.panogif_stats = None;
-            self.rendered_cache_params = scope;
-            self.displayed_texture_key = None;
-            self.prerender_budget_reached = false;
-        }
-    }
-
-    /// Point `params.debug` at whatever the current view mode needs.
-    ///
-    /// This is the only writer. `debug` used to be set on a throwaway copy of
-    /// the params inside each request builder, which meant `self.params.debug`
-    /// stayed `Off` forever — so the response guard in `update_textures` threw
-    /// every diagnostic render away, and on an already-cached frame nothing was
-    /// even dispatched.
     fn sync_debug_view(&mut self) {
         self.params.debug = if self.params.panogif {
             DebugView::Off
@@ -1235,247 +1462,287 @@ impl TeffyGuiApp {
         };
     }
 
-    /// Frames cached for the view currently on screen.
-    ///
-    /// The map holds every diagnostic view's renders side by side, so a bare
-    /// `len()` would count frames the viewport cannot show.
-    fn cached_count(&self) -> usize {
-        self.rendered_cache
-            .count_for_view(self.params.panogif, self.params.debug)
-    }
-
-    fn cache_key(&self, frame_idx: usize) -> CacheKey {
-        (self.params.panogif, self.params.debug, frame_idx)
-    }
-
-    fn is_frame_cached(&self, frame_idx: usize) -> bool {
-        self.rendered_cache
-            .contains_key(&self.cache_key(frame_idx))
-    }
-
-    fn load_textures_from_cached(
+    fn load_preview_textures(
         &mut self,
         ctx: &egui::Context,
-        output: &CachedImage,
-        original: Option<&CachedImage>,
+        output: &PreviewImage,
+        original: Option<&PreviewImage>,
     ) {
         let out_img =
             egui::ColorImage::from_rgba_unmultiplied([output.width, output.height], &output.rgba8);
-        self.result_texture = Some(ctx.load_texture(
-            "result_preview",
-            out_img,
-            egui::TextureOptions::LINEAR,
-        ));
+        let options = egui::TextureOptions::LINEAR;
+        if let Some(texture) = &mut self.result_texture {
+            texture.set(out_img, options);
+        } else {
+            self.result_texture = Some(ctx.load_texture("result_preview", out_img, options));
+        }
 
-        self.original_texture = original.map(|orig| {
-            let orig_img =
+        if let Some(orig) = original {
+            let image =
                 egui::ColorImage::from_rgba_unmultiplied([orig.width, orig.height], &orig.rgba8);
-            ctx.load_texture("orig_preview", orig_img, egui::TextureOptions::LINEAR)
-        });
+            if let Some(texture) = &mut self.original_texture {
+                texture.set(image, options);
+            } else {
+                self.original_texture = Some(ctx.load_texture("orig_preview", image, options));
+            }
+        } else {
+            self.original_texture = None;
+        }
     }
 
-    /// Reset everything that belongs to the media being replaced.
-    ///
-    /// The textures matter as much as the cache: they are only ever overwritten
-    /// by a *successful* render, so leaving them up means the viewport goes on
-    /// painting the previous clip until the new one manages to render — which
-    /// reads exactly like the new file failed to open.
     fn begin_new_sequence(&mut self) {
         self.seq_gen = self.seq_gen.wrapping_add(1);
-        self.rendered_cache.clear();
+        self.clear_previews();
+        self.progress = None;
         self.result_texture = None;
         self.original_texture = None;
-        self.displayed_texture_key = None;
-        self.prerender_budget_reached = false;
+        self.displayed_target = None;
+        self.displayed_preview = false;
         self.panogif_stats = None;
         self.last_render_time_ms = 0.0;
-        // Any render still running is for the old media now.
-        self.current_cancel_token.store(true, Ordering::SeqCst);
+        self.render_time_samples.clear();
+        self.current_cancel_token.store(true, Ordering::Relaxed);
     }
 
-    /// Throw away the accumulated panorama canvas and rebuild it.
-    ///
-    /// The worker rebuilds its `PipelineScratch` whenever `seq_gen` moves, and
-    /// that scratch *is* the canvas — trajectory links, exposure chain and
-    /// accumulator all live in it. Bumping the generation is therefore the
-    /// re-fold; the cache has to go with it because every cached frame was
-    /// composited against the canvas being discarded.
-    ///
-    /// Textures are deliberately left alone: unlike opening new media there is
-    /// still something valid to look at until the first frame comes back.
+    /// A new generation makes the worker build a fresh path and panorama.
     fn refold_canvas(&mut self) {
+        self.clear_previews();
         self.seq_gen = self.seq_gen.wrapping_add(1);
-        self.rendered_cache.clear();
-        self.displayed_texture_key = None;
-        self.is_pre_rendering = false;
-        self.prerender_budget_reached = false;
-        self.current_cancel_token.store(true, Ordering::SeqCst);
-        self.is_rendering = false;
-        self.rendering_frame = None;
         self.request_render();
     }
 
+    fn render_target(&self) -> RenderTarget {
+        RenderTarget {
+            frame_idx: self.current_frame,
+            params: self.params,
+            seq_gen: self.seq_gen,
+        }
+    }
+
+    fn clear_previews(&mut self) {
+        self.stop_pre_render();
+        self.preview_cache = PreviewCache::default();
+        self.pre_render_progress = None;
+        self.pre_render_full = false;
+    }
+
+    fn stop_pre_render(&mut self) {
+        self.decode_wait = None;
+        if self.pre_render_remaining.take().is_some() {
+            if let Some(progress) = &self.pre_render_progress {
+                progress.finish(false);
+            }
+        }
+        if self.active_render.is_some_and(|(_, pre_render)| pre_render) {
+            self.current_cancel_token.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// An explicit seek or settings change supersedes a render in flight.
     fn request_render(&mut self) {
         self.sync_debug_view();
-        self.check_param_cache_invalidation();
-        if let Some(seq) = &self.sequence {
-            // If already in rendered cache, display immediately without re-rendering!
-            if self.is_frame_cached(self.current_frame) {
-                if !self.is_pre_rendering {
-                    self.is_rendering = false;
-                    self.rendering_frame = None;
-                }
-                return;
+        let target = self.render_target();
+        if self.preview_cache_params != target.params {
+            self.clear_previews();
+            self.preview_cache_params = target.params;
+        }
+        if let Some((active, _)) = self.active_render {
+            if active != target {
+                self.current_cancel_token.store(true, Ordering::Relaxed);
             }
+        }
+        self.start_render();
+    }
 
-            // Signal cancellation to any previous in-flight render
-            self.current_cancel_token.store(true, Ordering::SeqCst);
+    fn start_render(&mut self) {
+        let target = self.render_target();
+        if self.active_render.is_some() || self.displayed_target == Some(target) {
+            return;
+        }
+        let work = self.preview_cache.frames.get(&target.frame_idx)
+            .map_or(RenderWork::Live, |frame| RenderWork::ReadPreview(Arc::clone(frame)));
+        self.send_render(target, work);
+    }
+
+    fn start_next_pre_render(&mut self) {
+        if self.active_render.is_some() {
+            return;
+        }
+        let (Some(sequence), Some(remaining)) = (&self.sequence, &mut self.pre_render_remaining) else {
+            return;
+        };
+        if let MediaSequence::Video(video) = sequence.as_ref() {
+            if let Some((start, last_poll)) = &mut self.decode_wait {
+                let done = video.is_extraction_done();
+                if done || last_poll.elapsed().as_millis() >= 250 {
+                    *last_poll = Instant::now();
+                    if let Some(progress) = &self.pre_render_progress {
+                        progress.set(Stage::Decoding, video.extracted_frame_count().saturating_sub(*start),
+                            video.frame_count().saturating_sub(*start));
+                    }
+                }
+                if !done {
+                    return;
+                }
+                self.decode_wait = None;
+            }
+        }
+        let total = sequence.frame_count();
+        if let Some(frame_idx) = remaining
+            .map(|idx| idx % total)
+            .find(|idx| !self.preview_cache.frames.contains_key(idx))
+        {
+            // Keep this slot pending until the result lands in the cache.
+            // Seeking can interrupt the worker before it finishes compressing.
+            remaining.start -= 1;
+            let mut target = self.render_target();
+            target.frame_idx = frame_idx;
+            self.send_render(target, RenderWork::PreRender);
+        } else {
+            self.pre_render_remaining = None;
+            if let Some(progress) = &self.pre_render_progress {
+                progress.finish(true);
+            }
+        }
+    }
+
+    fn send_render(&mut self, target: RenderTarget, work: RenderWork) {
+        if let Some(sequence) = &self.sequence {
             let cancel_token = Arc::new(AtomicBool::new(false));
-            self.current_cancel_token = Arc::clone(&cancel_token);
-
-            let req = RenderRequest {
-                frame_idx: self.current_frame,
-                params: self.params,
-                sequence: Arc::clone(seq),
-                cancel_token,
-                seq_gen: self.seq_gen,
+            let pre_render = matches!(work, RenderWork::PreRender);
+            let progress = if let Some(batch) = self.pre_render_progress.as_ref().filter(|_| pre_render) {
+                Arc::clone(batch)
+            } else {
+                let plan = if matches!(work, RenderWork::ReadPreview(_)) {
+                    vec![PhasePlan::new(Stage::Reading, 1, 0.005)]
+                } else {
+                    render_plan(&target.params, sequence, target.frame_idx, 1)
+                };
+                Arc::new(Progress::new(plan))
             };
-            self.is_rendering = true;
-            self.rendering_frame = Some(self.current_frame);
-            let _ = self.render_tx.send(req);
+            let request = RenderRequest {
+                target,
+                work,
+                progress: Arc::clone(&progress),
+                sequence: Arc::clone(sequence),
+                cancel_token: Arc::clone(&cancel_token),
+            };
+            if self.render_tx.send(request).is_ok() {
+                self.current_cancel_token = cancel_token;
+                self.active_render = Some((target, pre_render));
+                self.progress = Some(progress);
+            }
         }
     }
 
     fn update_textures(&mut self, ctx: &egui::Context) {
-        self.check_param_cache_invalidation();
-
-        let cur_key = self.cache_key(self.current_frame);
-        let desired_tex_key = (self.seq_gen, cur_key.0, cur_key.1, cur_key.2);
-
-        // Only upload to the GPU when the displayed frame/view actually changed.
-        if self.displayed_texture_key != Some(desired_tex_key) {
-            if let Some(entry) = self.rendered_cache.get_and_touch(&cur_key).cloned() {
-                self.last_render_time_ms = entry.render_time_ms;
-                self.panogif_stats = entry.panogif_stats;
-                self.load_textures_from_cached(ctx, &entry.output, entry.original.as_ref());
-                self.displayed_texture_key = Some(desired_tex_key);
-                if self.rendering_frame == Some(self.current_frame) {
-                    self.is_rendering = false;
-                    self.rendering_frame = None;
+        let Ok(response) = self.render_rx.try_recv() else {
+            return;
+        };
+        let pre_render = self.active_render.take().is_some_and(|(_, pre_render)| pre_render);
+        let desired = self.render_target();
+        let target = response.target;
+        let cancelled = self.current_cancel_token.load(Ordering::Relaxed);
+        if !cancelled && target.seq_gen == desired.seq_gen && target.params == desired.params {
+            let live_render = matches!(&response.result, Some(RenderOutput::Live(_)));
+            match response.result {
+                Some(RenderOutput::Compressed(frame)) => {
+                    if !self.preview_cache.insert(target.frame_idx, frame, PRERENDER_BUDGET) {
+                        self.pre_render_remaining = None;
+                        self.pre_render_full = true;
+                        if let Some(progress) = &self.pre_render_progress {
+                            progress.finish(true);
+                        }
+                    } else if let (Some(progress), Some(sequence)) = (&self.pre_render_progress, &self.sequence) {
+                        let count = self.preview_cache.frames.len();
+                        if count >= 8 {
+                            let mean_bytes = self.preview_cache.bytes / count;
+                            let remaining_bytes = PRERENDER_BUDGET - self.preview_cache.bytes;
+                            let remaining = (remaining_bytes / mean_bytes.max(1)).max(1)
+                                .min(sequence.frame_count().saturating_sub(count));
+                            progress.estimate_preview_count(remaining);
+                        }
+                    }
                 }
+                Some(RenderOutput::Live(success) | RenderOutput::Preview(success)) => {
+                    if live_render {
+                        self.last_render_time_ms = success.render_time_ms;
+                        self.record_render_time(success.render_time_ms);
+                    }
+                    self.panogif_stats = success.panogif_stats;
+                    self.load_preview_textures(ctx, &success.output, success.original.as_ref());
+                    self.displayed_target = Some(target);
+                    self.displayed_preview = !live_render;
+                }
+                None if pre_render => {
+                    self.stop_pre_render();
+                    self.report(Notice::warning(format!("Could not pre-render frame {}.", target.frame_idx)));
+                }
+                None if target == desired => {
+                    self.set_playing(false);
+                    self.report(Notice::warning(format!("Could not render frame {}.", target.frame_idx)));
+                }
+                None => {}
             }
-        } else if self.rendering_frame == Some(self.current_frame)
-            && self.rendered_cache.contains_key(&cur_key)
-        {
-            self.is_rendering = false;
-            self.rendering_frame = None;
         }
-
-        while let Ok(resp) = self.render_rx.try_recv() {
-            self.check_param_cache_invalidation();
-
-            // Clear active rendering tracking if this response corresponds to the in-flight frame
-            if self.rendering_frame == Some(resp.frame_idx) {
-                self.is_rendering = false;
-                self.rendering_frame = None;
-            }
-
-            // Drop anything computed from media that is no longer loaded. Without
-            // this a render still in flight when a new video is opened lands in
-            // the cache under the new video's frame index — and because
-            // `request_render` skips frames already cached, that frame then
-            // never re-renders and the viewport keeps showing the old clip.
-            if resp.seq_gen != self.seq_gen {
-                continue;
-            }
-
-            // Discard responses from cancelled in-flight renders with superseded parameters
-            if resp.params != self.params {
-                continue;
-            }
-
-            if let Some(success) = resp.result {
-                let key = (resp.params.panogif, resp.params.debug, resp.frame_idx);
-                let protected_key = Some(self.cache_key(self.current_frame));
-                let entry = CachedRenderEntry {
-                    output: success.output,
-                    original: success.original,
-                    panogif_stats: success.panogif_stats,
-                    render_time_ms: success.render_time_ms,
-                };
-                let upload_now = resp.frame_idx == self.current_frame;
-                if upload_now {
-                    self.last_render_time_ms = entry.render_time_ms;
-                    self.record_render_time(entry.render_time_ms);
-                    self.panogif_stats = entry.panogif_stats;
-                    self.load_textures_from_cached(ctx, &entry.output, entry.original.as_ref());
-                    self.displayed_texture_key = Some((self.seq_gen, key.0, key.1, key.2));
-                }
-
-                let evicted_same_view = self.rendered_cache.insert(key, entry, protected_key);
-                if self.is_pre_rendering && evicted_same_view {
-                    self.is_pre_rendering = false;
-                    self.prerender_budget_reached = true;
-                    self.report(Notice::warning(
-                        "RAM preview cache reached its 1.5 GB limit — remaining frames will render on demand.",
-                    ));
-                }
-            }
-            ctx.request_repaint();
+        if cancelled || target != desired {
+            self.start_render();
         }
     }
 
     fn update_playback(&mut self) {
-        if self.is_playing {
-            if let Some(seq) = &self.sequence {
-                let total = seq.frame_count();
-                if total == 0 {
-                    self.is_playing = false;
-                    self.audio_player.stop();
-                    return;
-                }
+        if !self.is_playing {
+            return;
+        }
+        let total = self.sequence.as_ref().map_or(0, |seq| seq.frame_count());
+        if total == 0 {
+            self.set_playing(false);
+            return;
+        }
 
-                // Master-clock calculation: target frame is strictly derived from elapsed wall-clock time
-                let elapsed_sec = self.playback_start_instant.elapsed().as_secs_f64();
-                let target_frame = self.playback_start_frame + (elapsed_sec * self.playback_fps as f64).floor() as usize;
-
-                if target_frame >= total {
-                    if self.loop_playback {
-                        self.current_frame = 0;
-                        self.playback_start_frame = 0;
-                        self.playback_start_instant = Instant::now();
-                        self.queue_audio_seek();
-                        // A wrap is a real cut, not a scrub, so it bypasses
-                        // the coalescing window.
-                        self.last_audio_start = Instant::now() - AUDIO_SEEK_COALESCE;
-                        self.request_render();
-                    } else {
-                        self.current_frame = total.saturating_sub(1);
-                        self.set_playing(false);
-                        self.request_render();
-                    }
-                } else if target_frame != self.current_frame {
-                    self.current_frame = target_frame;
-                    self.request_render();
-                }
+        // Let the opening decode and camera solve finish before starting audio.
+        let Some(start) = self.playback_start_instant else {
+            if self.displayed_target == Some(self.render_target()) {
+                self.playback_start_instant = Some(Instant::now());
+                self.playback_start_frame = self.current_frame;
+                self.queue_audio_seek();
+                self.last_audio_start = Instant::now() - AUDIO_SEEK_COALESCE;
+                self.flush_audio_seek();
             }
+            return;
+        };
+
+        let elapsed = start.elapsed().as_secs_f64();
+        let frame = self.playback_start_frame + (elapsed * self.playback_fps as f64).floor() as usize;
+        if frame >= total {
+            if self.loop_playback {
+                self.current_frame = 0;
+                self.playback_start_frame = 0;
+                self.playback_start_instant = Some(Instant::now());
+                self.queue_audio_seek();
+                self.last_audio_start = Instant::now() - AUDIO_SEEK_COALESCE;
+                self.request_render();
+            } else {
+                self.current_frame = total - 1;
+                self.set_playing(false);
+                self.request_render();
+            }
+        } else if frame != self.current_frame {
+            self.current_frame = frame;
+            self.start_render();
         }
     }
 
-    /// Start or stop playback, keeping the master clock and audio together.
     fn set_playing(&mut self, playing: bool) {
         if self.is_playing == playing {
             return;
         }
         self.is_playing = playing;
+        self.playback_start_instant = None;
         if playing {
-            self.playback_start_instant = Instant::now();
-            self.playback_start_frame = self.current_frame;
-            self.queue_audio_seek();
-            // Play begins immediately rather than waiting out the coalesce
-            // window that only exists to throttle repeated scrubbing.
-            self.last_audio_start = Instant::now() - AUDIO_SEEK_COALESCE;
-            self.flush_audio_seek();
+            self.stop_pre_render();
+            self.start_render();
+            self.update_playback();
         } else {
             self.pending_audio_seek = None;
             self.audio_player.stop();
@@ -1497,9 +1764,6 @@ impl TeffyGuiApp {
         self.fit_basis = None;
         self.set_playing(false);
         self.begin_new_sequence();
-        self.is_pre_rendering = false;
-        self.is_rendering = false;
-        self.rendering_frame = None;
         self.notice = None;
         self.request_render();
     }
@@ -1597,34 +1861,6 @@ impl TeffyGuiApp {
         }
     }
 
-    /// Dim overlay and prompt while files are held over the window.
-    fn paint_drop_hint(&self, ctx: &egui::Context) {
-        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if !hovering {
-            return;
-        }
-        let screen = ctx.screen_rect();
-        let painter = ctx.layer_painter(egui::LayerId::new(
-            egui::Order::Foreground,
-            egui::Id::new("drop_hint"),
-        ));
-        painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(170));
-        painter.text(
-            screen.center(),
-            egui::Align2::CENTER_CENTER,
-            "Drop to open",
-            egui::FontId::proportional(26.0),
-            theme::INK,
-        );
-        painter.text(
-            screen.center() + egui::vec2(0.0, 30.0),
-            egui::Align2::CENTER_CENTER,
-            "A video file, or a folder of numbered images",
-            egui::FontId::proportional(13.0),
-            theme::INK_DIM,
-        );
-    }
-
     /// Compare and diagnose selectors, floating over the top-left of the image.
     ///
     /// Split into two labelled clusters because they answer different
@@ -1705,7 +1941,7 @@ impl TeffyGuiApp {
 
         egui::Frame::none()
             .fill(tint.gamma_multiply(0.16))
-            .stroke(egui::Stroke::new(1.0, tint.gamma_multiply(0.5)))
+            .stroke(egui::Stroke::new(1.0_f32, tint.gamma_multiply(0.5)))
             .rounding(egui::Rounding::same(5.0))
             .inner_margin(egui::Margin::symmetric(10.0, 7.0))
             .show(ui, |ui| {
@@ -1752,6 +1988,37 @@ struct Settings {
     muted: bool,
 }
 
+fn paint_drop_hint(ctx: &egui::Context) {
+    if ctx.input(|input| input.raw.hovered_files.is_empty()) {
+        return;
+    }
+
+    let screen = ctx.screen_rect();
+    let card = egui::Rect::from_center_size(
+        screen.center(),
+        egui::vec2(screen.width().min(340.0), 68.0),
+    );
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("drop_hint"),
+    ));
+    painter.rect_filled(card, 8.0, theme::SURFACE);
+    painter.text(
+        card.center() - egui::vec2(0.0, 10.0),
+        egui::Align2::CENTER_CENTER,
+        "Drop to open",
+        egui::FontId::proportional(20.0),
+        theme::INK,
+    );
+    painter.text(
+        card.center() + egui::vec2(0.0, 14.0),
+        egui::Align2::CENTER_CENTER,
+        "A video file or a folder of numbered images",
+        egui::FontId::proportional(13.0),
+        theme::INK_DIM,
+    );
+}
+
 impl eframe::App for TeffyGuiApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let settings = Settings {
@@ -1766,7 +2033,22 @@ impl eframe::App for TeffyGuiApp {
         eframe::set_value(storage, "teffy_settings", &settings);
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.update_editor(ctx, |directory| {
+            rfd::FileDialog::new()
+                .set_parent(frame)
+                .set_directory(directory)
+                .pick_folder()
+        });
+    }
+}
+
+impl TeffyGuiApp {
+    fn update_editor(
+        &mut self,
+        ctx: &egui::Context,
+        pick_folder: impl FnOnce(&std::path::Path) -> Option<PathBuf>,
+    ) {
         self.handle_dropped_files(ctx);
 
         // Keep the title on the open clip, so the taskbar entry is
@@ -1840,8 +2122,8 @@ impl eframe::App for TeffyGuiApp {
             });
 
             if dismiss {
-                if self.show_export_modal {
-                    self.show_export_modal = false;
+                if self.show_export_panel {
+                    self.show_export_panel = false;
                 } else {
                     self.notice = None;
                 }
@@ -1869,81 +2151,41 @@ impl eframe::App for TeffyGuiApp {
             if one_to_one {
                 self.zoom_one_to_one();
             }
-            if open_export && self.export_handle.is_none() {
-                self.export_progress = None;
-                self.show_export_modal = true;
+            if open_export {
+                self.show_export_panel = true;
             }
         }
 
-        self.update_textures(ctx);
         self.update_playback();
-
-        // Background pre-rendering processor: caches frames into RAM within the byte budget
-        if self.is_pre_rendering && !self.is_rendering {
-            self.sync_debug_view();
-            self.check_param_cache_invalidation();
-            let debug = self.params.debug;
-            let panogif = self.params.panogif;
-            let est = self.rendered_cache.estimated_entry_bytes(panogif, debug);
-            if est > 0 && self.rendered_cache.would_exceed_budget(est) {
-                self.is_pre_rendering = false;
-                self.prerender_budget_reached = true;
-                self.rendering_frame = None;
-                self.report(Notice::warning(
-                    "RAM preview cache reached its 1.5 GB limit — remaining frames will render on demand.",
-                ));
-            } else if let Some(seq) = &self.sequence {
-                let total = seq.frame_count();
-                let mut next_to_cache: Option<usize> = None;
-                for i in 0..total {
-                    let idx = (self.current_frame + i) % total;
-                    if !self.rendered_cache.contains_key(&(panogif, debug, idx)) {
-                        next_to_cache = Some(idx);
-                        break;
-                    }
-                }
-
-                if let Some(frame_idx) = next_to_cache {
-                    let cancel_token = Arc::new(AtomicBool::new(false));
-                    self.current_cancel_token = Arc::clone(&cancel_token);
-
-                    let req = RenderRequest {
-                        frame_idx,
-                        params: self.params,
-                        sequence: Arc::clone(seq),
-                        cancel_token,
-                        seq_gen: self.seq_gen,
-                    };
-                    self.is_rendering = true;
-                    self.rendering_frame = Some(frame_idx);
-                    let _ = self.render_tx.send(req);
-                } else {
-                    self.is_pre_rendering = false;
-                    self.rendering_frame = None;
-                }
-            }
-        }
-
-        if self.is_playing || self.is_rendering || self.is_pre_rendering {
-            ctx.request_repaint();
-        }
-
-        if let Some(seq) = &self.sequence {
-            if let Some((_, _, is_done)) = seq.extraction_status() {
-                if !is_done {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                }
-            }
-        }
+        self.update_textures(ctx);
+        self.start_next_pre_render();
 
         if let Some(handle) = &self.export_handle {
-            while let Ok(progress) = handle.progress_rx.try_recv() {
-                if progress.is_complete || progress.error.is_some() {
-                    self.export_progress = Some(progress);
-                    self.export_handle = None;
-                    break;
-                } else {
-                    self.export_progress = Some(progress);
+            loop {
+                match handle.progress_rx.try_recv() {
+                    Ok(progress) => {
+                        let finished = progress.is_complete || progress.error.is_some();
+                        if finished {
+                            handle.timing.finish(progress.error.is_none());
+                        }
+                        self.export_progress = Some(progress);
+                        if finished {
+                            self.export_handle = None;
+                            break;
+                        }
+                    }
+                    Err(crossbeam_channel::TryRecvError::Empty) => break,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        handle.timing.finish(false);
+                        let total = self.export_run.as_ref().map_or(0, |job| job.total);
+                        let current = self.export_progress.as_ref().map_or(0, |progress| progress.current);
+                        self.export_progress = Some(ExportProgress {
+                            current, total, fps: 0.0, is_complete: true,
+                            error: Some("The export worker stopped before finishing.".into()),
+                        });
+                        self.export_handle = None;
+                        break;
+                    }
                 }
             }
         }
@@ -1969,46 +2211,16 @@ impl eframe::App for TeffyGuiApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(seq) = &self.sequence {
-                        let total = seq.frame_count();
                         let audio_tag = if let Some(audio) = seq.audio_info() {
                             format!(" • 🔊 {} ({}Hz, {}ch)", audio.codec.to_uppercase(), audio.sample_rate, audio.channels)
                         } else {
                             "".to_string()
                         };
 
-                        // One meter, not two side by side. Decoding always
-                        // finishes first, so it takes the slot while it runs;
-                        // the cache meter takes over afterwards, and neither
-                        // appears once there is nothing left to report.
-                        let decoding = seq
-                            .extraction_status()
-                            .filter(|(_, _, done)| !done)
-                            .map(|(extracted, total_v, _)| {
-                                (extracted as f32 / total_v.max(1) as f32, format!("Decoding {}/{}", extracted, total_v))
-                            });
-                        let cached_renders = self.cached_count();
-                        let caching = self.is_pre_rendering.then(|| {
-                            (
-                                cached_renders as f32 / total.max(1) as f32,
-                                format!("Rendering {}/{}", cached_renders, total),
-                            )
-                        });
-
-                        if let Some((pct, text)) = decoding.or(caching) {
-                            ui.spinner();
-                            ui.add(
-                                egui::ProgressBar::new(pct)
-                                    .text(text)
-                                    .desired_width(160.0),
-                            )
-                            .on_hover_text(
-                                "Frames are being prepared in the background. Scrubbing and playback stay responsive.",
-                            );
-                        } else if total > 0 && cached_renders == total {
-                            ui.label(egui::RichText::new("✓ all frames cached").small().color(theme::OK))
-                                .on_hover_text("Every frame is rendered and held in RAM, so playback is instant.");
+                        if matches!(seq.as_ref(), MediaSequence::Video(video) if !video.is_extraction_done()) {
+                            ui.label(egui::RichText::new("Decoding source").small().color(theme::WARN));
+                            ctx.request_repaint_after(std::time::Duration::from_millis(200));
                         }
-
                         ui.label(format!(
                             "{} • {}x{} @ {:.2}fps{}",
                             seq.name(),
@@ -2068,38 +2280,39 @@ impl eframe::App for TeffyGuiApp {
                     .on_hover_text(if self.params.panogif {
                         "Export the full progressive panorama canvas animation to GIF or video"
                     } else {
-                        "Open the batch export dialog to render the reconstructed sequence to video or image files"
+                        "Open export settings to render the reconstructed sequence to video or image files"
                     })
                     .clicked()
                 {
-                    if self.export_handle.is_none() {
-                        self.export_progress = None;
-                    }
-                    self.show_export_modal = true;
+                    self.show_export_panel = true;
                 }
             });
             ui.add_space(2.0);
         });
 
+        if !self.show_export_panel && (self.export_handle.is_some() || self.export_progress.is_some()) {
+            egui::TopBottomPanel::top("export_status").show(ctx, |ui| {
+                self.export_status(ui, false);
+                ui.horizontal(|ui| {
+                    if ui.button("Export details").clicked() {
+                        self.show_export_panel = true;
+                    }
+                    if self.export_handle.is_none() && ui.button("Dismiss").clicked() {
+                        self.export_progress = None;
+                        self.export_run = None;
+                    }
+                });
+            });
+        }
+
         // Bottom Timeline & Playback Panel
         egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
             ui.add_space(6.0);
-            let seq_info = self.sequence.as_ref().map(|s| (s.frame_count(), s.audio_info().map(|a| a.codec.clone()), s.extraction_status()));
-            if let Some((total, audio_codec, ext_status)) = seq_info {
+            let seq_info = self.sequence.as_ref().map(|s| {
+                (s.frame_count(), s.audio_info().map(|a| a.codec.clone()))
+            });
+            if let Some((total, audio_codec)) = seq_info {
                 let max_frame = total.saturating_sub(1);
-
-                if let Some((extracted, total_v, is_done)) = ext_status {
-                    if !is_done {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            let pct = extracted as f32 / total_v.max(1) as f32;
-                            ui.label(egui::RichText::new(format!("Background video decoding: {} / {} frames ready ({:.0}%) — you can scrub/play available frames immediately", extracted, total_v, pct * 100.0)).color(theme::WARN))
-                                .on_hover_text("FFmpeg is decoding video frames in the background. Playback and scrubbing are fully responsive for decoded frames.");
-                        });
-                        ui.add_space(2.0);
-                    }
-                }
-
                 let compact = ui.available_width() < 1120.0;
                 ui.horizontal_wrapped(|ui| {
                     if compact {
@@ -2221,69 +2434,75 @@ impl eframe::App for TeffyGuiApp {
                     ui.monospace(format!("{} / {}", self.current_frame, max_frame))
                         .on_hover_text("Playhead frame and last frame of the sequence");
 
-                    // Render status lives in the viewport HUD only. It used to
-                    // be reported here, in the top bar, and in the HUD at once
-                    // — three readouts of one fact, in near-identical wording
-                    // and two different shades of the same amber.
-
                     ui.separator();
-                    // Pre-render Button
-                    let cached_renders = self.cached_count();
-                    let cache_mb = self.rendered_cache.total_bytes() as f64 / (1024.0 * 1024.0);
-                    let budget_mb = self.rendered_cache.budget_bytes() as f64 / (1024.0 * 1024.0);
-                    if self.is_pre_rendering {
-                        if ui
-                            .button("⏹ Stop Cache")
-                            .on_hover_text(format!(
-                                "Stop background timeline pre-rendering ({:.0} / {:.0} MB used)",
-                                cache_mb, budget_mb
-                            ))
+                    let cached = self.preview_cache.frames.len();
+                    let used_mib = self.preview_cache.bytes as f64 / (1024.0 * 1024.0);
+                    let budget_mib = PRERENDER_BUDGET / (1024 * 1024);
+                    if self.pre_render_remaining.is_some() {
+                        if ui.button("Stop Pre-render")
+                            .on_hover_text("Stop preparing previews and keep the frames already in RAM.")
                             .clicked()
                         {
-                            self.is_pre_rendering = false;
-                            if self.rendering_frame != Some(self.current_frame) {
-                                self.current_cancel_token.store(true, Ordering::SeqCst);
-                                self.is_rendering = false;
-                                self.rendering_frame = None;
-                            }
-                        }
-                    } else if cached_renders < total {
-                        let label = if self.prerender_budget_reached {
-                            "Pre-render"
-                        } else {
-                            "Pre-render All"
-                        };
-                        let tip = if self.prerender_budget_reached {
-                            format!(
-                                "RAM preview cache is full ({:.0} / {:.0} MB). Click to cache forward from the playhead.",
-                                cache_mb, budget_mb
-                            )
-                        } else {
-                            format!(
-                                "Pre-render frames into the RAM preview cache (up to {:.0} MB; {:.0} MB used).",
-                                budget_mb, cache_mb
-                            )
-                        };
-                        if ui.button(label).on_hover_text(tip).clicked() {
-                            self.prerender_budget_reached = false;
-                            self.is_pre_rendering = true;
+                            self.stop_pre_render();
                         }
                     } else {
-                        ui.label(egui::RichText::new("All frames cached").color(theme::OK))
-                            .on_hover_text(format!(
-                                "All frames rendered in cache ({:.0} / {:.0} MB)",
-                                cache_mb, budget_mb
-                            ));
+                        let enabled = !self.is_playing && cached < total && !self.pre_render_full;
+                        let tip = if self.is_playing {
+                            "Pause playback to pre-render previews."
+                        } else if self.pre_render_full {
+                            "Clear previews, then pre-render from the playhead to prepare a different range."
+                        } else if cached == total {
+                            "Every frame has a pre-rendered preview."
+                        } else {
+                            "Prepare compressed previews from the playhead at up to 720 pixels on the longest edge."
+                        };
+                        if ui.add_enabled(enabled, egui::Button::new("Pre-render"))
+                            .on_hover_text(tip)
+                            .on_disabled_hover_text(tip)
+                            .clicked()
+                        {
+                            if let Some(sequence) = &self.sequence {
+                                let frames = total - cached;
+                                let mut plan = render_plan(&self.params, sequence, self.current_frame, frames);
+                                if let Some((decoded, total, false)) = sequence.extraction_status() {
+                                    let remaining = total.saturating_sub(decoded);
+                                    let pixels = megapixel_ratio(sequence);
+                                    plan.insert(0, PhasePlan::new(Stage::Decoding, remaining, 0.006 * pixels));
+                                    self.decode_wait = Some((decoded, Instant::now()));
+                                }
+                                plan.push(preview_compression_plan(&self.params, frames));
+                                let progress = Arc::new(Progress::new(plan));
+                                if self.decode_wait.is_some() {
+                                    progress.enter(Stage::Decoding);
+                                }
+                                self.pre_render_progress = Some(progress);
+                                let start = self.current_frame;
+                                self.pre_render_remaining = Some(start..start + total);
+                                self.start_next_pre_render();
+                            }
+                        }
+                    }
+                    if cached > 0 {
+                        ui.label(format!("{cached}/{total} previews, {used_mib:.0}/{budget_mib} MiB"))
+                            .on_hover_text(if self.pre_render_full {
+                                "Preview memory limit reached."
+                            } else {
+                                "RAM used by compressed previews."
+                            });
+                        if ui.button("Clear Previews").clicked() {
+                            self.clear_previews();
+                            if self.displayed_preview {
+                                self.displayed_target = None;
+                                self.start_render();
+                            }
+                        }
+                    } else if self.pre_render_remaining.is_some() && self.active_render.is_none() {
+                        ui.label("Waiting for source frames");
                     }
                 });
 
                 ui.add_space(3.0);
 
-                // --- Visual Render Cache Track & Interactive Scrubber Bar ---
-                // One track, not two. There used to be an 8px cache strip and,
-                // two pixels below it, a plain slider scrubbing the same
-                // playhead — two controls doing one job, the taller of them
-                // still only 8px of drag target.
                 let track_height = 26.0;
                 let (track_rect, track_response) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), track_height),
@@ -2291,7 +2510,7 @@ impl eframe::App for TeffyGuiApp {
                 );
                 let track_response = track_response
                     .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
-                    .on_hover_text("Click or drag to scrub. The bar below the track shows how much is decoded and how much is rendered into RAM.");
+                    .on_hover_text("Click or drag to scrub. Green marks indicate pre-rendered frames.");
 
                 // `interact_pointer_pos` keeps the drag alive past the ends of
                 // the track; `hover_pos` used to abandon it.
@@ -2310,46 +2529,13 @@ impl eframe::App for TeffyGuiApp {
                 painter.rect_filled(bar, 2.0, theme::TRACK_EMPTY);
 
                 if total > 0 {
-                    if let Some((extracted, total_v, _)) = ext_status {
-                        if total_v > 0 {
-                            let dec_w = bar.width() * (extracted as f32 / total_v as f32).clamp(0.0, 1.0);
-                            painter.rect_filled(
-                                egui::Rect::from_min_size(bar.left_top(), egui::vec2(dec_w, bar.height())),
-                                2.0,
-                                theme::TRACK_DECODED,
-                            );
-                        }
-                    }
-
-                    // Cached frames, coalesced into runs so a full cache is one
-                    // rectangle rather than several hundred.
-                    let step_w = bar.width() / total as f32;
-                    let mut span_start: Option<usize> = None;
-                    let paint_span = |start: usize, end: usize| {
-                        let x1 = bar.left() + start as f32 * step_w;
-                        let x2 = bar.left() + end as f32 * step_w;
-                        painter.rect_filled(
-                            egui::Rect::from_min_max(
-                                egui::pos2(x1, bar.top()),
-                                egui::pos2(x2.max(x1 + 1.0), bar.bottom()),
-                            ),
-                            1.5,
-                            theme::TRACK_CACHED,
+                    let step_width = bar.width() / total as f32;
+                    for &index in self.preview_cache.frames.keys() {
+                        let mark = egui::Rect::from_min_size(
+                            bar.left_top() + egui::vec2(index as f32 * step_width, 0.0),
+                            egui::vec2(step_width.max(1.0), bar.height()),
                         );
-                    };
-                    for i in 0..total {
-                        let is_cached = self.rendered_cache.contains_key(&self.cache_key(i));
-                        match (is_cached, span_start) {
-                            (true, None) => span_start = Some(i),
-                            (false, Some(start)) => {
-                                paint_span(start, i);
-                                span_start = None;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(start) = span_start {
-                        paint_span(start, total);
+                        painter.rect_filled(mark.intersect(bar), 0.0, theme::OK);
                     }
 
                     // Second ticks, so the track reads as time and not just as
@@ -2368,7 +2554,7 @@ impl eframe::App for TeffyGuiApp {
                             let x = track_rect.left() + (t / secs_total) * track_rect.width();
                             painter.line_segment(
                                 [egui::pos2(x, track_rect.top() + 2.0), egui::pos2(x, track_rect.top() + 7.0)],
-                                egui::Stroke::new(1.0, theme::RULE),
+                                egui::Stroke::new(1.0_f32, theme::RULE),
                             );
                             t += tick_step;
                         }
@@ -2379,7 +2565,7 @@ impl eframe::App for TeffyGuiApp {
                         + (self.current_frame as f32 / max_frame.max(1) as f32) * track_rect.width();
                     painter.line_segment(
                         [egui::pos2(cur_x, track_rect.top()), egui::pos2(cur_x, track_rect.bottom())],
-                        egui::Stroke::new(1.5, theme::PLAYHEAD),
+                        egui::Stroke::new(1.5_f32, theme::PLAYHEAD),
                     );
                     let handle = egui::Rect::from_center_size(
                         egui::pos2(cur_x, track_rect.top() + 7.0),
@@ -2389,30 +2575,9 @@ impl eframe::App for TeffyGuiApp {
                         handle,
                         2.0,
                         theme::PLAYHEAD,
-                        egui::Stroke::new(1.0, theme::GROUND),
+                        egui::Stroke::new(1.0_f32, theme::GROUND),
                     );
                 }
-
-                // The bands carry meaning that was previously only reachable by
-                // hovering the track you had already stopped looking at.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    for (i, (color, text)) in [
-                        (theme::TRACK_DECODED, "decoded"),
-                        (theme::TRACK_CACHED, "rendered"),
-                        (theme::PLAYHEAD, "playhead"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if i > 0 {
-                            ui.add_space(6.0);
-                        }
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, 2.0, color);
-                        ui.label(egui::RichText::new(text).small().color(theme::INK_DIM));
-                    }
-                });
             }
             ui.add_space(4.0);
         });
@@ -2425,9 +2590,26 @@ impl eframe::App for TeffyGuiApp {
             .max_width(560.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                let cost_line = self.cost_summary(
-                    self.sequence.as_ref().map_or(1, |s| s.frame_count()).max(1),
-                );
+                if self.show_export_panel {
+                    self.show_export_controls(ui, pick_folder);
+                    return;
+                }
+                let timing = self.pre_render_progress.as_ref().or(self.progress.as_ref())
+                    .and_then(|progress| progress.snapshot());
+                if let Some(run) = timing.filter(|run| self.pre_render_progress.is_some()
+                    || (run.phases.len() > 1 && run.elapsed.as_millis() >= 250))
+                {
+                    let title = if self.pre_render_full {
+                        "Pre-render · memory limit reached"
+                    } else if self.pre_render_progress.is_some() {
+                        "Pre-render progress"
+                    } else {
+                        "Preview progress"
+                    };
+                    show_phase_progress(ui, title, &run);
+                    ui.add_space(8.0);
+                }
+                let cost_line = self.cost_summary();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let mut changed = false;
                     let mut refold_requested = false;
@@ -2508,14 +2690,13 @@ impl eframe::App for TeffyGuiApp {
                             }
                             if ui
                                 .button("Export…")
-                                .on_hover_text("Open the export dialog, preset to animated GIF")
+                                .on_hover_text("Open export settings, preset to animated GIF")
                                 .clicked()
                             {
                                 // The tooltip used to promise canvas presets and
                                 // set none.
                                 self.export_format = ExportFormat::Gif;
-                                self.export_progress = None;
-                                self.show_export_modal = true;
+                                self.show_export_panel = true;
                             }
                         });
                     } else {
@@ -3023,7 +3204,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
 
                             painter.line_segment(
                                 [egui::pos2(wipe_x, img_rect.top()), egui::pos2(wipe_x, img_rect.bottom())],
-                                egui::Stroke::new(2.0, theme::PLAYHEAD),
+                                egui::Stroke::new(2.0_f32, theme::PLAYHEAD),
                             );
 
                             // A visible grip, so the divider reads as draggable
@@ -3036,7 +3217,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                                 grip,
                                 3.0,
                                 theme::PLAYHEAD,
-                                egui::Stroke::new(1.0, theme::GROUND),
+                                egui::Stroke::new(1.0_f32, theme::GROUND),
                             );
                             for dy in [-5.0, 0.0, 5.0] {
                                 painter.line_segment(
@@ -3044,7 +3225,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                                         egui::pos2(grip.left() + 3.0, grip.center().y + dy),
                                         egui::pos2(grip.right() - 3.0, grip.center().y + dy),
                                     ],
-                                    egui::Stroke::new(1.0, theme::GROUND),
+                                    egui::Stroke::new(1.0_f32, theme::GROUND),
                                 );
                             }
 
@@ -3066,16 +3247,14 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                 // Was a single line of grey text that also stood in for a
                 // failed open. Say what is happening and to what.
                 let (headline, detail) = match &self.sequence {
-                    Some(seq) => match seq.extraction_status() {
-                        Some((done, total, false)) => (
-                            format!("Decoding {}", seq.name()),
-                            format!("{} of {} frames ready", done, total),
-                        ),
-                        _ => (
-                            format!("Rendering {}", seq.name()),
-                            format!("frame {}", self.current_frame),
-                        ),
-                    },
+                    Some(seq) => (
+                        if self.active_render.is_some() {
+                            format!("Rendering {}", seq.name())
+                        } else {
+                            format!("No preview for {}", seq.name())
+                        },
+                        format!("Frame {}", self.current_frame),
+                    ),
                     None => (
                         "No footage open".to_string(),
                         "Drop a video or a folder of images anywhere in this window".to_string(),
@@ -3114,7 +3293,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                     }
                     if ui
                         .add_enabled(self.fit_basis.is_some(), egui::Button::new("1:1"))
-                        .on_hover_text("Show the image at true source-pixel scale  (Ctrl+1)")
+                        .on_hover_text("Show the image at preview pixel scale  (Ctrl+1)")
                         .clicked()
                     {
                         self.zoom_one_to_one();
@@ -3124,316 +3303,21 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
                             .monospace()
                             .color(theme::INK_MID),
                     )
-                    .on_hover_text("Scale of one source pixel on screen. Scroll to zoom toward the cursor; drag to pan.");
+                    .on_hover_text("Scale of one preview pixel on screen. Scroll to zoom toward the cursor; drag to pan.");
                 });
             });
 
-            // Viewport Render HUD Status Badge (Top-Right of viewport)
-            let hud_rect = egui::Rect::from_min_size(
-                rect.right_top() + egui::vec2(-260.0, 10.0),
-                egui::vec2(250.0, 30.0),
-            );
-            let painter = ui.painter_at(hud_rect);
-            painter.rect_filled(hud_rect, 6.0, egui::Color32::from_black_alpha(190));
-
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    if self.is_pre_rendering {
-                        ui.spinner();
-                        let cached_n = self.cached_count();
-                        let total_n = self.sequence.as_ref().map_or(1, |s| s.frame_count());
-                        let active_f = self.rendering_frame.unwrap_or(self.current_frame);
-                        ui.label(
-                            egui::RichText::new(format!("Caching Frame #{} ({}/{})", active_f, cached_n, total_n))
-                                .color(theme::ACCENT)
-                                .strong()
-                                .small(),
-                        )
-                        .on_hover_text("Background worker is pre-rendering timeline frames into RAM cache for real-time playback");
-                    } else if self.is_rendering {
-                        ui.spinner();
-                        let active_f = self.rendering_frame.unwrap_or(self.current_frame);
-                        ui.label(
-                            egui::RichText::new(format!("Rendering Frame #{}...", active_f))
-                                .color(theme::WARN)
-                                .strong()
-                                .small(),
-                        )
-                        .on_hover_text("Reconstructing current frame on worker thread");
-                    } else if self.result_texture.is_some() {
-                        ui.label(
-                            egui::RichText::new(format!("Render complete ({:.1} ms)", self.last_render_time_ms))
-                                .color(theme::OK)
-                                .strong()
-                                .small(),
-                        )
-                        .on_hover_text("Frame reconstruction complete and displayed in viewport");
-                    } else {
-                        ui.label(
-                            egui::RichText::new("Awaiting Frame")
-                                .color(theme::INK_DIM)
-                                .small(),
-                        )
-                        .on_hover_text("Waiting for media sequence to load or frame to render");
-                    }
-                });
-            });
         });
 
-        // Batch Export Modal Dialog
-        if self.show_export_modal {
-            // egui 0.29 has no `Modal`, so the backdrop is painted by hand.
-            // Without it the window looked modal but left everything behind it
-            // live — you could open new media mid-export.
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new("export_scrim"),
-            ))
-            .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(150));
-
-            let mut open = true;
-            egui::Window::new("Export")
-                .collapsible(false)
-                .resizable(false)
-                .open(&mut open)
-                .max_width(560.0)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.add_space(4.0);
-                    if let Some(seq) = &self.sequence {
-                        if self.params.panogif {
-                            let label = match self.panogif_stats {
-                                Some(stats) => format!(
-                                    "Progressive panorama canvas — {} × {} px",
-                                    stats.canvas_w, stats.canvas_h
-                                ),
-                                None => "Progressive panorama canvas".to_string(),
-                            };
-                            ui.label(egui::RichText::new(label).color(theme::WARN))
-                                .on_hover_text("Renders in stationary canvas space across the swept scene.");
-                        } else {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Reconstructed video — {} × {} px",
-                                    seq.width(),
-                                    seq.height()
-                                ))
-                                .color(theme::ACCENT),
-                            )
-                            .on_hover_text("Every frame is exported with its borders filled, at the source resolution.");
-                        }
-                        ui.separator();
-
-                        ui.horizontal(|ui| {
-                            ui.label("Folder")
-                                .on_hover_text("Where the exported files are written");
-                            // A long path used to widen a non-resizable window
-                            // past the edge of the screen.
-                            let full = self.export_dir.to_string_lossy().to_string();
-                            let shown = if full.chars().count() > 46 {
-                                let tail: String = full
-                                    .chars()
-                                    .skip(full.chars().count().saturating_sub(42))
-                                    .collect();
-                                format!("…{}", tail)
-                            } else {
-                                full.clone()
-                            };
-                            ui.monospace(shown).on_hover_text(full);
-                            if ui.button("Browse…").on_hover_text("Choose a destination folder").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                                    self.export_dir = p;
-                                }
-                            }
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.label("Filename:")
-                                .on_hover_text("Base filename for exported video or image sequence prefix");
-                            ui.text_edit_singleline(&mut self.export_filename)
-                                .on_hover_text("Enter base filename for the export output");
-                            ui.label("Format:")
-                                .on_hover_text("Export container format and video/image codec");
-                            egui::ComboBox::from_id_salt("export_fmt_combo")
-                                .selected_text(self.export_format.label())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.export_format, ExportFormat::Gif, ExportFormat::Gif.label())
-                                        .on_hover_text("High-quality animated GIF (.gif) with optimized differential palette — ideal for looping Panogif animations");
-                                    ui.selectable_value(&mut self.export_format, ExportFormat::Mp4H264, ExportFormat::Mp4H264.label())
-                                        .on_hover_text("MP4 container with H.264 video encoding and AAC audio — universally compatible");
-                                    ui.selectable_value(&mut self.export_format, ExportFormat::Mp4H265, ExportFormat::Mp4H265.label())
-                                        .on_hover_text("MP4 container with H.265/HEVC video encoding and AAC audio — high efficiency and smaller file size");
-                                    ui.selectable_value(&mut self.export_format, ExportFormat::MovProRes, ExportFormat::MovProRes.label())
-                                        .on_hover_text("QuickTime MOV with Apple ProRes 422 HQ and uncompressed PCM audio — editing/post-production master");
-                                    ui.selectable_value(&mut self.export_format, ExportFormat::PngSequence, ExportFormat::PngSequence.label())
-                                        .on_hover_text("Lossless 8-bit PNG image sequence (one image file per frame)");
-                                    ui.selectable_value(&mut self.export_format, ExportFormat::JpegSequence, ExportFormat::JpegSequence.label())
-                                        .on_hover_text("High-quality JPEG image sequence (one image file per frame)");
-                                    ui.selectable_value(&mut self.export_format, ExportFormat::TiffSequence, ExportFormat::TiffSequence.label())
-                                        .on_hover_text("Uncompressed 8-bit TIFF image sequence (one image file per frame)");
-                                });
-                        });
-
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.export_retain_audio, "🔊 Retain Audio Track")
-                                .on_hover_text("Preserve and multiplex original source audio into exported video file");
-                            if let Some(audio) = seq.audio_info() {
-                                ui.label(format!("({} audio found)", audio.codec.to_uppercase()))
-                                    .on_hover_text("Audio track is present in source media and will be muxed into export");
-                            } else {
-                                ui.label("(No audio stream in source)")
-                                    .on_hover_text("Source media has no audio stream");
-                            }
-                        });
-
-                        let last = seq.frame_count().saturating_sub(1);
-                        ui.horizontal(|ui| {
-                            ui.label("Frames")
-                                .on_hover_text("Inclusive range to render");
-                            // Clamped against each other. They used to be two
-                            // independent ranges, so start could exceed end.
-                            ui.add(
-                                egui::DragValue::new(&mut self.export_start)
-                                    .range(0..=self.export_end.min(last)),
-                            )
-                            .on_hover_text("First frame");
-                            ui.label("to");
-                            ui.add(
-                                egui::DragValue::new(&mut self.export_end)
-                                    .range(self.export_start..=last),
-                            )
-                            .on_hover_text("Last frame, included");
-
-                            let count = self.export_end.saturating_sub(self.export_start) + 1;
-                            let secs = count as f32 / self.playback_fps.max(1.0);
-                            ui.label(
-                                egui::RichText::new(format!("{} frames · {:.1}s", count, secs))
-                                    .small()
-                                    .color(theme::INK_DIM),
-                            );
-                        });
-
-                        ui.separator();
-
-                        let running = self.export_handle.is_some();
-                        let mut finished_ok = false;
-
-                        if let Some(progress) = &self.export_progress {
-                            if let Some(err) = &progress.error {
-                                ui.colored_label(theme::DANGER, err);
-                            } else if progress.is_complete {
-                                // There was no success state at all: the button
-                                // simply flipped back to "Start" with the bar
-                                // sitting at 100%.
-                                finished_ok = true;
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Exported {} frames to {}",
-                                        progress.total, self.export_filename
-                                    ))
-                                    .color(theme::OK),
-                                );
-                            } else {
-                                let fraction = if progress.total > 0 {
-                                    progress.current as f32 / progress.total as f32
-                                } else {
-                                    0.0
-                                };
-                                ui.add(egui::ProgressBar::new(fraction).show_percentage());
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} of {} frames · {:.1} fps",
-                                        progress.current, progress.total, progress.fps
-                                    ))
-                                    .small()
-                                    .color(theme::INK_MID),
-                                );
-                            }
-                        }
-
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            if running {
-                                if ui
-                                    .button("Cancel")
-                                    .on_hover_text("Stop the export where it is")
-                                    .clicked()
-                                {
-                                    if let Some(h) = &self.export_handle {
-                                        h.cancel();
-                                    }
-                                }
-                            } else {
-                                let ready = !self.export_filename.trim().is_empty();
-                                if ui
-                                    .add_enabled(ready, egui::Button::new("Export"))
-                                    .on_hover_text("Render the selected range and write it out")
-                                    .clicked()
-                                {
-                                    let config = ExportConfig {
-                                        output_dir: self.export_dir.clone(),
-                                        filename: self.export_filename.clone(),
-                                        format: self.export_format,
-                                        retain_audio: self.export_retain_audio,
-                                        start_frame: self.export_start,
-                                        end_frame: self.export_end,
-                                        params: self.params,
-                                    };
-                                    match start_export(Arc::clone(seq), config) {
-                                        Ok(handle) => {
-                                            self.export_handle = Some(handle);
-                                            self.export_progress = None;
-                                        }
-                                        Err(e) => {
-                                            self.export_progress = Some(ExportProgress {
-                                                current: 0,
-                                                total: 0,
-                                                fps: 0.0,
-                                                is_complete: true,
-                                                error: Some(e),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-
-                            if finished_ok
-                                && ui
-                                    .button("Show in folder")
-                                    .on_hover_text("Open the destination folder")
-                                    .clicked()
-                            {
-                                reveal_in_file_manager(&self.export_dir);
-                            }
-
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Close").clicked() {
-                                    self.show_export_modal = false;
-                                }
-                            });
-                        });
-                    } else {
-                        ui.label("Nothing is open to export.");
-                        if ui.button("Close").clicked() {
-                            self.show_export_modal = false;
-                        }
-                    }
-                    ui.add_space(4.0);
-                });
-
-            // Titlebar ✕ and Esc both close it now.
-            if !open {
-                self.show_export_modal = false;
-            }
-        }
-
-        self.paint_drop_hint(ctx);
+        paint_drop_hint(ctx);
         self.flush_audio_seek();
 
-        if self.is_playing || self.is_rendering || self.export_handle.is_some() {
+        if self.is_playing || self.active_render.is_some() {
             ctx.request_repaint();
+        } else if self.export_handle.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        } else if self.pre_render_remaining.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
 }
@@ -3442,65 +3326,181 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
 mod tests {
     use super::*;
 
-    fn dummy_entry(bytes: usize) -> CachedRenderEntry {
-        CachedRenderEntry {
-            output: CachedImage {
-                width: 1,
-                height: 1,
-                rgba8: Arc::from(vec![0u8; bytes]),
-            },
-            original: None,
-            panogif_stats: None,
-            render_time_ms: 1.0,
+    #[test]
+    fn opening_export_and_drag_hover_keep_the_editor_visible() {
+        let ctx = egui::Context::default();
+        let mut app = TeffyGuiApp::new_with_context(&ctx, None);
+        let size = egui::vec2(1150.0, 740.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let preview = ctx.load_texture(
+            "test_preview",
+            egui::ColorImage::new([16, 16], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let preview_id = preview.id();
+        app.result_texture = Some(preview);
+        app.render_rx = crossbeam_channel::never();
+
+        for (export_open, drag_hover) in [(true, false), (true, true), (false, true)] {
+            app.show_export_panel = export_open;
+            let hovered_files = if drag_hover { vec![egui::HoveredFile::default()] } else { Vec::new() };
+            let output = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), hovered_files, ..Default::default() },
+                |ctx| app.update_editor(ctx, |_| None),
+            );
+            let mut export_heading = false;
+            let mut drop_hint = false;
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Rect(rect) if rect.fill.a() > 0 && rect.fill.a() < 255 => {
+                        let painted = rect.rect.intersect(clipped.clip_rect);
+                        assert!(!painted.contains_rect(screen.shrink(1.0)), "full-window translucent fill");
+                    }
+                    egui::Shape::Text(text) => {
+                        export_heading |= text.galley.job.text == "Back to settings";
+                        drop_hint |= text.galley.job.text == "Drop to open";
+                    }
+                    _ => {}
+                }
+            }
+            let preview_drawn = ctx.tessellate(output.shapes, output.pixels_per_point).iter()
+                .any(|shape| matches!(&shape.primitive, egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == preview_id));
+            assert!(preview_drawn, "opening export or hovering a file must preserve the preview");
+            assert_eq!(export_heading, export_open);
+            assert_eq!(drop_hint, drag_hover);
         }
     }
 
     #[test]
-    fn render_cache_enforces_byte_budget_and_protects_current_frame() {
-        let mut cache = RenderCache::new(250);
-        let k0 = (false, DebugView::Off, 0);
-        let k1 = (false, DebugView::Off, 1);
-        let k2 = (false, DebugView::Off, 2);
-        let k3 = (true, DebugView::Off, 0);
-
-        assert!(!cache.insert(k0, dummy_entry(100), Some(k0)));
-        assert!(!cache.insert(k1, dummy_entry(100), Some(k0)));
-        assert_eq!(cache.total_bytes(), 200);
-        assert!(cache.would_exceed_budget(100));
-
-        // Inserting k2 exceeds 250 bytes; k0 is protected, so k1 must be evicted.
-        assert!(cache.insert(k2, dummy_entry(100), Some(k0)));
-        assert!(cache.contains_key(&k0));
-        assert!(!cache.contains_key(&k1));
-        assert!(cache.contains_key(&k2));
-        assert_eq!(cache.total_bytes(), 200);
-
-        // Replacing an existing key updates total_bytes without duplicating.
-        assert!(!cache.insert(k2, dummy_entry(80), Some(k0)));
-        assert_eq!(cache.total_bytes(), 180);
-
-        // Cross-view eviction returns false for same-view flag when evicted key differs.
-        assert!(!cache.insert(k3, dummy_entry(100), Some(k3)));
-        assert_eq!(cache.total_bytes(), 180);
-        assert!(!cache.contains_key(&k0));
-        assert!(cache.contains_key(&k2));
-        assert!(cache.contains_key(&k3));
-
-        cache.clear();
-        assert_eq!(cache.total_bytes(), 0);
-        assert_eq!(cache.count_for_view(false, DebugView::Off), 0);
+    #[ignore = "manual release-mode timing benchmark"]
+    fn benchmark_progress_phases() {
+        use teffy::engine::timing::render_plan;
+        teffy::priority::init_low_priority_rayon_pool();
+        let open_source = |path: Option<&std::ffi::OsStr>| {
+            let Some(path) = path else {
+                return Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(960, 540, 36)));
+            };
+            let started = Instant::now();
+            let video = VideoSequence::open(std::path::Path::new(path)).unwrap();
+            while !video.is_extraction_done() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            println!("source decode {} frames {:.3}s", video.frame_count(), started.elapsed().as_secs_f64());
+            Arc::new(MediaSequence::Video(video))
+        };
+        let video_path = std::env::var_os("TEFFY_BENCH_VIDEO");
+        for path in std::iter::once(None).chain(video_path.as_deref().map(Some)) {
+            for solver in [TrackSolver::AffineLk, TrackSolver::KltRotationBa, TrackSolver::DisKeyframeBa, TrackSolver::SiftRotationBa] {
+                let source = open_source(path);
+                let mut params = GuiParams::default();
+                params.panogif = true;
+                params.pano.solver = solver;
+                let count = source.frame_count().min(24);
+                let mut plan = render_plan(&params, &source, 0, count);
+                plan.push(preview_compression_plan(&params, count));
+                let progress = Arc::new(Progress::new(plan));
+                let mut scratch = PipelineScratch::default();
+                scratch.progress = Arc::clone(&progress);
+                let mut req = RenderRequest {
+                    target: RenderTarget { frame_idx: 0, params, seq_gen: 0 },
+                    work: RenderWork::PreRender,
+                    progress: Arc::clone(&progress),
+                    sequence: Arc::clone(&source),
+                    cancel_token: Arc::new(AtomicBool::new(false)),
+                };
+                let seed = progress.snapshot().unwrap().remaining;
+                let mut predicted = None;
+                for index in 0..count {
+                    req.target.frame_idx = index;
+                    assert!(perform_render(&req, &mut scratch).is_some(), "{solver:?}, frame {index}");
+                    progress.pause();
+                    if index + 1 == count / 2 {
+                        let snapshot = progress.snapshot().unwrap();
+                        predicted = snapshot.remaining.map(|remaining| remaining + snapshot.elapsed);
+                    }
+                }
+                progress.finish(true);
+                let run = progress.snapshot().unwrap();
+                println!("{} {solver:?}: seed {seed:?}, halfway total {predicted:?}, actual {:?}", source.name(), run.elapsed);
+                for phase in run.phases.iter().filter(|phase| !phase.skipped) {
+                    println!("  {:?}: {} units {:.4}s", phase.stage, phase.done, phase.elapsed.as_secs_f64());
+                }
+            }
+            if path.is_some() {
+                let source = open_source(path);
+                let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+                let output = std::env::temp_dir().join(format!("teffy-eta-bench-{}-{stamp}", std::process::id()));
+                std::fs::create_dir(&output).unwrap();
+                for format in [ExportFormat::PngSequence, ExportFormat::Mp4H264] {
+                    let name = format!("timing-{}", format.extension());
+                    let handle = start_export(Arc::clone(&source), ExportConfig {
+                        output_dir: output.clone(), filename: name, format, retain_audio: false,
+                        start_frame: 0, end_frame: 23, params: GuiParams::default(),
+                    }).unwrap();
+                    while let Ok(event) = handle.progress_rx.recv() {
+                        if event.is_complete {
+                            assert!(event.error.is_none(), "{:?}", event.error);
+                            break;
+                        }
+                    }
+                    let run = handle.timing.snapshot().unwrap();
+                    println!("Export {format:?} total {:?}", run.elapsed);
+                    for phase in run.phases.iter().filter(|phase| !phase.skipped) {
+                        println!("  {:?}: {} units {:.4}s", phase.stage, phase.done, phase.elapsed.as_secs_f64());
+                    }
+                }
+                std::fs::remove_dir_all(output).unwrap();
+            }
+        }
     }
 
     #[test]
-    fn cached_image_preserves_small_and_downscales_oversized() {
+    fn compressed_previews_round_trip_and_obey_the_byte_limit() {
+        let mut frame = FrameBuffer::new(1080, 1920);
+        for px in frame.data.chunks_exact_mut(4) {
+            px.copy_from_slice(&[25, 70, 145, 100]);
+        }
+        let preview = PreviewImage::from_framebuffer(&frame, PRERENDER_DIM);
+        assert_eq!((preview.width, preview.height), (405, 720));
+        let expected = preview.rgba8.clone();
+        let original = PreviewImage::from_framebuffer(&frame, PRERENDER_DIM);
+        let entry = CompressedPreview::encode(RenderSuccess {
+            output: preview,
+            original: Some(original),
+            panogif_stats: None,
+            render_time_ms: 0.0,
+        })
+        .unwrap();
+
+        let bytes = entry.byte_len();
+        assert!(bytes < expected.len());
+        let decoded = entry.decode().unwrap();
+        assert_eq!((decoded.output.width, decoded.output.height), (405, 720));
+        assert_eq!(decoded.output.rgba8, expected);
+        assert_eq!(decoded.original.unwrap().rgba8, expected);
+
+        let mut cache = PreviewCache::default();
+        let second = CompressedPreview {
+            output: entry.output.clone(),
+            original: entry.original.clone(),
+            panogif_stats: None,
+        };
+        assert!(cache.insert(0, entry, bytes));
+        assert!(!cache.insert(1, second, bytes));
+        assert_eq!(cache.frames.len(), 1);
+        assert_eq!(cache.bytes, bytes);
+    }
+
+    #[test]
+    fn preview_image_preserves_small_and_downscales_oversized() {
         let small_fb = FrameBuffer::new(32, 24);
-        let small = CachedImage::from_framebuffer(&small_fb, MAX_PREVIEW_DIM);
+        let small = PreviewImage::from_framebuffer(&small_fb, MAX_PREVIEW_DIM);
         assert_eq!((small.width, small.height), (32, 24));
-        assert_eq!(small.byte_len(), 32 * 24 * 4);
+        assert_eq!(small.rgba8.len(), 32 * 24 * 4);
 
         let big_fb = FrameBuffer::new(1000, 500);
-        let down = CachedImage::from_framebuffer(&big_fb, 200);
+        let down = PreviewImage::from_framebuffer(&big_fb, 200);
         assert_eq!((down.width, down.height), (200, 100));
-        assert_eq!(down.byte_len(), 200 * 100 * 4);
+        assert_eq!(down.rgba8.len(), 200 * 100 * 4);
     }
 }

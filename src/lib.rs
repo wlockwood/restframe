@@ -52,6 +52,7 @@ pub mod params;
 pub mod photometric;
 pub mod plugin;
 pub mod priority;
+pub mod progress;
 pub mod render;
 pub mod stitch;
 pub mod tracking;

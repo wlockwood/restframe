@@ -1,13 +1,16 @@
 //! Batch export worker for saving processed videos and image sequences with retained audio.
 
+use crate::progress::{PhasePlan, Progress, Stage};
+use super::timing::{megapixel_ratio, render_plan};
+
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -90,9 +93,15 @@ pub struct ExportProgress {
 pub struct ExportHandle {
     pub cancel_flag: Arc<AtomicBool>,
     pub progress_rx: Receiver<ExportProgress>,
+    pub timing: Arc<Progress>,
+    encoded_frames: Option<Arc<AtomicUsize>>,
 }
 
 impl ExportHandle {
+    pub fn encoded_frames(&self) -> Option<usize> {
+        self.encoded_frames.as_ref().map(|count| count.load(Ordering::Relaxed))
+    }
+
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
     }
@@ -118,15 +127,45 @@ pub fn start_export_cancellable(
     let cancel_flag_thread = Arc::clone(&cancel_flag);
     let (tx, rx) = crossbeam_channel::unbounded();
 
+    let timing = Arc::new(Progress::new(export_plan(&sequence, &config)));
+    let worker_timing = Arc::clone(&timing);
+    let encoded_frames = config.format.is_video().then(|| Arc::new(AtomicUsize::new(0)));
+    let worker_frames = encoded_frames.clone();
     thread::spawn(move || {
         crate::priority::lower_current_thread_priority();
-        run_export_thread(sequence, config, cancel_flag_thread, tx);
+        let success = run_export(sequence, config, cancel_flag_thread, tx, &worker_timing, worker_frames);
+        worker_timing.finish(success);
     });
 
     Ok(ExportHandle {
         cancel_flag,
         progress_rx: rx,
+        timing,
+        encoded_frames,
     })
+}
+
+fn export_plan(sequence: &MediaSequence, config: &ExportConfig) -> Vec<PhasePlan> {
+    let frames = config.end_frame.saturating_sub(config.start_frame) + 1;
+    let mut plan = render_plan(&config.params, sequence, config.start_frame, frames);
+    let pixels = megapixel_ratio(sequence);
+    let write_seconds = match config.format {
+        ExportFormat::PngSequence => 0.0045,
+        ExportFormat::Mp4H264 => 0.0035,
+        ExportFormat::Gif => 0.030,
+        ExportFormat::Mp4H265 => 0.030,
+        _ => 0.015,
+    };
+    plan.push(PhasePlan::new(Stage::Writing, frames, write_seconds * pixels));
+    if config.format.is_video() {
+        let extra = match config.format {
+            ExportFormat::Gif => 0.015 * pixels,
+            ExportFormat::Mp4H265 => 0.006 * pixels,
+            _ => 0.001 * pixels,
+        };
+        plan.push(PhasePlan::new(Stage::Finalizing, 0, 0.090 + frames as f64 * extra));
+    }
+    plan
 }
 
 pub fn run_export_thread(
@@ -135,8 +174,24 @@ pub fn run_export_thread(
     cancel_flag: Arc<AtomicBool>,
     progress_tx: Sender<ExportProgress>,
 ) {
+    let timing = Arc::new(Progress::new(export_plan(&sequence, &config)));
+    let encoded_frames = config.format.is_video().then(|| Arc::new(AtomicUsize::new(0)));
+    let success = run_export(sequence, config, cancel_flag, progress_tx, &timing, encoded_frames);
+    timing.finish(success);
+}
+
+fn run_export(
+    sequence: Arc<MediaSequence>,
+    config: ExportConfig,
+    cancel_flag: Arc<AtomicBool>,
+    progress_tx: Sender<ExportProgress>,
+    timing: &Arc<Progress>,
+    encoded_frames: Option<Arc<AtomicUsize>>,
+) -> bool {
     let total = (config.end_frame.saturating_sub(config.start_frame) + 1).max(1);
     let mut scratch = PipelineScratch::default();
+    scratch.progress = Arc::clone(timing);
+    timing.enter(Stage::Rendering);
     let start_time = Instant::now();
     let mut processed = 0;
 
@@ -150,8 +205,11 @@ pub fn run_export_thread(
                     "Export cancelled by user".into()
                 } else { "Could not build the panorama".into() }),
             });
-            return;
+            return false;
         };
+        timing.advance(Stage::Rendering);
+        timing.frame_ready();
+        timing.enter(Stage::Writing);
         if let Some(stats) = scratch.panogif_stats() {
             if stats.unsupported > 0 {
                 eprintln!("Panogif has {} frames without a reliable pose. These frames show the accumulated background.", stats.unsupported);
@@ -163,6 +221,7 @@ pub fn run_export_thread(
         }
         Some(frame)
     } else { None };
+    timing.enter(Stage::Writing);
     let (width,height) = first.as_ref().map_or_else(
         || (sequence.width(),sequence.height()), |fb| (fb.width,fb.height));
     let fps = sequence.fps();
@@ -193,7 +252,7 @@ pub fn run_export_thread(
 
         let mut cmd = Command::new("ffmpeg");
         crate::priority::configure_background_command(&mut cmd);
-        cmd.arg("-y")
+        cmd.args(["-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1"])
             .arg("-f")
             .arg("rawvideo")
             .arg("-pix_fmt")
@@ -291,11 +350,8 @@ pub fn run_export_thread(
 
         cmd.arg("-shortest");
         cmd.arg(&out_file);
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::null());
-        cmd.stderr(Stdio::piped());
-
-        match cmd.spawn() {
+        let counter = encoded_frames.expect("video export has an encoder counter");
+        match VideoEncoder::spawn(&mut cmd, counter) {
             Ok(child) => Some(child),
             Err(e) => {
                 if let Some(p) = temp_audio_file {
@@ -308,7 +364,7 @@ pub fn run_export_thread(
                     is_complete: true,
                     error: Some(format!("Failed to spawn FFmpeg: {}. Ensure FFmpeg is installed and accessible.", e)),
                 });
-                return;
+                return false;
             }
         }
     } else {
@@ -324,9 +380,7 @@ pub fn run_export_thread(
 
     for frame_idx in config.start_frame..=config.end_frame {
         if cancel_flag.load(Ordering::Relaxed) {
-            if let Some(mut child) = ffmpeg_child {
-                let _ = child.kill();
-            }
+            drop(ffmpeg_child.take());
             let _ = progress_tx.send(ExportProgress {
                 current: processed,
                 total,
@@ -334,9 +388,13 @@ pub fn run_export_thread(
                 is_complete: true,
                 error: Some("Export cancelled by user".to_string()),
             });
-            return;
+            return false;
         }
 
+        let needs_render = first.is_none();
+        if needs_render {
+            timing.enter(Stage::Rendering);
+        }
         if !config.params.panogif {
             sequence.prefetch_around(frame_idx, config.params.temporal_window as usize + 2);
         }
@@ -345,9 +403,7 @@ pub fn run_export_thread(
         ));
 
         let Some(out_fb) = render_res else {
-            if let Some(mut child) = ffmpeg_child {
-                let _ = child.kill();
-            }
+            drop(ffmpeg_child.take());
             let _ = progress_tx.send(ExportProgress {
                 current: processed,
                 total,
@@ -359,30 +415,31 @@ pub fn run_export_thread(
                     format!("Failed to render frame {}", frame_idx)
                 }),
             });
-            return;
+            return false;
         };
 
+        if needs_render {
+            timing.advance(Stage::Rendering);
+            timing.frame_ready();
+        }
+        timing.enter(Stage::Writing);
         if let Some(child) = &mut ffmpeg_child {
             if (out_fb.width, out_fb.height) != (width, height) {
-                let _ = child.kill();
-                let _ = child.wait();
                 let _ = progress_tx.send(ExportProgress {
                     current: processed, total, fps: 0.0, is_complete: true,
                     error: Some(format!("Canvas dimensions changed at frame {frame_idx}. Export each shot separately or use a BA solver.")),
                 });
-                return;
+                return false;
             }
-            if let Some(stdin) = child.stdin.as_mut() {
-                if let Err(e) = stdin.write_all(out_fb.as_rgba8()) {
-                    let _ = progress_tx.send(ExportProgress {
-                        current: processed,
-                        total,
-                        fps: 0.0,
-                        is_complete: true,
-                        error: Some(format!("FFmpeg pipe write failed: {}", e)),
-                    });
-                    return;
-                }
+            if let Err(e) = child.write_frame(out_fb.as_rgba8()) {
+                let _ = progress_tx.send(ExportProgress {
+                    current: processed,
+                    total,
+                    fps: 0.0,
+                    is_complete: true,
+                    error: Some(format!("FFmpeg pipe write failed: {}", e)),
+                });
+                return false;
             }
         } else {
             let file_name = format!(
@@ -401,10 +458,11 @@ pub fn run_export_thread(
                     is_complete: true,
                     error: Some(format!("Failed to save frame {}: {}", frame_idx, e)),
                 });
-                return;
+                return false;
             }
         }
 
+        timing.advance(Stage::Writing);
         processed += 1;
         let elapsed = start_time.elapsed().as_secs_f32();
         let fps = if elapsed > 0.0 {
@@ -422,37 +480,29 @@ pub fn run_export_thread(
         });
     }
 
-    if let Some(mut child) = ffmpeg_child {
-        drop(child.stdin.take());
-        match child.wait_with_output() {
-            Ok(output) => {
-                if !output.status.success() {
-                    let err_msg = String::from_utf8_lossy(&output.stderr);
-                    let _ = progress_tx.send(ExportProgress {
-                        current: processed,
-                        total,
-                        fps: 0.0,
-                        is_complete: true,
-                        error: Some(format!("FFmpeg encoding failed: {}", err_msg)),
-                    });
-                    return;
-                }
-            }
-            Err(e) => {
-                let _ = progress_tx.send(ExportProgress {
-                    current: processed,
-                    total,
-                    fps: 0.0,
-                    is_complete: true,
-                    error: Some(format!("Failed to wait for FFmpeg: {}", e)),
-                });
-                return;
-            }
-        }
-    }
+    let encoder_result = ffmpeg_child.map(|encoder| {
+        let pixels = (f64::from(width) * f64::from(height) / 921_600.0).max(0.1);
+        let seconds_per_frame = match config.format {
+            ExportFormat::Gif | ExportFormat::Mp4H265 => 0.015,
+            _ => 0.0045,
+        };
+        encoder.finish(timing, &cancel_flag, total, seconds_per_frame * pixels)
+    });
 
     if let Some(p) = temp_audio_file {
         let _ = fs::remove_file(p);
+    }
+
+    if let Some(Err(error)) = encoder_result {
+        timing.finish(false);
+        let _ = progress_tx.send(ExportProgress {
+            current: processed,
+            total,
+            fps: 0.0,
+            is_complete: true,
+            error: Some(error),
+        });
+        return false;
     }
 
     let elapsed = start_time.elapsed().as_secs_f32();
@@ -462,6 +512,7 @@ pub fn run_export_thread(
         0.0
     };
 
+    timing.finish(true);
     let _ = progress_tx.send(ExportProgress {
         current: processed,
         total,
@@ -469,6 +520,87 @@ pub fn run_export_thread(
         is_complete: true,
         error: None,
     });
+    true
+}
+
+struct VideoEncoder {
+    child: Child,
+    encoded_frames: Arc<AtomicUsize>,
+    progress_reader: Option<thread::JoinHandle<()>>,
+    error_reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
+}
+
+impl VideoEncoder {
+    fn spawn(command: &mut Command, encoded_frames: Arc<AtomicUsize>) -> io::Result<Self> {
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let stdout = child.stdout.take().expect("FFmpeg progress uses stdout");
+        let mut stderr = child.stderr.take().expect("FFmpeg diagnostics use stderr");
+        let counter = Arc::clone(&encoded_frames);
+        let progress_reader = thread::spawn(move || read_encoder_progress(BufReader::new(stdout), &counter));
+        let error_reader = thread::spawn(move || {
+            let mut diagnostics = Vec::new();
+            stderr.read_to_end(&mut diagnostics)?;
+            Ok(diagnostics)
+        });
+        Ok(Self { child, encoded_frames, progress_reader: Some(progress_reader), error_reader: Some(error_reader) })
+    }
+
+    fn write_frame(&mut self, rgba: &[u8]) -> io::Result<()> {
+        self.child.stdin.as_mut().expect("encoder stdin remains open until finalizing").write_all(rgba)
+    }
+
+    fn finish(mut self, timing: &Progress, cancel: &AtomicBool, total: usize, seconds_per_frame: f64) -> Result<(), String> {
+        let already_encoded = self.encoded_frames.load(Ordering::Relaxed).min(total);
+        let queued = total - already_encoded;
+        // Include one unit for closing the container after its last frame.
+        let units = queued + 1;
+        let seed = seconds_per_frame.max(0.09 / units as f64);
+        timing.replan(PhasePlan::new(Stage::Finalizing, units, seed));
+        timing.enter(Stage::Finalizing);
+        drop(self.child.stdin.take());
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Export cancelled by user".into());
+            }
+            let encoded = self.encoded_frames.load(Ordering::Relaxed).min(total);
+            timing.set(Stage::Finalizing, encoded.saturating_sub(already_encoded), queued + 1);
+            match self.child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    timing.set(Stage::Finalizing, queued + 1, queued + 1);
+                    return Ok(());
+                }
+                Ok(Some(status)) => {
+                    let bytes = self.error_reader.take().and_then(|reader| reader.join().ok())
+                        .and_then(Result::ok).unwrap_or_default();
+                    let message = String::from_utf8_lossy(&bytes);
+                    return Err(format!("FFmpeg encoding failed ({status}): {}", message.trim()));
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(40)),
+                Err(error) => return Err(format!("Failed to wait for FFmpeg: {error}")),
+            }
+        }
+    }
+}
+
+impl Drop for VideoEncoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.progress_reader.take() {
+            let _ = reader.join();
+        }
+        if let Some(reader) = self.error_reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn read_encoder_progress(input: impl BufRead, encoded_frames: &AtomicUsize) {
+    for line in input.lines().map_while(Result::ok) {
+        if let Some(frame) = line.strip_prefix("frame=").and_then(|value| value.trim().parse().ok()) {
+            encoded_frames.fetch_max(frame, Ordering::Relaxed);
+        }
+    }
 }
 
 pub fn save_frame_to_disk(fb: &FrameBuffer, path: &Path, format: ExportFormat) -> Result<(), String> {
@@ -532,4 +664,61 @@ pub fn save_image_to_disk(fb: &FrameBuffer, path: &Path) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ffmpeg_encoded_frame_counts_monotonically() {
+        let frames = AtomicUsize::new(0);
+        let log = b"frame= 5\nout_time_us=100000\nprogress=continue\nframe=3\nframe=N/A\n";
+        read_encoder_progress(&log[..], &frames);
+        assert_eq!(frames.load(Ordering::Relaxed), 5);
+        let log = b"frame=17\nprogress=end\n";
+        read_encoder_progress(&log[..], &frames);
+        assert_eq!(frames.load(Ordering::Relaxed), 17);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn completes_video_exports_with_reported_encoder_frames() {
+        use super::super::sequence::ImageSequence;
+
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = std::env::temp_dir().join(format!("teffy-encoder-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let total = 36;
+        let sequence = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(96, 64, total)));
+        for format in [ExportFormat::Gif, ExportFormat::Mp4H264] {
+            let file = folder.join(format!("progress.{}", format.extension()));
+            let handle = start_export(Arc::clone(&sequence), ExportConfig {
+                output_dir: folder.clone(),
+                filename: "progress".into(),
+                format,
+                retain_audio: false,
+                start_frame: 0,
+                end_frame: total - 1,
+                params: GuiParams { panogif: false, rotation_degrees: 0.0, ..GuiParams::default() },
+            }).unwrap();
+            loop {
+                let event = handle.progress_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                assert!(event.error.is_none(), "{:?}", event.error);
+                if event.is_complete {
+                    assert_eq!(event.current, total);
+                    break;
+                }
+            }
+            assert_eq!(handle.encoded_frames(), Some(total));
+            assert!(fs::metadata(&file).unwrap().len() > 0);
+            let run = handle.timing.snapshot().unwrap();
+            assert!(run.success);
+            let finalized = run.phases.iter().find(|phase| phase.stage == Stage::Finalizing).unwrap();
+            assert!(finalized.done > 0);
+            assert_eq!(finalized.done, finalized.total);
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(folder).unwrap();
+    }
 }

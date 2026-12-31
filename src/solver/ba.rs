@@ -342,6 +342,8 @@ fn linearize<const D: usize>(
     system
 }
 
+pub(super) const MAX_ITERATIONS: usize = 16;
+
 /// Sparse LM over direct frame poses. Relative reprojections compare each
 /// bearing in the two cameras that actually observed it, so anchor-plane
 /// horizons are irrelevant even on a full-circle pan.
@@ -351,13 +353,17 @@ pub(super) fn optimize<const D: usize>(
     anchor: usize,
     cutoff: f64,
     cancel: &dyn Fn() -> bool,
-) {
+    mut iteration: impl FnMut(usize),
+) -> usize {
     let mut damping = 1e-4;
     let mut score = cost(state, edges, cutoff);
-    for _ in 0..16 {
+    let mut attempted = 0;
+    for i in 0..MAX_ITERATIONS {
         if cancel() || !score.is_finite() {
             break;
         }
+        iteration(i);
+        attempted += 1;
         let step = linearize::<D>(state, edges, anchor, cutoff, cancel).solve(damping, cancel);
         let mut trial = state.clone();
         let focal_step = step[state.poses.len()][0].clamp(-0.35, 0.35);
@@ -384,4 +390,5 @@ pub(super) fn optimize<const D: usize>(
             }
         }
     }
+    attempted
 }

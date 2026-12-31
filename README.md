@@ -66,6 +66,8 @@ export OFX_PLUGIN_PATH=~/OFX
 
 ### 3. Tests & Micro-Benchmarks
 
+The [progress timing benchmark](docs/progress-timing.md) covers the phases and ETA estimates shown during previews and export.
+
 ```bash
 # Run core unit and integration tests:
 cargo test
