@@ -84,6 +84,11 @@ pub(super) fn safe_warp(h: Mat3, extent: (f64, f64)) -> bool {
     true
 }
 
+/// Largest zoom-in, relative to the anchor, accepted for a shape-preserving pose.
+const MAX_ZOOM: f64 = 10.0;
+/// Longest-to-shortest edge scale still counted as shape-preserving.
+const ZOOM_SHAPE_TOLERANCE: f64 = 1.35;
+
 /// Reject homographies that extrapolate the observed matches into a folded,
 /// foreshortened, or greatly enlarged frame footprint.
 pub(super) fn safe_quad(h: Mat3, extent: (f64, f64), relative: bool) -> bool {
@@ -119,12 +124,29 @@ pub(super) fn safe_quad(h: Mat3, extent: (f64, f64), relative: bool) -> bool {
             warped[(i + 1) % 4].1 - warped[i].1,
         )
     });
+    let scales: [f64; 4] = std::array::from_fn(|i| {
+        edges[i].0.hypot(edges[i].1) / if i % 2 == 0 { w } else { height }
+    });
+    let smallest = scales.into_iter().fold(f64::INFINITY, f64::min);
+    let largest = scales.into_iter().fold(0.0, f64::max);
+    // A deep optical zoom shrinks the whole footprint but keeps its shape,
+    // unlike a drifted homography, which skews it.
+    let zoom = !relative && largest <= smallest * ZOOM_SHAPE_TOLERANCE;
     for i in 0..4 {
         let (x, y) = edges[i];
         let (u, v) = edges[(i + 1) % 4];
-        let scale = x.hypot(y) / if i % 2 == 0 { w } else { height };
-        let range = if relative { 0.45..=2.0 } else { 0.25..=4.0 };
-        let min_turn = if relative { 0.20 } else { 0.06 };
+        let scale = scales[i];
+        let range = match (relative, zoom) {
+            (true, _) => 0.45..=2.0,
+            (false, true) => MAX_ZOOM.recip()..=4.0,
+            (false, false) => 0.25..=4.0,
+        };
+        // Turn is an area, so it shrinks with the square of a zoom.
+        let min_turn = match (relative, zoom) {
+            (true, _) => 0.20,
+            (false, true) => 0.06 * smallest.min(1.0).powi(2),
+            (false, false) => 0.06,
+        };
         if !range.contains(&scale) || x * v - y * u < min_turn * w * height {
             return false;
         }

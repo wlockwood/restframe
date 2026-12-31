@@ -906,6 +906,10 @@ mod tests {
         assert!(!geometry::safe_quad(Mat3::scale(10.0, 1.0), extent, false));
         let long_pan = Mat3::translation(1.5, 0.2);
         assert!(geometry::safe_quad(long_pan, extent, false));
+        // A 5x zoom keeps its shape and is usable; a skewed shrink is not.
+        assert!(geometry::safe_quad(Mat3::scale(0.2, 0.2), extent, false));
+        assert!(!geometry::safe_quad(Mat3::scale(0.2, 0.2), extent, true));
+        assert!(!geometry::safe_quad(Mat3::scale(0.2, 0.6), extent, false));
         assert!(!geometry::safe_quad(long_pan, extent, true));
     }
 
