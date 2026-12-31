@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod batch;
 
 use app::TeffyGuiApp;
 use eframe::egui;

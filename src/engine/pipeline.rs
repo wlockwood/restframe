@@ -1043,6 +1043,8 @@ pub fn render_panogif_frame(
     }
     let current_fb = source.get_frame(current_index as isize)?;
     let frame_rect = current_fb.rect();
+    scratch.traj.ensure_capacity(total);
+    scratch.photo.ensure_capacity(total);
 
     if scratch.last_motion_mode != Some(params.motion_mode) {
         scratch.traj.clear();

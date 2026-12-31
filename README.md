@@ -108,6 +108,23 @@ python tools/tracker_lab/render_grid.py shot.mp4 scratch/comparison
 
 Use `--help` for all choices, including `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
 
+### Batch processing
+
+Run the same settings over many videos, one after another. A video that fails is reported and the next one starts.
+
+In the GUI, choose **Batch videos…**, then **Add videos…** to select files or **Add folder…** for every video directly inside a folder. You can also drop files or a folder of videos on the window. The batch uses the settings from the main panel as they are when you start it.
+
+```sh
+teffy-cli --video-dir footage --track-solver klt-ba
+teffy-cli --videos a.mp4 b.mov --output-dir results --format gif
+```
+
+- Results are named `<video>_teffy` and saved beside each video, or in the folder you choose. Image formats get a folder per video. If a folder has `a.mov` and `a.mp4`, the names become `a_mov_teffy` and `a_mp4_teffy`.
+- Videos that already have a result are skipped, so running a batch again retries only what failed. Teffy does not check which settings made a result. Use **Replace existing results** or `--overwrite` after changing them.
+- Folder scans leave out earlier `_teffy` results and do not look in subfolders.
+- Frames are unpacked to the temp folder, one video at a time, and deleted afterwards. Long or 4K videos can need tens of gigabytes. Set the `TMP` environment variable to use another drive (`TMPDIR` on Linux and macOS). On Windows a video fails if less than 2 GB is left.
+- The CLI exits with 1 if any video failed or the batch was cancelled. With `--progress-json`, each line has an `item` with the video's state, and only the last line has `is_complete` set.
+
 ### ML models and GPU
 
 Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `TEFFY_MODELS_DIR`. By default Teffy checks the platform data directory under `teffy/models`, such as `%LOCALAPPDATA%\teffy\models` on Windows. Model weights and runtime binaries are separate downloads.

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use teffy::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
 use teffy::engine::export::{
     save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat,
 };
@@ -36,11 +37,14 @@ struct CliArgs {
     input_files: Vec<PathBuf>,
     input_dir: Option<PathBuf>,
     video_path: Option<PathBuf>,
+    batch_videos: Vec<PathBuf>,
+    batch_dir: Option<PathBuf>,
+    overwrite: bool,
 
     output_dir: Option<PathBuf>,
     output_name: Option<String>,
     output_file: Option<PathBuf>,
-    format: ExportFormat,
+    format: Option<ExportFormat>,
 
     mode: CliMode,
     pano: PanoOptions,
@@ -66,11 +70,14 @@ impl Default for CliArgs {
             input_files: Vec::new(),
             input_dir: None,
             video_path: None,
+            batch_videos: Vec::new(),
+            batch_dir: None,
+            overwrite: false,
 
             output_dir: None,
             output_name: None,
             output_file: None,
-            format: ExportFormat::Gif,
+            format: None,
 
             mode: CliMode::PanoGif,
             pano: PanoOptions::default(),
@@ -102,6 +109,13 @@ fn print_help() {
     println!("    --inputs <FILES...>      One or more input image files");
     println!("    --dir <DIR>              Directory of input images (sorted naturally)");
     println!("    --video <FILE>           Input video file (MP4, MOV, etc.)");
+    println!();
+    println!("BATCH INPUT (Process many videos with the same settings, one after another):");
+    println!("    --videos <FILES...>      One or more video files");
+    println!("    --video-dir <DIR>        Every video directly inside a folder");
+    println!("    --overwrite              Replace results that already exist (default: skip them)");
+    println!("    Results are named <video>_teffy and saved beside each video, or in --output-dir.");
+    println!("    The default format is mp4. Works with --mode panogif only.");
     println!();
     println!("OUTPUT OPTIONS:");
     println!("    --output-file <FILE>     Full destination output path (e.g. out.gif, out.mp4, out.tif)");
@@ -194,6 +208,24 @@ fn parse_args() -> Result<CliArgs, String> {
                 }
                 args.video_path = Some(PathBuf::from(&raw_args[i]));
             }
+            "--videos" => {
+                i += 1;
+                let first = i;
+                while i < raw_args.len() && !raw_args[i].starts_with("--") {
+                    args.batch_videos.push(PathBuf::from(&raw_args[i]));
+                    i += 1;
+                }
+                if i == first {
+                    return Err("--videos requires at least one video file".to_string());
+                }
+                continue;
+            }
+            "--video-dir" => {
+                i += 1;
+                let dir = raw_args.get(i).ok_or("--video-dir requires a directory path")?;
+                args.batch_dir = Some(PathBuf::from(dir));
+            }
+            "--overwrite" => args.overwrite = true,
             "--output-file" | "-o" => {
                 i += 1;
                 if i >= raw_args.len() {
@@ -202,7 +234,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 let p = PathBuf::from(&raw_args[i]);
                 if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                     if let Some(fmt) = ExportFormat::from_str_loose(ext) {
-                        args.format = fmt;
+                        args.format = Some(fmt);
                     }
                 }
                 args.output_file = Some(p);
@@ -226,8 +258,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 if i >= raw_args.len() {
                     return Err("--format requires a format name".to_string());
                 }
-                args.format = ExportFormat::from_str_loose(&raw_args[i])
-                    .ok_or_else(|| format!("Unknown format '{}'", raw_args[i]))?;
+                args.format = Some(ExportFormat::from_str_loose(&raw_args[i])
+                    .ok_or_else(|| format!("Unknown format '{}'", raw_args[i]))?);
             }
             "--mode" => {
                 i += 1;
@@ -338,6 +370,7 @@ fn parse_args() -> Result<CliArgs, String> {
         i += 1;
     }
 
+    check_batch_options(&args)?;
     if args.mode != CliMode::PanoGif && args.pano != PanoOptions::default() {
         return Err("Panogif tracking and canvas options require --mode panogif".into());
     }
@@ -359,6 +392,40 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("Cylindrical projection, mesh correction and track overlays require a BA solver. Try --track-solver klt-ba.".into());
     }
     Ok(args)
+}
+
+fn is_batch(args: &CliArgs) -> bool {
+    !args.batch_videos.is_empty() || args.batch_dir.is_some()
+}
+
+/// Options that make no sense for many videos are errors, not surprises.
+fn check_batch_options(args: &CliArgs) -> Result<(), String> {
+    if !is_batch(args) {
+        return if args.overwrite {
+            Err("--overwrite only applies to --videos and --video-dir. Other exports always replace the output file.".into())
+        } else {
+            Ok(())
+        };
+    }
+    let conflicts = [
+        (args.manifest_path.is_some(), "--manifest"),
+        (!args.input_files.is_empty(), "--inputs"),
+        (args.input_dir.is_some(), "--dir"),
+        (args.video_path.is_some(), "--video"),
+        (args.output_file.is_some(), "--output-file"),
+        (args.output_name.is_some(), "--output-name"),
+        (args.start_frame.is_some(), "--start-frame"),
+        (args.end_frame.is_some(), "--end-frame"),
+        (args.fps.is_some(), "--fps"),
+        (args.mode == CliMode::Panorama, "--mode panorama"),
+    ];
+    if let Some((_, option)) = conflicts.iter().find(|(used, _)| *used) {
+        return Err(format!("{option} cannot be combined with --videos or --video-dir"));
+    }
+    if let Some(pattern) = args.batch_videos.iter().find(|path| path.to_string_lossy().contains(['*', '?'])) {
+        return Err(format!("'{}' was not expanded by the shell. Use --video-dir to process a whole folder.", pattern.display()));
+    }
+    Ok(())
 }
 
 fn load_media_sequence(args: &CliArgs) -> Result<Arc<MediaSequence>, String> {
@@ -407,6 +474,19 @@ fn load_media_sequence(args: &CliArgs) -> Result<Arc<MediaSequence>, String> {
     Err("No input specified. Provide --manifest, --inputs, --dir, or --video.".to_string())
 }
 
+fn json_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn emit_progress(
     json_mode: bool,
     current: usize,
@@ -423,7 +503,7 @@ fn emit_progress(
             0.0
         };
         let err_json = match error {
-            Some(e) => format!(r#""{}""#, e.replace('\\', "\\\\").replace('"', "\\\"")),
+            Some(e) => json_string(e),
             None => "null".to_string(),
         };
         println!(
@@ -544,21 +624,199 @@ fn render_static_consensus_panorama(
     Ok(())
 }
 
+fn gui_params(args: &CliArgs) -> GuiParams {
+    GuiParams {
+        pano: args.pano,
+        motion_mode: args.motion_mode,
+        track_model: args.track_model,
+        match_exposure: args.exposure_equalize,
+        panogif: args.mode == CliMode::PanoGif,
+        panogif_exposure: args.exposure_equalize,
+        panogif_show_live: args.show_live,
+        panogif_bg_mode: args.bg_mode,
+        pano_span: args.pano_span,
+        ..GuiParams::default()
+    }
+}
+
+/// One line of batch output. `is_complete` marks the end of the whole batch.
+fn emit_batch_json(progress: f64, current: usize, total: usize, status: &str, item: Option<String>, error: Option<&str>) {
+    println!(
+        r#"{{"progress":{progress:.4},"current":{current},"total":{total},"fps":0.00,"status":{},"is_complete":{},"error":{},"item":{}}}"#,
+        json_string(status), item.is_none(),
+        error.map_or("null".into(), json_string), item.unwrap_or("null".into()),
+    );
+}
+
+fn run_batch(args: &CliArgs, cancel: &Arc<AtomicBool>) -> i32 {
+    let json = args.progress_json;
+    let fail = |message: &str| {
+        emit_progress(json, 0, 0, 0.0, "Error", true, Some(message));
+        1
+    };
+    let mut inputs = args.batch_videos.clone();
+    if let Some(dir) = &args.batch_dir {
+        match batch::videos_in_folder(dir) {
+            Ok(scan) => {
+                if scan.left_out > 0 && !json {
+                    println!("Left out {} earlier Teffy results in {}", scan.left_out, dir.display());
+                }
+                inputs.extend(scan.videos);
+            }
+            Err(e) => return fail(&format!("Failed to read folder {}: {e}", dir.display())),
+        }
+    }
+    if inputs.is_empty() {
+        return fail("No video files found");
+    }
+
+    let settings = BatchSettings {
+        output_dir: args.output_dir.clone(),
+        format: args.format.unwrap_or(ExportFormat::Mp4H264),
+        retain_audio: true,
+        overwrite: args.overwrite,
+        params: gui_params(args),
+    };
+    let jobs = batch::plan(&inputs, &settings);
+    let count = jobs.len();
+    let (mut done, mut skipped, mut failed, mut cancelled) = (0, 0, 0, 0);
+    let mut shown = String::new();
+    batch::run(&jobs, &settings, cancel, &mut |index, event| {
+        let job = &jobs[index];
+        let item_with = |state: &str, warning: Option<&str>| Some(format!(
+            r#"{{"index":{},"count":{count},"state":"{state}","input":{},"output":{},"warning":{}}}"#,
+            index + 1, json_string(&job.input.to_string_lossy()), json_string(&job.output.to_string_lossy()),
+            warning.map_or("null".into(), json_string),
+        ));
+        let item = |state: &str| item_with(state, None);
+        let base = index as f64 / count as f64;
+        let label = format!("[{}/{count}]", index + 1);
+        match event {
+            BatchEvent::Preparing => {
+                shown.clear();
+                if json {
+                    emit_batch_json(base, 0, 0, "Preparing", item("preparing"), None);
+                } else {
+                    println!("{label} {}", job.input.display());
+                }
+            }
+            BatchEvent::Rendering { timing, written, total } => {
+                let run = timing.snapshot();
+                let phase = run.as_ref().and_then(|run| run.phases.iter().find(|phase| phase.active));
+                let status = phase.map_or("Rendering", |phase| phase.stage.label());
+                let share = written as f64 / total.max(1) as f64;
+                let line = match phase.filter(|phase| written == 0 && phase.total > 0) {
+                    Some(phase) => format!("{status} {}/{}", phase.done, phase.total),
+                    None => format!("{status} {written}/{total} frames"),
+                };
+                // Repeated states carry no news for a log or a host.
+                if line == shown {
+                    return;
+                }
+                if json {
+                    emit_batch_json(base + share / count as f64, written, total, status, item("rendering"), None);
+                } else {
+                    print!("\r{line:<60}");
+                    let _ = io::stdout().flush();
+                }
+                shown = line;
+            }
+            BatchEvent::Finished(outcome) => {
+                let mut warned = None;
+                let (state, text, error) = match outcome {
+                    Outcome::Done { warning } => {
+                        done += 1;
+                        let note = warning.as_ref().map_or(String::new(), |w| format!("\n      Warning: {w}"));
+                        warned = warning;
+                        ("done", format!("Saved {}{note}", job.output.display()), None)
+                    }
+                    Outcome::Skipped => {
+                        skipped += 1;
+                        ("skipped", format!("Skipped {}, because {} already exists", job.input.display(), job.output.display()), None)
+                    }
+                    Outcome::Failed(reason) => {
+                        failed += 1;
+                        ("failed", format!("FAILED {}: {reason}", job.input.display()), Some(reason))
+                    }
+                    Outcome::Cancelled => {
+                        cancelled += 1;
+                        ("cancelled", format!("Cancelled {}", job.input.display()), None)
+                    }
+                };
+                if json {
+                    emit_batch_json((index + 1) as f64 / count as f64, 0, 0, state, item_with(state, warned.as_deref()), error.as_deref());
+                } else {
+                    if !shown.is_empty() {
+                        println!();
+                        shown.clear();
+                    }
+                    println!("{label} {text}");
+                }
+            }
+        }
+    });
+
+    let summary = format!("{done} saved, {skipped} skipped, {failed} failed, {cancelled} cancelled");
+    let ok = failed + cancelled == 0;
+    if json {
+        emit_batch_json(1.0, done + skipped, count, &summary, None, (!ok).then_some(summary.as_str()));
+    } else {
+        println!("\n{summary}");
+        if skipped > 0 {
+            println!("Skipped results may have been made with other settings. Use --overwrite to replace them.");
+        }
+    }
+    i32::from(!ok)
+}
+
 fn main() {
-    let args = match parse_args() {
+    // Exiting only after `run` returns lets the source delete its frames.
+    let code = run();
+    std::process::exit(code);
+}
+
+fn run() -> i32 {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {}", e);
-            std::process::exit(1);
+            return 1;
         }
     };
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let ctrl_c = Arc::clone(&cancel_flag);
+    let handler = ctrlc::set_handler(move || {
+        // A second Ctrl+C gives up on cleaning.
+        if ctrl_c.swap(true, Ordering::Relaxed) {
+            std::process::exit(130);
+        }
+        eprintln!("\nCancelling. Press Ctrl+C again to quit without cleaning up.");
+    });
+    if let Err(e) = handler {
+        eprintln!("Ctrl+C will not clean up temporary files ({e})");
+    }
+    // Watcher thread for cancellation file
+    if let Some(cancel_path) = args.cancel_file.take() {
+        let cancel_flag = Arc::clone(&cancel_flag);
+        std::thread::spawn(move || {
+            while !cancel_path.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            cancel_flag.store(true, Ordering::Relaxed);
+        });
+    }
+
     teffy::priority::init_low_priority_rayon_pool();
+    if is_batch(&args) {
+        return run_batch(&args, &cancel_flag);
+    }
+    let format = args.format.unwrap_or(ExportFormat::Gif);
     let sequence = match load_media_sequence(&args) {
         Ok(s) => s,
         Err(e) => {
             emit_progress(args.progress_json, 0, 0, 0.0, "Error", true, Some(&e));
-            std::process::exit(1);
+            return 1;
         }
     };
 
@@ -570,7 +828,7 @@ fn main() {
     let (output_dir, filename, final_format) = if let Some(out_p) = &args.output_file {
         let parent = out_p.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let stem = out_p.file_stem().and_then(|s| s.to_str()).unwrap_or("output").to_string();
-        (parent, stem, args.format)
+        (parent, stem, format)
     } else {
         let dir = args.output_dir.clone().unwrap_or_else(|| PathBuf::from("."));
         let name = args.output_name.clone().unwrap_or_else(|| {
@@ -579,43 +837,17 @@ fn main() {
                 CliMode::Panorama => "panorama",
             })
         });
-        (dir, name, args.format)
+        (dir, name, format)
     };
 
     if !output_dir.exists() {
         if let Err(e) = fs::create_dir_all(&output_dir) {
             emit_progress(args.progress_json, 0, 0, 0.0, "Error", true, Some(&format!("Failed to create output dir: {}", e)));
-            std::process::exit(1);
+            return 1;
         }
     }
 
-    let mut gui_params = GuiParams::default();
-    gui_params.pano = args.pano;
-    gui_params.motion_mode = args.motion_mode;
-    gui_params.track_model = args.track_model;
-    gui_params.match_exposure = args.exposure_equalize;
-    gui_params.panogif = args.mode == CliMode::PanoGif;
-    gui_params.panogif_exposure = args.exposure_equalize;
-    gui_params.panogif_show_live = args.show_live;
-    gui_params.panogif_bg_mode = args.bg_mode;
-    gui_params.pano_span = args.pano_span;
-
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let cancel_flag_watcher = Arc::clone(&cancel_flag);
-
-    // Watcher thread for cancellation file
-    if let Some(cancel_p) = args.cancel_file {
-        let cancel_path_clone = cancel_p.clone();
-        std::thread::spawn(move || {
-            loop {
-                if cancel_path_clone.exists() {
-                    cancel_flag_watcher.store(true, Ordering::Relaxed);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        });
-    }
+    let gui_params = gui_params(&args);
 
     match args.mode {
         CliMode::Panorama => {
@@ -628,7 +860,7 @@ fn main() {
                 cancel_flag,
             ) {
                 emit_progress(args.progress_json, 0, total_frames, 0.0, "Failed", true, Some(&e));
-                std::process::exit(1);
+                return 1;
             }
             if !args.progress_json {
                 println!("\nConsensus panorama successfully saved to: {}", out_file.display());
@@ -649,14 +881,15 @@ fn main() {
                 Ok(h) => h,
                 Err(e) => {
                     emit_progress(args.progress_json, 0, total_frames, 0.0, "Failed", true, Some(&e));
-                    std::process::exit(1);
+                    return 1;
                 }
             };
 
             loop {
                 let Ok(progress) = handle.progress_rx.recv() else {
+                    handle.wait();
                     emit_progress(args.progress_json, 0, total_frames, 0.0, "Failed", true, Some("Export worker stopped unexpectedly"));
-                    std::process::exit(1);
+                    return 1;
                 };
                 if let Some(err) = &progress.error {
                     emit_progress(
@@ -668,7 +901,8 @@ fn main() {
                         true,
                         Some(err),
                     );
-                    std::process::exit(1);
+                    handle.wait();
+                    return 1;
                 }
 
                 emit_progress(
@@ -685,6 +919,7 @@ fn main() {
                     break;
                 }
             }
+            handle.wait();
 
             if !args.progress_json {
                 let out_file = output_dir.join(format!("{}.{}", filename, final_format.extension()));
@@ -692,4 +927,5 @@ fn main() {
             }
         }
     }
+    0
 }

@@ -635,6 +635,11 @@ impl PhotoTrajectory {
         }
     }
 
+    /// See [`crate::trajectory::Trajectory::ensure_capacity`].
+    pub fn ensure_capacity(&mut self, links: usize) {
+        self.capacity = self.capacity.max(links);
+    }
+
     pub fn len(&self) -> usize {
         self.links.len()
     }

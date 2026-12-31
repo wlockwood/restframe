@@ -9,3 +9,4 @@ pub mod options;
 mod projected;
 pub mod mesh;
 pub mod timing;
+pub mod batch;

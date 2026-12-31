@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -107,6 +108,8 @@ pub struct VideoSequence {
     /// the whole thing.
     track_cache: Mutex<LruCache<TrackFrame>>,
     extraction_done: Arc<AtomicBool>,
+    /// Why FFmpeg stopped early. Set before `extraction_done`.
+    extraction_error: Arc<Mutex<Option<String>>>,
     child_proc: Arc<Mutex<Option<std::process::Child>>>,
 }
 
@@ -115,9 +118,12 @@ impl VideoSequence {
     pub fn open(video_path: &Path) -> Result<Self, String> {
         let meta = probe_video(video_path)?;
 
+        // A batch and the preview can open videos in the same millisecond.
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
         let session_id = format!(
-            "teffy_vid_{}_{}",
+            "teffy_vid_{}_{}_{}",
             std::process::id(),
+            OPENED.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -146,6 +152,8 @@ impl VideoSequence {
 
         let extraction_done = Arc::new(AtomicBool::new(false));
         let extraction_flag = Arc::clone(&extraction_done);
+        let extraction_error = Arc::new(Mutex::new(None));
+        let error_slot = Arc::clone(&extraction_error);
         let child_proc: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
         let child_for_thread = Arc::clone(&child_proc);
         let temp_dir_clone = temp_dir.clone();
@@ -162,7 +170,7 @@ impl VideoSequence {
             let mut cmd = Command::new("ffmpeg");
             configure_background_command(&mut cmd);
             let spawned = cmd
-                .arg("-y")
+                .args(["-y", "-nostdin", "-nostats", "-loglevel", "error"])
                 .arg("-i")
                 .arg(&video_path_buf)
                 .arg("-r")
@@ -183,11 +191,20 @@ impl VideoSequence {
                 .arg("-f")
                 .arg("image2")
                 .arg(&track_pattern)
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn();
 
-            if let Ok(child) = spawned {
+            let mut failure = None;
+            if let Ok(mut child) = spawned {
+                let diagnostics = child.stderr.take().map(|mut pipe| {
+                    thread::spawn(move || {
+                        let mut text = Vec::new();
+                        let _ = pipe.read_to_end(&mut text);
+                        text
+                    })
+                });
                 if let Ok(mut lock) = child_for_thread.lock() {
                     *lock = Some(child);
                 }
@@ -196,16 +213,33 @@ impl VideoSequence {
                     let mut lock = child_for_thread.lock().unwrap();
                     if let Some(c) = lock.as_mut() {
                         match c.try_wait() {
-                            Ok(Some(_status)) => break,
+                            Ok(Some(status)) => {
+                                failure = (!status.success()).then(|| status.to_string());
+                                break;
+                            }
                             Ok(None) => {}
-                            Err(_) => break,
+                            Err(e) => {
+                                failure = Some(e.to_string());
+                                break;
+                            }
                         }
                     } else {
                         break;
                     }
                 }
+                let text = diagnostics.and_then(|reader| reader.join().ok()).unwrap_or_default();
+                if let Some(reason) = &mut failure {
+                    let text = String::from_utf8_lossy(&text);
+                    // A damaged file repeats itself; the last lines say why FFmpeg gave up.
+                    let mut tail: Vec<_> = text.lines().rev().take(3).collect();
+                    tail.reverse();
+                    *reason = format!("{reason}: {}", tail.join(" "));
+                }
+            } else if let Err(e) = spawned {
+                failure = Some(format!("could not start FFmpeg: {e}"));
             }
-            extraction_flag.store(true, Ordering::Relaxed);
+            *error_slot.lock().unwrap() = failure;
+            extraction_flag.store(true, Ordering::Release);
         });
 
         // Wait up to 2 seconds or until the first frame is ready
@@ -220,7 +254,8 @@ impl VideoSequence {
 
         if !first_frame_path.exists() && extraction_done.load(Ordering::Relaxed) {
             let _ = fs::remove_dir_all(&temp_dir);
-            return Err("FFmpeg failed to extract video frames. Ensure FFmpeg is installed and media is valid.".to_string());
+            let reason = extraction_error.lock().unwrap().take().unwrap_or_else(|| "no frames found".into());
+            return Err(format!("FFmpeg could not extract any frames ({reason})"));
         }
 
         let first_fb = Self::load_frame_file(&first_frame_path);
@@ -245,8 +280,46 @@ impl VideoSequence {
             max_cached_frames,
             track_cache: Mutex::new(LruCache::new(max_cached_track)),
             extraction_done,
+            extraction_error,
             child_proc,
         })
+    }
+
+    /// Wait for every frame to be on disk, then trust what was extracted over
+    /// what the container claimed. Variable-rate clips rarely agree with
+    /// ffprobe's count, and an unattended render should not guess.
+    ///
+    /// `check` runs while waiting and can stop the wait with a reason. Returns a
+    /// warning when noticeably less was decoded than the container promises.
+    pub fn finish_extraction(
+        &mut self,
+        check: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        while !self.extraction_done.load(Ordering::Acquire) {
+            check()?;
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Some(reason) = self.extraction_error.lock().unwrap().take() {
+            return Err(format!("FFmpeg could not decode the whole video ({reason})"));
+        }
+        let track_path = |n: usize| self.temp_dir.join(format!("track_{:06}.pgm", n + 1));
+        let count = (0..)
+            .take_while(|&n| self.frame_path(n).exists() && track_path(n).exists())
+            .count();
+        if count == 0 {
+            return Err("FFmpeg extracted no frames".into());
+        }
+        let (width, height) = image::image_dimensions(self.frame_path(0))
+            .map_err(|e| format!("Could not read the first extracted frame: {e}"))?;
+        self.metadata.width = width;
+        self.metadata.height = height;
+        self.metadata.frame_count = count;
+
+        let decoded = count as f64 / f64::from(self.metadata.fps.max(0.001));
+        let promised = self.metadata.duration_secs;
+        Ok((promised - decoded > 1.0 && decoded < promised * 0.9).then(|| {
+            format!("Only {decoded:.1} s of a {promised:.1} s source could be decoded")
+        }))
     }
 
     pub fn frame_count(&self) -> usize {
@@ -407,7 +480,19 @@ impl Drop for VideoSequence {
                 let _ = c.wait();
             }
         }
-        let _ = fs::remove_dir_all(&self.temp_dir);
+        // Gigabytes of frames, so do not give up on a momentary scanner lock.
+        for attempt in 0..10 {
+            match fs::remove_dir_all(&self.temp_dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    if attempt == 9 {
+                        eprintln!("Could not delete {} ({e})", self.temp_dir.display());
+                    } else {
+                        thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+                _ => break,
+            }
+        }
     }
 }
 
@@ -523,12 +608,25 @@ fn apply_rotation(width: u32, height: u32, rotation_deg: f64) -> (u32, u32) {
     }
 }
 
+/// The fastest rate phones and action cameras record at, with some slack.
+const MAX_PLAUSIBLE_FPS: f32 = 480.5;
+
+/// `30000/1001` or `25`, and zero for ffprobe's `0/0`.
+fn parse_rate(text: &str) -> f32 {
+    let (num, den) = text.split_once('/').unwrap_or((text, "1"));
+    match (num.parse::<f32>(), den.parse::<f32>()) {
+        (Ok(num), Ok(den)) if num > 0.0 && den > 0.0 => num / den,
+        _ => 0.0,
+    }
+}
+
 /// Parse `ffprobe -of default=noprint_wrappers=1` output into display-oriented
 /// `(width, height, fps, duration, nb_frames)`.
 fn parse_probe_output(out_str: &str) -> Result<(u32, u32, f32, f64, usize), String> {
     let mut width = 0u32;
     let mut height = 0u32;
-    let mut fps = 24.0f32;
+    let mut fps = 0.0f32;
+    let mut average_fps = 0.0f32;
     let mut duration = 0.0f64;
     let mut nb_frames = 0usize;
     let mut rotation = 0.0f64;
@@ -542,17 +640,8 @@ fn parse_probe_output(out_str: &str) -> Result<(u32, u32, f32, f64, usize), Stri
         match k {
             "width" => width = v.parse().unwrap_or(0),
             "height" => height = v.parse().unwrap_or(0),
-            "r_frame_rate" => {
-                if let Some((num_s, den_s)) = v.split_once('/') {
-                    let num: f32 = num_s.parse().unwrap_or(24.0);
-                    let den: f32 = den_s.parse().unwrap_or(1.0);
-                    if den > 0.0 {
-                        fps = num / den;
-                    }
-                } else if let Ok(val) = v.parse() {
-                    fps = val;
-                }
-            }
+            "r_frame_rate" => fps = parse_rate(v),
+            "avg_frame_rate" => average_fps = parse_rate(v),
             "duration" => {
                 if let Ok(d) = v.parse::<f64>() {
                     if d > duration {
@@ -578,6 +667,15 @@ fn parse_probe_output(out_str: &str) -> Result<(u32, u32, f32, f64, usize), Stri
 
     let (width, height) = apply_rotation(width, height, rotation);
 
+    // Some WebM and screen recordings report their timebase, such as 1000/1,
+    // as the frame rate. Extracting at that would write each frame many times.
+    if (fps <= 0.0 || fps > MAX_PLAUSIBLE_FPS) && average_fps > 0.0 {
+        fps = average_fps;
+    }
+    if fps <= 0.0 {
+        fps = 24.0;
+    }
+
     if nb_frames == 0 {
         nb_frames = (duration * fps as f64).round() as usize;
     }
@@ -597,7 +695,7 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
         .arg("-select_streams")
         .arg("v:0")
         .arg("-show_entries")
-        .arg("stream=width,height,r_frame_rate,nb_frames,duration")
+        .arg("stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,duration")
         .arg("-show_entries")
         .arg("stream_side_data=rotation")
         .arg("-show_entries")
@@ -611,10 +709,11 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
         .map_err(|e| format!("Failed to run ffprobe: {}. Please ensure FFmpeg is on PATH.", e))?;
 
     if !output.status.success() {
-        return Err(format!(
-            "ffprobe failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        let reason = String::from_utf8_lossy(&output.stderr);
+        // The last line is the verdict: the path, then what is wrong with it.
+        let verdict = reason.lines().rev().map(str::trim).find(|line| !line.is_empty()).unwrap_or("no reason given");
+        let prefix = format!("{}: ", path.display());
+        return Err(format!("FFmpeg cannot read this file ({})", verdict.strip_prefix(&prefix).unwrap_or(verdict)));
     }
 
     let out_str = String::from_utf8_lossy(&output.stdout);
@@ -786,6 +885,17 @@ mod tests {
         assert_eq!(apply_rotation(1920, 1080, 0.0), (1920, 1080));
         assert_eq!(apply_rotation(1920, 1080, 180.0), (1920, 1080));
         assert_eq!(apply_rotation(1920, 1080, f64::NAN), (1920, 1080));
+    }
+
+    #[test]
+    fn a_timebase_reported_as_the_rate_falls_back_to_the_average() {
+        let probe = |rates: &str| {
+            parse_probe_output(&format!("width=640\nheight=480\n{rates}\nduration=2.0")).unwrap()
+        };
+        let (_, _, fps, _, frames) = probe("r_frame_rate=1000/1\navg_frame_rate=30/1");
+        assert_eq!((fps, frames), (30.0, 60));
+        assert_eq!(probe("r_frame_rate=240/1\navg_frame_rate=30/1").2, 240.0);
+        assert_eq!(probe("r_frame_rate=0/0\navg_frame_rate=0/0").2, 24.0);
     }
 
     #[test]

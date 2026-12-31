@@ -1,0 +1,486 @@
+//! The side panel that runs the current settings over many videos.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use crossbeam_channel::{Receiver, TryRecvError};
+use eframe::egui;
+use teffy::engine::batch::{self, BatchEvent, BatchJob, BatchSettings, Outcome};
+use teffy::engine::export::ExportFormat;
+use teffy::engine::options::{CANVASES, SOLVERS};
+use teffy::engine::pipeline::GuiParams;
+use teffy::progress::Progress;
+use teffy::solver::TrackSolver;
+
+use crate::app::{export_format_combo, reveal_in_file_manager, show_phase_rows, theme, time_text};
+
+#[derive(Clone, PartialEq)]
+enum Row {
+    Waiting,
+    Preparing,
+    Rendering,
+    Finished(Outcome),
+}
+
+struct Run {
+    events: Receiver<(usize, BatchEvent)>,
+    cancel: Arc<AtomicBool>,
+    worker: JoinHandle<()>,
+    current: usize,
+    timing: Option<Arc<Progress>>,
+}
+
+pub struct BatchPanel {
+    inputs: Vec<PathBuf>,
+    jobs: Vec<BatchJob>,
+    rows: Vec<Row>,
+    /// What `jobs` was planned for, because planning reads the disk.
+    planned: Option<(ExportFormat, Option<PathBuf>)>,
+    /// Result of the last folder scan or drop, when it needs explaining.
+    message: Option<String>,
+    beside_source: bool,
+    folder: PathBuf,
+    overwrite: bool,
+    run: Option<Run>,
+}
+
+impl BatchPanel {
+    pub fn new(folder: PathBuf) -> Self {
+        Self {
+            inputs: Vec::new(),
+            jobs: Vec::new(),
+            rows: Vec::new(),
+            planned: None,
+            message: None,
+            beside_source: true,
+            folder,
+            overwrite: false,
+            run: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// Something is running, or finished and not yet dismissed.
+    pub fn has_status(&self) -> bool {
+        self.is_running() || self.rows.iter().any(|row| matches!(row, Row::Finished(_)))
+    }
+
+    pub fn dismiss(&mut self) {
+        if !self.is_running() {
+            self.rows.fill(Row::Waiting);
+            self.planned = None;
+        }
+    }
+
+    /// Add video files and the videos inside folders. Returns how many were found.
+    pub fn add(&mut self, paths: &[PathBuf]) -> usize {
+        if self.is_running() {
+            return 0;
+        }
+        let (mut found, mut left_out, mut errors) = (Vec::new(), 0, Vec::new());
+        for path in paths {
+            if path.is_dir() {
+                match batch::videos_in_folder(path) {
+                    Ok(scan) => {
+                        left_out += scan.left_out;
+                        found.extend(scan.videos);
+                    }
+                    Err(e) => errors.push(format!("Could not read {}: {e}", path.display())),
+                }
+            } else if batch::is_video(path) {
+                found.push(path.clone());
+            }
+        }
+        if left_out > 0 {
+            errors.push(format!("Left out {left_out} earlier Teffy results."));
+        }
+        if found.is_empty() {
+            errors.push("No videos found.".into());
+        }
+        self.message = (!errors.is_empty()).then(|| errors.join(" "));
+        let count = found.len();
+        self.inputs.extend(found);
+        self.planned = None;
+        count
+    }
+
+    fn settings(&self, params: GuiParams, format: ExportFormat, retain_audio: bool) -> BatchSettings {
+        BatchSettings {
+            output_dir: (!self.beside_source).then(|| self.folder.clone()),
+            format,
+            retain_audio,
+            overwrite: self.overwrite,
+            params,
+        }
+    }
+
+    fn replan(&mut self, settings: &BatchSettings) {
+        self.jobs = batch::plan(&self.inputs, settings);
+        self.inputs = self.jobs.iter().map(|job| job.input.clone()).collect();
+        self.rows = vec![Row::Waiting; self.jobs.len()];
+        self.planned = Some((settings.format, settings.output_dir.clone()));
+    }
+
+    fn start(&mut self, settings: BatchSettings, ctx: &egui::Context) {
+        self.replan(&settings);
+        let (sender, events) = crossbeam_channel::unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let jobs = self.jobs.clone();
+        let stop = Arc::clone(&cancel);
+        let ctx = ctx.clone();
+        let worker = std::thread::spawn(move || {
+            teffy::priority::lower_current_thread_priority();
+            batch::run(&jobs, &settings, &stop, &mut |index, event| {
+                let _ = sender.send((index, event));
+                ctx.request_repaint();
+            });
+        });
+        self.run = Some(Run { events, cancel, worker, current: 0, timing: None });
+    }
+
+    /// Take in what the worker has reported since the last frame.
+    pub fn poll(&mut self) {
+        let Some(run) = &mut self.run else { return };
+        loop {
+            match run.events.try_recv() {
+                Ok((index, event)) => {
+                    run.current = index;
+                    self.rows[index] = match event {
+                        BatchEvent::Preparing => {
+                            run.timing = None;
+                            Row::Preparing
+                        }
+                        BatchEvent::Rendering { timing, .. } => {
+                            run.timing = Some(timing);
+                            Row::Rendering
+                        }
+                        BatchEvent::Finished(outcome) => {
+                            run.timing = None;
+                            Row::Finished(outcome)
+                        }
+                    };
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(run) = self.run.take() {
+            let _ = run.worker.join();
+        }
+        // The button counts what is still to do, such as failed videos.
+        for job in &mut self.jobs {
+            job.exists = job.output.exists();
+        }
+    }
+
+    /// Stop and wait, so the extracted frames of the current video are deleted.
+    pub fn shutdown(&mut self) {
+        if let Some(run) = self.run.take() {
+            run.cancel.store(true, Ordering::Relaxed);
+            let _ = run.worker.join();
+        }
+    }
+
+    fn count(&self, wanted: impl Fn(&Outcome) -> bool) -> usize {
+        self.rows.iter().filter(|row| matches!(row, Row::Finished(outcome) if wanted(outcome))).count()
+    }
+
+    pub fn show_status(&self, ui: &mut egui::Ui) {
+        let total = self.rows.len();
+        let finished = self.count(|_| true);
+        if let Some(run) = &self.run {
+            let cancelling = run.cancel.load(Ordering::Relaxed);
+            let name = self.jobs.get(run.current).map_or(String::new(), |job| file_name(&job.input));
+            let snapshot = run.timing.as_ref().and_then(|timing| timing.snapshot());
+            let share = snapshot.as_ref().and_then(|run| {
+                let eta = run.remaining?.as_secs_f64();
+                let elapsed = run.elapsed.as_secs_f64();
+                Some(elapsed / (elapsed + eta).max(0.001))
+            }).unwrap_or(0.0);
+            ui.horizontal_wrapped(|ui| {
+                let title = if cancelling {
+                    "Cancelling batch".to_string()
+                } else {
+                    format!("Batch · video {} of {total}", (run.current + 1).min(total))
+                };
+                ui.label(egui::RichText::new(title).strong());
+                ui.label(name);
+                if let Some(eta) = snapshot.and_then(|run| run.remaining).filter(|_| !cancelling) {
+                    ui.label(egui::RichText::new(format!("ETA {} for this video", time_text(eta))).monospace());
+                }
+            });
+            let fraction = (finished as f64 + share.min(0.99)) / total.max(1) as f64;
+            ui.add(egui::ProgressBar::new(fraction as f32).show_percentage())
+                .on_hover_text("Share of the batch, counting every video equally.");
+        } else if finished > 0 {
+            let failed = self.count(|outcome| matches!(outcome, Outcome::Failed(_)));
+            let mut parts = vec![format!("{} saved", self.count(|outcome| matches!(outcome, Outcome::Done { .. })))];
+            for (count, label) in [
+                (self.count(|outcome| *outcome == Outcome::Skipped), "skipped"),
+                (failed, "failed"),
+                (self.count(|outcome| *outcome == Outcome::Cancelled), "cancelled"),
+            ] {
+                if count > 0 {
+                    parts.push(format!("{count} {label}"));
+                }
+            }
+            let tint = if failed > 0 { theme::DANGER } else { theme::OK };
+            ui.label(egui::RichText::new(format!("Batch finished: {}", parts.join(", "))).strong().color(tint));
+        }
+    }
+
+    /// Draws the panel. Returns true when the user wants to go back.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        params: GuiParams,
+        format: &mut ExportFormat,
+        retain_audio: &mut bool,
+        blocked: Option<&str>,
+    ) -> bool {
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.heading("Batch videos");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.button("Back to settings").clicked();
+            });
+        });
+        ui.separator();
+
+        if self.has_status() {
+            self.show_status(ui);
+            if let Some(run) = &self.run {
+                let cancelling = run.cancel.load(Ordering::Relaxed);
+                let label = if cancelling { "Cancelling…" } else { "Cancel batch" };
+                if ui.add_enabled(!cancelling, egui::Button::new(label))
+                    .on_hover_text("Stop now. Finished videos are kept.")
+                    .clicked()
+                {
+                    run.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            ui.separator();
+        }
+
+        let running = self.is_running();
+        egui::ScrollArea::vertical().id_salt("batch_controls").show(ui, |ui| {
+            if !running {
+                self.show_setup(ui, params, format, retain_audio, blocked);
+            }
+            self.show_list(ui);
+            if let Some(phases) = self.run.as_ref().and_then(|run| run.timing.as_ref()).and_then(|t| t.snapshot()) {
+                ui.separator();
+                show_phase_rows(ui, "Current video", &phases);
+            }
+        });
+        close
+    }
+
+    fn show_setup(
+        &mut self,
+        ui: &mut egui::Ui,
+        params: GuiParams,
+        format: &mut ExportFormat,
+        retain_audio: &mut bool,
+        blocked: Option<&str>,
+    ) {
+        ui.horizontal(|ui| {
+            if ui.button("Add videos…").on_hover_text("Select one or more video files").clicked() {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Video files", batch::VIDEO_EXTENSIONS)
+                    .pick_files();
+                if let Some(paths) = picked {
+                    self.add(&paths);
+                }
+            }
+            if ui.button("Add folder…").on_hover_text("Add every video directly inside a folder").clicked() {
+                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                    self.add(&[path]);
+                }
+            }
+            if ui.add_enabled(!self.inputs.is_empty(), egui::Button::new("Clear")).clicked() {
+                self.inputs.clear();
+                self.message = None;
+                self.planned = None;
+            }
+        });
+        if let Some(message) = &self.message {
+            ui.label(egui::RichText::new(message).small().color(theme::WARN));
+        }
+        ui.separator();
+
+        ui.label("Save results");
+        ui.radio_value(&mut self.beside_source, true, "Beside each video");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.beside_source, false, "In one folder");
+            if !self.beside_source {
+                if ui.button("Browse…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_directory(&self.folder).pick_folder() {
+                        self.folder = path;
+                    }
+                }
+                let folder = self.folder.to_string_lossy();
+                ui.add(egui::Label::new(egui::RichText::new(folder.as_ref()).monospace()).truncate())
+                    .on_hover_text(folder.as_ref());
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Format");
+            export_format_combo(ui, "batch_fmt_combo", format);
+        });
+        ui.checkbox(retain_audio, "Keep audio");
+        ui.checkbox(&mut self.overwrite, "Replace existing results")
+            .on_hover_text("When off, videos that already have a result are skipped, even if it was made with other settings.");
+
+        ui.separator();
+        ui.label(egui::RichText::new(describe(&params)).color(theme::ACCENT))
+            .on_hover_text("Every video uses the settings from the main panel, as they are when you start.");
+        if params.panogif && params.pano.solver == TrackSolver::AffineLk {
+            ui.label(egui::RichText::new(
+                "Affine LK fails on videos with cuts or whip pans. KLT + rotation BA copes with more footage.",
+            ).small().color(theme::INK_MID));
+        }
+
+        let settings = self.settings(params, *format, *retain_audio);
+        if self.planned.as_ref() != Some(&(settings.format, settings.output_dir.clone())) {
+            self.replan(&settings);
+        }
+        let ready = self.jobs.iter()
+            .filter(|job| job.problem.is_none() && (self.overwrite || !job.exists))
+            .count();
+        ui.horizontal(|ui| {
+            let label = match ready {
+                1 => "Process 1 video".to_string(),
+                _ => format!("Process {ready} videos"),
+            };
+            let reason = blocked.unwrap_or(if self.jobs.is_empty() {
+                "Add some videos first."
+            } else {
+                "Every video already has a result. Turn on Replace existing results to redo them."
+            });
+            if ui.add_enabled(ready > 0 && blocked.is_none(), egui::Button::new(label))
+                .on_disabled_hover_text(reason)
+                .clicked()
+            {
+                self.start(settings, ui.ctx());
+            }
+            if self.count(|outcome| matches!(outcome, Outcome::Done { .. })) > 0
+                && ui.button("Show in folder").clicked()
+            {
+                let saved = self.rows.iter().position(|row| matches!(row, Row::Finished(Outcome::Done { .. })));
+                if let Some(folder) = saved.and_then(|index| self.jobs[index].output.parent()) {
+                    reveal_in_file_manager(folder);
+                }
+            }
+        });
+        ui.separator();
+    }
+
+    fn show_list(&mut self, ui: &mut egui::Ui) {
+        if self.jobs.is_empty() {
+            ui.label(egui::RichText::new("Add videos or a folder, or drop them on the window.").color(theme::INK_DIM));
+            return;
+        }
+        let running = self.is_running();
+        let mut remove = None;
+        for (index, (job, row)) in self.jobs.iter().zip(&self.rows).enumerate() {
+            let (status, tint, detail) = match row {
+                Row::Preparing => ("Reading video", theme::WARN, None),
+                Row::Rendering => ("Processing", theme::ACCENT, None),
+                Row::Finished(Outcome::Done { warning: None }) => ("Saved", theme::OK, None),
+                Row::Finished(Outcome::Done { warning }) => ("Saved, check it", theme::WARN, warning.as_deref()),
+                Row::Finished(Outcome::Skipped) => ("Skipped", theme::INK_DIM, None),
+                Row::Finished(Outcome::Failed(reason)) => ("Failed", theme::DANGER, Some(reason.as_str())),
+                Row::Finished(Outcome::Cancelled) => ("Cancelled", theme::INK_DIM, None),
+                Row::Waiting if job.problem.is_some() => ("Cannot run", theme::DANGER, job.problem.as_deref()),
+                Row::Waiting if job.exists && self.overwrite => ("Will be replaced", theme::WARN, None),
+                Row::Waiting if job.exists => ("Has a result, will be skipped", theme::INK_DIM, None),
+                Row::Waiting => ("Waiting", theme::INK_DIM, None),
+            };
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !running && ui.small_button("×").on_hover_text("Remove from the batch").clicked() {
+                        remove = Some(index);
+                    }
+                    ui.label(egui::RichText::new(status).small().color(tint));
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(file_name(&job.input)).truncate())
+                            .on_hover_text(format!("{}\nSaves to {}", job.input.display(), job.output.display()));
+                    });
+                });
+            });
+            if let Some(detail) = detail {
+                ui.label(egui::RichText::new(detail).small().color(tint));
+            }
+        }
+        if let Some(index) = remove {
+            self.inputs.remove(index);
+            self.planned = None;
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+fn describe(params: &GuiParams) -> String {
+    if params.panogif {
+        let solver = SOLVERS.iter().find(|choice| choice.0 == params.pano.solver).map_or("", |choice| choice.2);
+        let canvas = CANVASES.iter().find(|choice| choice.0 == params.pano.canvas).map_or("", |choice| choice.2);
+        return format!("Panogif · {solver} · {canvas}");
+    }
+    let mut text = "Border fill".to_string();
+    if params.rotation_degrees != 0.0 {
+        text += &format!(" · rotated {:.1}°", params.rotation_degrees);
+    }
+    if params.scale != 1.0 {
+        text += &format!(" · scaled {:.2}×", params.scale);
+    }
+    if params.pan_x != 0.0 || params.pan_y != 0.0 {
+        text += &format!(" · shifted {:.0}, {:.0}", params.pan_x, params.pan_y);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn a_batch_reports_every_video_and_can_be_repeated() {
+        let dir = std::env::temp_dir().join(format!("teffy-batch-panel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=12:d=1", "-pix_fmt", "yuv420p"])
+            .arg(dir.join("good.mp4"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::write(dir.join("bad.mp4"), "not a video").unwrap();
+
+        let ctx = egui::Context::default();
+        let mut panel = BatchPanel::new(dir.clone());
+        assert_eq!(panel.add(std::slice::from_ref(&dir)), 2);
+        let finish = |panel: &mut BatchPanel| {
+            panel.start(panel.settings(GuiParams::default(), ExportFormat::Mp4H264, true), &ctx);
+            while panel.is_running() {
+                panel.poll();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panel.rows.clone()
+        };
+        let rows = finish(&mut panel);
+        assert!(matches!(rows[0], Row::Finished(Outcome::Failed(_))));
+        assert!(rows[1] == Row::Finished(Outcome::Done { warning: None }));
+        assert!(dir.join("good_teffy.mp4").is_file());
+        assert!(finish(&mut panel)[1] == Row::Finished(Outcome::Skipped));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

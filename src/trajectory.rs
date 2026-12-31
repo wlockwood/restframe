@@ -149,6 +149,12 @@ impl Trajectory {
         self.links.clear();
     }
 
+    /// Make room for every link of a clip. Work that walks the whole shot would
+    /// otherwise evict and re-solve the tail of a long one on every frame.
+    pub fn ensure_capacity(&mut self, links: usize) {
+        self.capacity = self.capacity.max(links);
+    }
+
     pub fn get(&self, n: FrameIx) -> Option<Link> {
         self.links.get(&n).copied()
     }
@@ -299,6 +305,16 @@ mod tests {
             warp: Mat3::translation(dx, dy),
             confidence: 1.0,
         }
+    }
+
+    #[test]
+    fn growing_the_capacity_keeps_every_link_of_a_long_clip() {
+        let mut t = Trajectory::new(64);
+        t.ensure_capacity(200);
+        for n in 0..200 {
+            t.insert(n, shift(1.0, 0.0), 0);
+        }
+        assert_eq!(t.reach(0), (0, 200));
     }
 
     #[test]

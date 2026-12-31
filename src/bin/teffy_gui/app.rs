@@ -15,6 +15,7 @@ use teffy::engine::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, 
 use teffy::tracking::TrackModel;
 use teffy::engine::sequence::{ImageSequence, MediaSequence};
 use teffy::engine::video::VideoSequence;
+use crate::batch::BatchPanel;
 use teffy::params::{DebugView, FallbackFill, MotionMode, TransformMode};
 
 /// Shortest gap between two audio restarts while scrubbing.
@@ -22,6 +23,8 @@ const AUDIO_SEEK_COALESCE: std::time::Duration = std::time::Duration::from_milli
 
 /// Maximum width or height for a preview texture.
 const MAX_PREVIEW_DIM: usize = 8192;
+/// Tilt that gives the demo clip a border to fill.
+const DEMO_TILT: f64 = 5.0;
 const PRERENDER_DIM: usize = 720;
 const PRERENDER_BUDGET: usize = 384 * 1024 * 1024;
 
@@ -171,7 +174,7 @@ impl PreviewCache {
 }
 
 /// Frame rate as an editor writes it: `23.98`, `25`, `59.94`.
-fn time_text(time: std::time::Duration) -> String {
+pub(crate) fn time_text(time: std::time::Duration) -> String {
     let seconds = time.as_secs();
     match seconds {
         0 if time.is_zero() => "0s".into(),
@@ -182,7 +185,7 @@ fn time_text(time: std::time::Duration) -> String {
     }
 }
 
-fn show_phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
+pub(crate) fn show_phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
     egui::CollapsingHeader::new(title)
         .default_open(true)
         .show(ui, |ui| {
@@ -368,8 +371,30 @@ fn track_model_label(model: TrackModel) -> &'static str {
     }
 }
 
+pub(crate) fn export_format_combo(ui: &mut egui::Ui, salt: &str, format: &mut ExportFormat) {
+    egui::ComboBox::from_id_salt(salt)
+        .truncate()
+        .selected_text(format.label())
+        .show_ui(ui, |ui| {
+            ui.selectable_value(format, ExportFormat::Gif, ExportFormat::Gif.label())
+                .on_hover_text("High-quality animated GIF (.gif) with optimized differential palette — ideal for looping Panogif animations");
+            ui.selectable_value(format, ExportFormat::Mp4H264, ExportFormat::Mp4H264.label())
+                .on_hover_text("MP4 container with H.264 video encoding and AAC audio — universally compatible");
+            ui.selectable_value(format, ExportFormat::Mp4H265, ExportFormat::Mp4H265.label())
+                .on_hover_text("MP4 container with H.265/HEVC video encoding and AAC audio — high efficiency and smaller file size");
+            ui.selectable_value(format, ExportFormat::MovProRes, ExportFormat::MovProRes.label())
+                .on_hover_text("QuickTime MOV with Apple ProRes 422 HQ and uncompressed PCM audio — editing/post-production master");
+            ui.selectable_value(format, ExportFormat::PngSequence, ExportFormat::PngSequence.label())
+                .on_hover_text("Lossless 8-bit PNG image sequence (one image file per frame)");
+            ui.selectable_value(format, ExportFormat::JpegSequence, ExportFormat::JpegSequence.label())
+                .on_hover_text("High-quality JPEG image sequence (one image file per frame)");
+            ui.selectable_value(format, ExportFormat::TiffSequence, ExportFormat::TiffSequence.label())
+                .on_hover_text("Uncompressed 8-bit TIFF image sequence (one image file per frame)");
+        });
+}
+
 /// Open a folder in the platform's file manager.
-fn reveal_in_file_manager(dir: &std::path::Path) {
+pub(crate) fn reveal_in_file_manager(dir: &std::path::Path) {
     #[cfg(windows)]
     let cmd = ("explorer", vec![dir.to_path_buf()]);
     #[cfg(target_os = "macos")]
@@ -453,7 +478,7 @@ fn format_timecode(frame: usize, fps: f32) -> String {
 /// into four near-identical ambers, two greens and two blues for what were
 /// conceptually single roles. The stage colours were also re-declared as local
 /// bindings inside the panel closure on every frame.
-mod theme {
+pub(crate) mod theme {
     use eframe::egui::Color32;
 
     /// Drives `Visuals::selection.bg_fill`, so it recolours every selectable
@@ -876,6 +901,9 @@ pub struct TeffyGuiApp {
     export_handle: Option<ExportHandle>,
     export_run: Option<ExportRun>,
     export_progress: Option<ExportProgress>,
+
+    show_batch_panel: bool,
+    batch: BatchPanel,
 }
 
 impl TeffyGuiApp {
@@ -937,6 +965,9 @@ impl TeffyGuiApp {
         let demo_seq = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(960, 540, 60)));
 
         let default_params = GuiParams::default();
+        let export_dir = saved.export_dir.unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_default().join("output")
+        });
         let mut app = Self {
             sequence: Some(demo_seq),
             current_frame: 0,
@@ -988,9 +1019,9 @@ impl TeffyGuiApp {
             decode_wait: None,
             current_cancel_token: Arc::new(AtomicBool::new(false)),
             show_export_panel: false,
-            export_dir: saved.export_dir.unwrap_or_else(|| {
-                std::env::current_dir().unwrap_or_default().join("output")
-            }),
+            batch: BatchPanel::new(export_dir.clone()),
+            show_batch_panel: false,
+            export_dir,
             export_filename: "teffy".to_string(),
             export_format: ExportFormat::Mp4H264,
             export_retain_audio: saved.export_retain_audio,
@@ -1005,7 +1036,7 @@ impl TeffyGuiApp {
         // Startup lands on the demo clip, which wants the same tilt the Demo
         // button gives it — otherwise the app opens showing a fill that has
         // nothing to fill.
-        app.params.rotation_degrees = 5.0;
+        app.params.rotation_degrees = DEMO_TILT;
         app.request_render();
         app
     }
@@ -1153,25 +1184,7 @@ impl TeffyGuiApp {
                     .on_hover_text("Enter the base filename for the export");
                 ui.horizontal(|ui| {
                     ui.label("Format");
-                    egui::ComboBox::from_id_salt("export_fmt_combo")
-                        .truncate()
-                        .selected_text(self.export_format.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.export_format, ExportFormat::Gif, ExportFormat::Gif.label())
-                                .on_hover_text("High-quality animated GIF (.gif) with optimized differential palette — ideal for looping Panogif animations");
-                            ui.selectable_value(&mut self.export_format, ExportFormat::Mp4H264, ExportFormat::Mp4H264.label())
-                                .on_hover_text("MP4 container with H.264 video encoding and AAC audio — universally compatible");
-                            ui.selectable_value(&mut self.export_format, ExportFormat::Mp4H265, ExportFormat::Mp4H265.label())
-                                .on_hover_text("MP4 container with H.265/HEVC video encoding and AAC audio — high efficiency and smaller file size");
-                            ui.selectable_value(&mut self.export_format, ExportFormat::MovProRes, ExportFormat::MovProRes.label())
-                                .on_hover_text("QuickTime MOV with Apple ProRes 422 HQ and uncompressed PCM audio — editing/post-production master");
-                            ui.selectable_value(&mut self.export_format, ExportFormat::PngSequence, ExportFormat::PngSequence.label())
-                                .on_hover_text("Lossless 8-bit PNG image sequence (one image file per frame)");
-                            ui.selectable_value(&mut self.export_format, ExportFormat::JpegSequence, ExportFormat::JpegSequence.label())
-                                .on_hover_text("High-quality JPEG image sequence (one image file per frame)");
-                            ui.selectable_value(&mut self.export_format, ExportFormat::TiffSequence, ExportFormat::TiffSequence.label())
-                                .on_hover_text("Uncompressed 8-bit TIFF image sequence (one image file per frame)");
-                        });
+                    export_format_combo(ui, "export_fmt_combo", &mut self.export_format);
                 });
 
                 ui.horizontal(|ui| {
@@ -1216,9 +1229,14 @@ impl TeffyGuiApp {
                 ui.separator();
 
                 ui.horizontal(|ui| {
-                    let ready = !self.export_filename.trim().is_empty();
+                    let batching = self.batch.is_running();
+                    let ready = !self.export_filename.trim().is_empty() && !batching;
                     if ui.add_enabled(ready, egui::Button::new("Export"))
-                        .on_disabled_hover_text("Enter an output filename.")
+                        .on_disabled_hover_text(if batching {
+                            "Wait for the batch to finish."
+                        } else {
+                            "Enter an output filename."
+                        })
                         .clicked()
                     {
                         let config = ExportConfig {
@@ -1756,6 +1774,7 @@ impl TeffyGuiApp {
     fn adopt_sequence(&mut self, seq: MediaSequence, fps: f32) {
         let count = seq.frame_count();
         self.playback_fps = fps;
+        self.params.rotation_degrees = self.source_rotation();
         self.sequence = Some(Arc::new(seq));
         self.current_frame = 0;
         self.export_start = 0;
@@ -1766,6 +1785,30 @@ impl TeffyGuiApp {
         self.begin_new_sequence();
         self.notice = None;
         self.request_render();
+    }
+
+    /// The chosen rotation, without the tilt that only the demo clip should have.
+    fn source_rotation(&self) -> f64 {
+        let demo = matches!(self.sequence.as_deref(), Some(MediaSequence::Demo(_)));
+        if demo && self.params.rotation_degrees == DEMO_TILT {
+            0.0
+        } else {
+            self.params.rotation_degrees
+        }
+    }
+
+    /// The current settings, minus views that are only meant for inspection.
+    fn batch_params(&self) -> GuiParams {
+        let mut params = self.params;
+        params.rotation_degrees = self.source_rotation();
+        params.debug = DebugView::Off;
+        params.pano.diagnostic = Diagnostic::None;
+        params
+    }
+
+    fn open_batch(&mut self) {
+        self.show_batch_panel = true;
+        self.show_export_panel = false;
     }
 
     /// Open a video file, reporting anything that goes wrong.
@@ -1823,7 +1866,7 @@ impl TeffyGuiApp {
 
     fn open_video_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Video files", &["mp4", "mov", "mkv", "avi", "webm", "m4v", "ts"])
+            .add_filter("Video files", teffy::engine::batch::VIDEO_EXTENSIONS)
             .pick_file()
         {
             self.load_video(&path);
@@ -1842,7 +1885,7 @@ impl TeffyGuiApp {
         self.adopt_sequence(MediaSequence::Demo(seq), fps);
         // The demo exists to show the fill working, which needs a tilt to make
         // holes. Real footage starts level.
-        self.params.rotation_degrees = 5.0;
+        self.params.rotation_degrees = DEMO_TILT;
         self.request_render();
     }
 
@@ -1851,13 +1894,26 @@ impl TeffyGuiApp {
     /// A media tool with no drop target makes people go looking for a menu.
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        let Some(path) = dropped.into_iter().find_map(|f| f.path) else {
+        let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
+        let Some(path) = paths.first() else {
             return;
         };
+        let video_folder = path.is_dir() && ImageSequence::from_directory(path).is_none()
+            && teffy::engine::batch::videos_in_folder(path).is_ok_and(|scan| !scan.videos.is_empty());
+        if self.show_batch_panel || paths.len() > 1 || video_folder {
+            if self.batch.is_running() {
+                self.report(Notice::warning("Videos cannot be added while a batch is running."));
+                return;
+            }
+            if self.batch.add(&paths) > 0 || self.show_batch_panel {
+                self.open_batch();
+                return;
+            }
+        }
         if path.is_dir() {
-            self.load_image_sequence(&path);
+            self.load_image_sequence(path);
         } else {
-            self.load_video(&path);
+            self.load_video(path);
         }
     }
 
@@ -1955,7 +2011,7 @@ impl TeffyGuiApp {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         if ui
-                            .small_button("✕")
+                            .small_button("×")
                             .on_hover_text("Dismiss  (Esc)")
                             .clicked()
                         {
@@ -2013,7 +2069,7 @@ fn paint_drop_hint(ctx: &egui::Context) {
     painter.text(
         card.center() + egui::vec2(0.0, 14.0),
         egui::Align2::CENTER_CENTER,
-        "A video file or a folder of numbered images",
+        "Videos, or a folder of videos or numbered images",
         egui::FontId::proportional(13.0),
         theme::INK_DIM,
     );
@@ -2031,6 +2087,18 @@ impl eframe::App for TeffyGuiApp {
             muted: self.audio_player.muted,
         };
         eframe::set_value(storage, "teffy_settings", &settings);
+    }
+
+    /// Exiting while a worker still holds a video would leave its frames on disk.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.current_cancel_token.store(true, Ordering::Relaxed);
+        if let Some(handle) = &self.export_handle {
+            handle.cancel();
+        }
+        self.batch.shutdown();
+        if let Some(handle) = self.export_handle.take() {
+            handle.wait();
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -2124,6 +2192,8 @@ impl TeffyGuiApp {
             if dismiss {
                 if self.show_export_panel {
                     self.show_export_panel = false;
+                } else if self.show_batch_panel {
+                    self.show_batch_panel = false;
                 } else {
                     self.notice = None;
                 }
@@ -2159,6 +2229,7 @@ impl TeffyGuiApp {
         self.update_playback();
         self.update_textures(ctx);
         self.start_next_pre_render();
+        self.batch.poll();
 
         if let Some(handle) = &self.export_handle {
             loop {
@@ -2268,6 +2339,15 @@ impl TeffyGuiApp {
                     self.load_demo();
                 }
 
+                if ui
+                    .add_enabled(self.ffmpeg_available, egui::Button::new("Batch videos…"))
+                    .on_hover_text("Process several videos, or a whole folder of them, with the current settings")
+                    .on_disabled_hover_text("Requires FFmpeg on PATH. Install it and restart Teffy.")
+                    .clicked()
+                {
+                    self.open_batch();
+                }
+
                 ui.separator();
 
                 let export_btn_label = if self.params.panogif {
@@ -2300,6 +2380,20 @@ impl TeffyGuiApp {
                     if self.export_handle.is_none() && ui.button("Dismiss").clicked() {
                         self.export_progress = None;
                         self.export_run = None;
+                    }
+                });
+            });
+        }
+
+        if (!self.show_batch_panel || self.show_export_panel) && self.batch.has_status() {
+            egui::TopBottomPanel::top("batch_status").show(ctx, |ui| {
+                self.batch.show_status(ui);
+                ui.horizontal(|ui| {
+                    if ui.button("Batch details").clicked() {
+                        self.open_batch();
+                    }
+                    if !self.batch.is_running() && ui.button("Dismiss").clicked() {
+                        self.batch.dismiss();
                     }
                 });
             });
@@ -2592,6 +2686,14 @@ impl TeffyGuiApp {
                 ui.add_space(6.0);
                 if self.show_export_panel {
                     self.show_export_controls(ui, pick_folder);
+                    return;
+                }
+                if self.show_batch_panel {
+                    let blocked = self.export_handle.is_some().then_some("Wait for the current export to finish.");
+                    let params = self.batch_params();
+                    if self.batch.show(ui, params, &mut self.export_format, &mut self.export_retain_audio, blocked) {
+                        self.show_batch_panel = false;
+                    }
                     return;
                 }
                 let timing = self.pre_render_progress.as_ref().or(self.progress.as_ref())
@@ -3314,7 +3416,7 @@ Auto-exposure and auto-white-balance drift otherwise leave the border a differen
 
         if self.is_playing || self.active_render.is_some() {
             ctx.request_repaint();
-        } else if self.export_handle.is_some() {
+        } else if self.export_handle.is_some() || self.batch.is_running() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         } else if self.pre_render_remaining.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -3369,6 +3471,38 @@ mod tests {
             assert_eq!(export_heading, export_open);
             assert_eq!(drop_hint, drag_hover);
         }
+    }
+
+    #[test]
+    fn dropping_several_videos_opens_a_batch_without_the_demo_tilt() {
+        let folder = std::env::temp_dir().join(format!("teffy-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let files = ["one.mp4", "two.mov"].map(|name| folder.join(name));
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut app = TeffyGuiApp::new_with_context(&ctx, None);
+        app.params.pano.diagnostic = Diagnostic::Tracks;
+        let dropped_files = files.iter()
+            .map(|path| egui::DroppedFile { path: Some(path.clone()), ..Default::default() })
+            .collect();
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1150.0, 740.0)));
+        let output = ctx.run(
+            egui::RawInput { screen_rect, dropped_files, ..Default::default() },
+            |ctx| app.update_editor(ctx, |_| None),
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+        let text: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+            _ => None,
+        }).collect();
+        for expected in ["Batch videos", "one.mp4", "two.mov", "Process 2 videos"] {
+            assert!(text.contains(&expected), "{expected} is missing from {text:?}");
+        }
+        assert_eq!(app.params.rotation_degrees, DEMO_TILT);
+        assert_eq!(app.batch_params().rotation_degrees, 0.0);
+        assert_eq!(app.batch_params().pano.diagnostic, Diagnostic::None);
     }
 
     #[test]

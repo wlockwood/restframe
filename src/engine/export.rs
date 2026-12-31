@@ -95,6 +95,7 @@ pub struct ExportHandle {
     pub progress_rx: Receiver<ExportProgress>,
     pub timing: Arc<Progress>,
     encoded_frames: Option<Arc<AtomicUsize>>,
+    worker: thread::JoinHandle<()>,
 }
 
 impl ExportHandle {
@@ -104,6 +105,68 @@ impl ExportHandle {
 
     pub fn cancel(&self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
+    }
+
+    /// Wait until the worker has let go of the source. The last progress event
+    /// arrives before that, and a process that exits in between leaves every
+    /// extracted frame of the video behind.
+    pub fn wait(self) {
+        let _ = self.worker.join();
+    }
+}
+
+/// Marks files and folders that are still being written.
+pub(super) const PARTIAL_MARK: &str = ".teffy-partial-";
+
+/// Rename, waiting out the short locks that virus scanners, players and sync
+/// clients take on new files.
+pub(super) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound && attempts < 15 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// A video under construction. It only takes its real name once it is whole, so
+/// a cancelled export neither leaves a truncated file nor destroys an older one.
+struct PartialFile {
+    path: PathBuf,
+    target: PathBuf,
+    keep: bool,
+}
+
+impl PartialFile {
+    fn new(config: &ExportConfig) -> Self {
+        let extension = config.format.extension();
+        let name = format!("{}{PARTIAL_MARK}{}.{extension}", config.filename, std::process::id());
+        Self {
+            path: config.output_dir.join(name),
+            target: config.output_dir.join(format!("{}.{extension}", config.filename)),
+            keep: false,
+        }
+    }
+
+    fn commit(mut self) -> Result<(), String> {
+        // Either it has its real name now, or it is the only copy of the result.
+        self.keep = true;
+        rename_with_retry(&self.path, &self.target).map_err(|e| format!(
+            "The export finished but could not be saved as {} ({e}). It is at {}",
+            self.target.display(), self.path.display(),
+        ))
+    }
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -131,7 +194,7 @@ pub fn start_export_cancellable(
     let worker_timing = Arc::clone(&timing);
     let encoded_frames = config.format.is_video().then(|| Arc::new(AtomicUsize::new(0)));
     let worker_frames = encoded_frames.clone();
-    thread::spawn(move || {
+    let worker = thread::spawn(move || {
         crate::priority::lower_current_thread_priority();
         let success = run_export(sequence, config, cancel_flag_thread, tx, &worker_timing, worker_frames);
         worker_timing.finish(success);
@@ -142,6 +205,7 @@ pub fn start_export_cancellable(
         progress_rx: rx,
         timing,
         encoded_frames,
+        worker,
     })
 }
 
@@ -245,11 +309,9 @@ fn run_export(
         None
     };
 
-    let mut ffmpeg_child = if is_video {
-        let out_file = config
-            .output_dir
-            .join(format!("{}.{}", config.filename, config.format.extension()));
-
+    // Declared before the encoder, which has to close the file first.
+    let partial = is_video.then(|| PartialFile::new(&config));
+    let mut ffmpeg_child = if let Some(partial) = &partial {
         let mut cmd = Command::new("ffmpeg");
         crate::priority::configure_background_command(&mut cmd);
         cmd.args(["-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1"])
@@ -348,8 +410,9 @@ fn run_export(
             _ => {}
         }
 
-        cmd.arg("-shortest");
-        cmd.arg(&out_file);
+        // No `-shortest`: the audio is already limited to the exported range, and
+        // a clip whose audio ends early must keep the rest of its picture.
+        cmd.arg(&partial.path);
         let counter = encoded_frames.expect("video export has an encoder counter");
         match VideoEncoder::spawn(&mut cmd, counter) {
             Ok(child) => Some(child),
@@ -487,7 +550,7 @@ fn run_export(
             _ => 0.0045,
         };
         encoder.finish(timing, &cancel_flag, total, seconds_per_frame * pixels)
-    });
+    }).map(|result| result.and_then(|()| partial.map_or(Ok(()), PartialFile::commit)));
 
     if let Some(p) = temp_audio_file {
         let _ = fs::remove_file(p);
@@ -566,6 +629,13 @@ impl VideoEncoder {
             timing.set(Stage::Finalizing, encoded.saturating_sub(already_encoded), queued + 1);
             match self.child.try_wait() {
                 Ok(Some(status)) if status.success() => {
+                    if let Some(reader) = self.progress_reader.take() {
+                        let _ = reader.join();
+                    }
+                    let encoded = self.encoded_frames.load(Ordering::Relaxed);
+                    if encoded < total {
+                        return Err(format!("FFmpeg encoded only {encoded} of {total} frames"));
+                    }
                     timing.set(Stage::Finalizing, queued + 1, queued + 1);
                     return Ok(());
                 }
