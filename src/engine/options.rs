@@ -8,6 +8,8 @@ pub struct PanoOptions {
     pub solver: TrackSolver,
     pub projection: Projection,
     pub canvas: CanvasMode,
+    /// Show the finished canvas on every frame instead of revealing it.
+    pub full_canvas: bool,
     pub live: LiveCompositeMode,
     pub diagnostic: Diagnostic,
     pub mesh: bool,
@@ -20,6 +22,7 @@ impl Default for PanoOptions {
             solver: TrackSolver::AffineLk,
             projection: Projection::Auto,
             canvas: CanvasMode::FirstWriter,
+            full_canvas: false,
             live: LiveCompositeMode::FullBox,
             diagnostic: Diagnostic::None,
             mesh: false,

@@ -694,10 +694,14 @@ impl CleanPlate {
         (first != NO_WRITER && first as usize <= frame).then(|| self.color[k])
     }
 
+    /// Draw `frame` over the canvas as revealed through frame `revealed`.
+    /// Pass the last frame there to show the finished canvas.
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         dst: &RowWriter<u8>,
         frame: usize,
+        revealed: usize,
         live: Option<&ImageView<'_, u8>>,
         path: &CameraPath,
         mode: LiveCompositeMode,
@@ -726,7 +730,7 @@ impl CleanPlate {
             // Each task owns its output row exclusively.
             let row = unsafe { dst.row(y as i32, x0 as i32, x1 as i32) };
             for x in x0..x1 {
-                let cell = self.cell(x, y, frame);
+                let cell = self.cell(x, y, revealed);
                 let base = cell.map_or(background, |c| blend(background, c, 1.0));
                 let live_pixel = geom.zip(live).and_then(|(g, view)| {
                     let r = g.rect;
@@ -784,7 +788,7 @@ impl CleanPlate {
                             (x, y.saturating_sub(1)),
                             (x, y + 1),
                         ] {
-                            let Some(bg) = self.cell(u, v, frame) else {
+                            let Some(bg) = self.cell(u, v, revealed) else {
                                 continue;
                             };
                             let p = self.plan.source(frame, g, u, v);
@@ -958,6 +962,7 @@ mod tests {
         plate.render(
             &out.writer(),
             0,
+            0,
             Some(&images[0].view()),
             &path,
             LiveCompositeMode::SubjectCutout,
@@ -1045,6 +1050,29 @@ mod tests {
         assert_eq!(plate.coverage(2), 1.0);
         assert!(plate.cell(25, 3, 2).is_some());
         assert!(plate.cell(25, 3, 0).is_none());
+        let live = pixel_image(20, 10, [200, 10, 10, 255]);
+        let draw = |frame, revealed| {
+            let mut out = pixel_image(30, 10, [0; 4]);
+            plate.render(
+                &out.writer(),
+                frame,
+                revealed,
+                Some(&live.view()),
+                &path,
+                LiveCompositeMode::FullBox,
+                Diagnostic::None,
+                [0.0, 0.0, 0.0, 1.0],
+                1.0,
+            );
+            [5, 25].map(|x| out.data[(3 * 30 + x) * 4..][..4].to_vec())
+        };
+        let (black, seen, now) = ([0, 0, 0, 255], [50, 80, 30, 255], [200, 10, 10, 255]);
+        assert_eq!(draw(0, 0), [now, black]);
+        // The finished canvas surrounds the live frame from the start, and
+        // also shows where tracking failed.
+        assert_eq!(draw(0, 2), [now, seen]);
+        assert_eq!(draw(1, 2), [seen, seen]);
+        assert_eq!(draw(2, 2), [seen, now]);
     }
 
     #[test]

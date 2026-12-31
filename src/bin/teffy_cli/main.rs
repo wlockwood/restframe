@@ -133,6 +133,7 @@ fn print_help() {
     println!("    --canvas-mode <MODE>     first-writer, medoid, motion-masked, ml");
     println!("                             Default: ml if MODNet and ONNX Runtime are installed, or else medoid.");
     println!("                             With affine-lk the default is always first-writer");
+    println!("    --full-canvas            Show the whole panorama from the first frame instead of revealing it");
     println!("    --live-mode <MODE>       box (default), feathered, subject, viewfinder");
     println!("    --diagnostic <VIEW>      none (default), tracks, matte, seam");
     println!("    --polish-to-canvas       Refine each frame against the revealed panorama");
@@ -291,6 +292,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--polish-to-canvas" => args.pano.polish = true,
             "--mesh" => args.pano.mesh = true,
+            "--full-canvas" => args.pano.full_canvas = true,
             "--track-solver" | "--projection" | "--canvas-mode" | "--live-mode"
             | "--diagnostic" | "--ml-models-dir" => {
                 i += 1;

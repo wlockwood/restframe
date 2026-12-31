@@ -91,6 +91,7 @@ The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ON
 | Solver | KLT tracks corners over time. DIS uses a dense grid of patches. RootSIFT matches distinctive details across large jumps. All three fit a global camera path with bundle adjustment (BA). |
 | Projection | Auto uses a cylinder for rotation sweeps over 45° and follows the dominant pan direction. Affine LK and homography fallback use a plane. |
 | Canvas | The default is the ML mask when [MODNet and ONNX Runtime](#ml-models-and-gpu) are installed, and Medoid otherwise. With Affine LK, the CLI always defaults to First view. First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
+| Whole panorama from the start | Shows the finished canvas on every frame and plays the current frame over it. Off by default, so the canvas is revealed as the camera moves. In the CLI, pass `--full-canvas`. |
 | Live frame | Full box preserves the frame. Feathered box softens its edges. Subject cutout and Subject + viewfinder work best with a clean plate. |
 | Overlay | Tracks shows accepted points in green and rejected points in red. Matte shows subject opacity. Seam difference amplifies misalignment and exposure changes. Overlays also appear in exports. |
 | Refine alignment | Optional translation refinement against the revealed background, capped at two pixels per axis. |
@@ -106,7 +107,7 @@ target/release/teffy-cli --video shot.mp4 --track-solver klt-ba --projection aut
 python tools/tracker_lab/render_grid.py shot.mp4 scratch/comparison
 ```
 
-Use `--help` for all choices, including `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
+Use `--help` for all choices, including `--full-canvas`, `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
 
 ### Batch processing
 

@@ -44,6 +44,7 @@ pub(super) fn legacy(p: &GuiParams) -> bool {
     p.pano.solver == TrackSolver::AffineLk
         && !p.pano.polish
         && p.pano.canvas == CanvasMode::FirstWriter
+        && !p.pano.full_canvas
         && p.pano.live == LiveCompositeMode::FullBox
         && p.pano.diagnostic == Diagnostic::None
 }
@@ -206,9 +207,11 @@ pub(super) fn render(
         _ => [0., 0., 0., 1.],
     };
     let n = index - lo;
+    let revealed = if opts.full_canvas { hi - lo } else { n };
     plate.render(
         &dst.writer(),
         n,
+        revealed,
         (params.panogif_show_live
             || matches!(
                 opts.diagnostic,
@@ -233,8 +236,8 @@ pub(super) fn render(
         projection: plan.projection,
         run_lo: lo as i64,
         run_hi: hi as i64,
-        through: Some(index as i64),
-        coverage: plate.coverage(n),
+        through: Some((lo + revealed) as i64),
+        coverage: plate.coverage(revealed),
         memory_bytes: plan.w * plan.h * 20,
         tracking: (all > 0).then(|| {
             (
@@ -249,6 +252,7 @@ pub(super) fn render(
 
 #[cfg(test)]
 mod tests {
+    use super::super::options::PanoOptions;
     use super::super::pipeline::render_frame;
     use super::*;
     use std::cell::Cell;
@@ -303,9 +307,18 @@ mod tests {
         let repeat = render_frame(3, &source, &params, &mut scratch).unwrap();
         assert_eq!(first.data, repeat.data);
         assert_eq!(source.reads.get(), reads + 2);
+        params.pano.full_canvas = true;
+        render_frame(0, &source, &params, &mut scratch).unwrap();
+        assert_eq!(scratch.panogif_stats().unwrap().through, Some(3));
+        assert_eq!(source.reads.get(), reads + 3);
+        assert!(!legacy(&GuiParams {
+            pano: PanoOptions { full_canvas: true, ..PanoOptions::default() },
+            ..GuiParams::default()
+        }));
+        params.pano.full_canvas = false;
         params.pano.canvas = CanvasMode::MotionMasked;
         render_frame(2, &source, &params, &mut scratch).unwrap();
-        assert_eq!(source.reads.get(), reads + 7);
+        assert_eq!(source.reads.get(), reads + 8);
         assert_eq!(source.tracks.get(), 4);
     }
 }

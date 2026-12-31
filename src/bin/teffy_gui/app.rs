@@ -328,6 +328,8 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
             CanvasMode::Medoid => "Use typical colors from across the shot to remove passing objects.",
             _ => "Prefer background samples where the subject moves away.",
         });
+        ui.checkbox(&mut params.pano.full_canvas, "Show the whole panorama from the start")
+            .on_hover_text("Show the finished panorama from the first frame. When off, it fills in as the camera moves.");
         ui.checkbox(&mut params.pano.polish, "Refine alignment against the canvas")
             .on_hover_text("Correct small seams by matching each frame to the revealed background. Limits adjustments to two pixels.");
         ui.checkbox(&mut params.panogif_exposure, "Match exposure across the canvas");
