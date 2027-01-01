@@ -347,7 +347,7 @@ fn pairs(graph: &Graph, focal: f64) -> Vec<Pair> {
     links.into_iter().step_by(every).filter_map(|(link, h)| {
         let step = link.points.len().div_ceil(MAX_POINTS).max(1);
         Some(Pair {
-            rotation: ransac::rotation(&link.points, &h.indices, focal)?,
+            rotation: ransac::rotation(&link.points, &h.indices, (focal, focal))?,
             points: link.points.iter().copied().step_by(step).collect(),
             homography: h.matrix,
             consistent: h.indices.len() as f64 / link.points.len() as f64,
@@ -356,7 +356,7 @@ fn pairs(graph: &Graph, focal: f64) -> Vec<Pair> {
 }
 
 fn examine(graph: &Graph, cancel: &dyn Fn() -> bool) -> Option<Evidence> {
-    let focal = graph.focal();
+    let focal = graph.focal(None);
     let pairs = pairs(graph, focal);
     if pairs.len() < MIN_LINKS {
         return None;

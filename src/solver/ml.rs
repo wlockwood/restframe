@@ -819,6 +819,13 @@ impl Matcher {
         })?
     }
 
+    /// Match two pictures that will not be needed again.
+    pub(super) fn matches_once(&mut self, a: &TrackFrame, b: &TrackFrame) -> Option<Vec<super::Match>> {
+        let keys = (usize::MAX - 1, usize::MAX);
+        self.cache.retain(|(i, _)| *i < keys.0);
+        self.matches(keys.0, keys.1, a, b)
+    }
+
     fn read(out: &SessionOutputs, a: &Features, b: &Features) -> Option<Vec<super::Match>> {
         let (dims, indices) = out.get("matches")?.try_extract_tensor::<i64>().ok()?;
         let columns = *dims.last()? as usize;

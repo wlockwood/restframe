@@ -182,7 +182,7 @@ fn route(state: &State, extent: (f64, f64), outlines: usize) -> (Route, Vec<[(f3
                 let center = angles(apply(pose, [0.0, 0.0, 1.0]), near);
                 near = center.0;
                 if outlined {
-                    frames.push(corners.map(|(x, y)| small(angles(apply(pose, ray(x, y, state.focal)), near))));
+                    frames.push(corners.map(|(x, y)| small(angles(apply(pose, ray(x, y, state.focal_of(i))), near))));
                 }
                 return Some(small(center));
             }

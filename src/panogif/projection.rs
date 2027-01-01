@@ -48,7 +48,9 @@ pub(super) enum Warp {
     Cylinder {
         forward: Mat3,
         inverse: Mat3,
+        /// Radius of the cylinder, and the focal length of the frame itself.
         focal: f64,
+        own: f64,
         vertical: bool,
         yaw: f64,
         center: Vec2,
@@ -73,13 +75,14 @@ impl Warp {
             Self::Cylinder {
                 forward,
                 focal,
+                own,
                 yaw,
                 vertical,
                 center,
                 ..
             } => {
                 let [rx, ry, rz] =
-                    mul_ray(forward, (x - center.x) / focal, (y - center.y) / focal, 1.0);
+                    mul_ray(forward, (x - center.x) / own, (y - center.y) / own, 1.0);
                 let along = focal * nearest_angle(rx.atan2(rz), yaw);
                 let across = focal * ry / rx.hypot(rz);
                 if vertical {
@@ -141,7 +144,7 @@ impl Warp {
         }
         if let Self::Cylinder {
             forward,
-            focal,
+            own,
             center,
             ..
         } = self
@@ -151,8 +154,8 @@ impl Warp {
             // Azimuth is monotone on each edge as long as it misses the poles.
             for i in 0..4 {
                 let ((x, y), (nx, ny)) = (corners[i], corners[(i + 1) % 4]);
-                let a = mul_ray(forward, (x - center.x) / focal, (y - center.y) / focal, 1.0);
-                let b = mul_ray(forward, (nx - x) / focal, (ny - y) / focal, 0.0);
+                let a = mul_ray(forward, (x - center.x) / own, (y - center.y) / own, 1.0);
+                let b = mul_ray(forward, (nx - x) / own, (ny - y) / own, 0.0);
                 let aa = a[0] * a[0] + a[2] * a[2];
                 let ab = a[0] * b[0] + a[2] * b[2];
                 let bb = b[0] * b[0] + b[2] * b[2];
@@ -189,6 +192,7 @@ impl ProjectedFrame {
             Warp::Cylinder {
                 inverse,
                 focal,
+                own,
                 vertical,
                 center,
                 ..
@@ -203,7 +207,7 @@ impl ProjectedFrame {
                 if c <= 1e-8 {
                     return v2(f64::NAN, f64::NAN);
                 }
-                v2(center.x + focal * a / c, center.y + focal * b / c)
+                v2(center.x + own * a / c, center.y + own * b / c)
             }
         }
     }
@@ -251,13 +255,10 @@ impl ProjectedPlan {
         // Orient the cylinder along the pan. A vertical shot can cross
         // the horizontal cylinder's pole even before the lens points straight up.
         let pitch_range = max_pitch - min_pitch;
-        let vertical = pitch_range > path.sweep
-            || (pitch_range > PI / 3.0
-                && path
-                    .rotations
-                    .iter()
-                    .flatten()
-                    .all(|r| r.m[0][2].abs() < 0.5));
+        // How far the camera looks to the side and up or down. Yaw alone jumps
+        // by half a turn where a vertical shot passes straight up or down.
+        let most = |axis: usize| path.rotations.iter().flatten().fold(0.0_f64, |most, r| most.max(r.m[axis][2].abs()));
+        let vertical = pitch_range > path.sweep || (pitch_range > PI / 3.0 && most(0) < most(1));
         let sweep = path.sweep.max(pitch_range);
         let projection = match projection {
             Projection::Auto if can_cylinder && sweep > PI / 4.0 => Projection::Cylindrical,
@@ -278,6 +279,7 @@ impl ProjectedPlan {
                 let warp = match projection {
                     Projection::Cylindrical => {
                         let mut forward = (*path.rotations.get(i)?)?;
+                        let own = path.focal * path.zoom.get(i)?;
                         if vertical {
                             forward.m.swap(0, 1);
                         }
@@ -289,8 +291,8 @@ impl ProjectedPlan {
                         for sign in [-1.0, 1.0] {
                             let [a, b, c] = mul_ray(inverse, 0.0, sign, 0.0);
                             if c > 0.0 {
-                                let x = center.x + path.focal * a / c;
-                                let y = center.y + path.focal * b / c;
+                                let x = center.x + own * a / c;
+                                let y = center.y + own * b / c;
                                 let v = path.lens.map_or(v2(x, y), |lens| lens.bend(v2(x, y)));
                                 let (x, y) = (v.x, v.y);
                                 if x >= f64::from(bounds.x1)
@@ -306,6 +308,7 @@ impl ProjectedPlan {
                             forward,
                             inverse,
                             focal: path.focal,
+                            own,
                             yaw,
                             vertical,
                             center,
@@ -532,6 +535,43 @@ mod tests {
                 .unwrap();
             assert!((x - 100.).abs() < 1. && (y - 50.).abs() < 1.);
         }
+    }
+
+    #[test]
+    fn a_zoomed_frame_is_drawn_to_scale() {
+        let mut path = CameraPath::from_affine(vec![Some(Mat3::IDENTITY); 3], (200, 100));
+        path.rotations = [0.0, 0.5, 1.0].map(|angle| Some(yaw(angle))).into();
+        path.focal = 180.0;
+        path.sweep = 1.0;
+        path.zoom = vec![1.0, 2.0, 0.5];
+        let plan = ProjectedPlan::new(&path, bounds(), Projection::Auto, 1_000_000).unwrap();
+        assert_eq!(plan.projection, Projection::Cylindrical);
+        for (i, zoom) in path.zoom.iter().enumerate() {
+            let frame = plan.frames[i].unwrap();
+            let at = |x, y| frame.to_canvas(x, y);
+            assert!((at(101.0, 50.0).x - at(99.0, 50.0).x - 2.0 / zoom).abs() < 1e-3);
+            for (x, y) in [(3.0, 4.0), (100.0, 50.0), (196.0, 95.0)] {
+                let p = at(x, y);
+                let (u, v) = plan.canvas_to_source(i, p.x as usize, p.y as usize).unwrap();
+                assert!((u - x).hypot(v - y) < 1.5 * zoom, "{x} {y} -> {u} {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shot_that_tilts_past_straight_down_is_drawn_along_the_tilt() {
+        let mut path = CameraPath::from_affine(vec![Some(Mat3::IDENTITY); 13], (200, 100));
+        path.focal = 180.0;
+        // Yaw turns around where the camera passes straight down.
+        path.sweep = PI;
+        path.rotations = (0..13).map(|i| {
+            let (s, c) = (f64::from(i) * PI / 18.0).sin_cos();
+            let aside = yaw(0.55 * f64::from(i) / 12.0);
+            Some(Mat3 { m: [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]] } * aside)
+        }).collect();
+        let plan = ProjectedPlan::new(&path, bounds(), Projection::Auto, 1_000_000).unwrap();
+        assert!(plan.h > plan.w && plan.h < 900, "{}x{}", plan.w, plan.h);
+        assert!(plan.frames.iter().all(Option::is_some));
     }
 
     #[test]

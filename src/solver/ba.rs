@@ -1,6 +1,6 @@
 use crate::math::Mat3;
 
-use super::geometry::{intrinsics, normalize, project, rotate, transpose};
+use super::geometry::{between, normalize, project, rotate, transpose};
 use super::{Link, Match};
 
 const EPS: f64 = 1e-6;
@@ -9,7 +9,10 @@ const PROJECTIVE_PRIOR: f64 = 2e-5;
 #[derive(Clone)]
 pub(super) struct State {
     pub poses: Vec<Option<Mat3>>,
+    /// Focal length of the anchor, as a share of the frame's longer side.
     pub focal: f64,
+    /// Focal length of each frame relative to the anchor.
+    pub zoom: Vec<f64>,
     pub rotational: bool,
 }
 
@@ -18,22 +21,28 @@ impl State {
         Some(relative(
             self.poses[a]?,
             self.poses[b]?,
-            self.rotational,
-            self.focal,
+            self.focals(a, b),
         ))
+    }
+
+    pub fn focal_of(&self, i: usize) -> f64 {
+        self.focal * self.zoom[i]
+    }
+
+    fn focals(&self, a: usize, b: usize) -> Option<(f64, f64)> {
+        self.rotational.then(|| (self.focal_of(a), self.focal_of(b)))
     }
 }
 
-fn relative(a: Mat3, b: Mat3, rotational: bool, focal: f64) -> Mat3 {
-    if rotational {
-        intrinsics(transpose(b) * a, focal)
-    } else {
-        b.inverse() * a
+fn relative(a: Mat3, b: Mat3, focals: Option<(f64, f64)>) -> Mat3 {
+    match focals {
+        Some((from, to)) => between(transpose(b) * a, from, to),
+        None => b.inverse() * a,
     }
 }
 
 fn update<const D: usize>(pose: Mat3, delta: [f64; D]) -> Mat3 {
-    if D == 3 {
+    if D < 8 {
         return rotate([delta[0], delta[1], delta[2]]) * pose;
     }
     normalize(
@@ -46,6 +55,12 @@ fn update<const D: usize>(pose: Mat3, delta: [f64; D]) -> Mat3 {
         } * pose,
     )
     .unwrap_or(pose)
+}
+
+/// What a step does to a frame's focal length, which only rotations with a zoom
+/// of their own have.
+fn zoomed<const D: usize>(delta: &[f64; D]) -> f64 {
+    if D == 4 { delta[3].exp() } else { 1.0 }
 }
 
 fn residual(h: Mat3, inv: Mat3, p: Match) -> Option<[f64; 4]> {
@@ -270,19 +285,22 @@ fn linearize<const D: usize>(
         if support.is_empty() {
             continue;
         }
-        let h = relative(a, b, state.rotational, state.focal);
+        let focals = state.focals(src, dst);
+        let h = relative(a, b, focals);
         let matrices = |which: usize| -> [(Mat3, Mat3); D] {
             std::array::from_fn(|i| {
                 let mut delta = [0.0; D];
                 delta[i] = EPS;
                 let warped = match which {
                     0 if src != anchor => {
-                        relative(update(a, delta), b, state.rotational, state.focal)
+                        relative(update(a, delta), b, focals.map(|(from, to)| (from * zoomed(&delta), to)))
                     }
                     1 if dst != anchor => {
-                        relative(a, update(b, delta), state.rotational, state.focal)
+                        relative(a, update(b, delta), focals.map(|(from, to)| (from, to * zoomed(&delta))))
                     }
-                    2 if D == 3 && i == 0 => relative(a, b, true, state.focal * EPS.exp()),
+                    2 if D < 8 && i == 0 => {
+                        relative(a, b, focals.map(|(from, to)| (from * EPS.exp(), to * EPS.exp())))
+                    }
                     _ => h,
                 };
                 (warped, warped.inverse())
@@ -334,7 +352,7 @@ fn linearize<const D: usize>(
             );
         }
         system.cross.push((src, dst, cross[0]));
-        if D == 3 {
+        if D < 8 {
             system.cross.push((src, tail, cross[1]));
             system.cross.push((dst, tail, cross[2]));
         }
@@ -347,6 +365,9 @@ pub(super) const MAX_ITERATIONS: usize = 16;
 /// Sparse LM over direct frame poses. Relative reprojections compare each
 /// bearing in the two cameras that actually observed it, so anchor-plane
 /// horizons are irrelevant even on a full-circle pan.
+///
+/// Each frame has `D` unknowns: 3 for a rotation, 4 for a rotation and a zoom,
+/// 8 for a homography.
 ///
 /// `iteration` gets the state before each step and its cost.
 pub(super) fn optimize<const D: usize>(
@@ -369,12 +390,13 @@ pub(super) fn optimize<const D: usize>(
         let step = linearize::<D>(state, edges, anchor, cutoff, cancel).solve(damping, cancel);
         let mut trial = state.clone();
         let focal_step = step[state.poses.len()][0].clamp(-0.35, 0.35);
-        if D == 3 {
+        if D < 8 {
             trial.focal = (state.focal * focal_step.exp()).clamp(0.4, 4.0);
         }
         for (i, pose) in trial.poses.iter_mut().enumerate() {
             if i != anchor {
                 *pose = pose.map(|p| update(p, step[i]));
+                trial.zoom[i] *= zoomed(&step[i].map(|s| s.clamp(-0.35, 0.35)));
             }
         }
         let next = cost(&trial, edges, cutoff);

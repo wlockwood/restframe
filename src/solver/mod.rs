@@ -9,10 +9,13 @@ mod patch;
 mod ransac;
 mod sift;
 mod watch;
+mod zoom;
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
+
+use rayon::prelude::*;
 
 use crate::progress::{Progress, Stage};
 use crate::engine::pipeline::TrackFrame;
@@ -20,9 +23,9 @@ use crate::math::Mat3;
 use crate::viewer::{COMPARISON, FOOTAGE};
 
 use ba::State;
-use geometry::{intrinsics, normalize, project, transpose};
+use geometry::{between, normalize, project, transpose};
 pub use lens::Lens;
-use ransac::Consensus;
+use ransac::{Consensus, Focals};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum TrackSolver {
@@ -41,7 +44,10 @@ pub type Match = (f64, f64, f64, f64, f32);
 pub struct CameraPath {
     pub to_anchor: Vec<Option<Mat3>>,
     pub rotations: Vec<Option<Mat3>>,
+    /// Focal length of the first available frame, in full-resolution pixels.
     pub focal: f64,
+    /// Focal length of each frame relative to `focal`. Not 1 if the shot zooms.
+    pub zoom: Vec<f64>,
     pub inliers: Vec<Vec<(f32, f32)>>,
     pub outliers: Vec<Vec<(f32, f32)>>,
     /// RMS reprojection error in full-resolution pixels per frame.
@@ -64,6 +70,7 @@ impl CameraPath {
             to_anchor,
             rotations: vec![None; len],
             focal: size.0.max(size.1) as f64,
+            zoom: vec![1.0; len],
             inliers: vec![Vec::new(); len],
             outliers: vec![Vec::new(); len],
             residuals: vec![0.0; len],
@@ -91,6 +98,15 @@ impl Link {
     fn support(&self, rotational: bool) -> &[usize] {
         let fit = if rotational { &self.r } else { &self.h };
         fit.as_ref().map_or(&[], |c| c.indices.as_slice())
+    }
+
+    /// Focal lengths to start from in a shot that zooms. The matches tell how
+    /// much it zooms here better than a long chain of other frames does.
+    fn focals(&self, focal: f64, zoom: &[f64]) -> Focals {
+        let (from, to) = (zoom[self.src], zoom[self.dst]);
+        let change = self.h.as_ref().and_then(|h| geometry::zoom(h.matrix)).unwrap_or(to / from);
+        let middle = focal * (from * to).sqrt();
+        Focals { from: middle / change.sqrt(), to: middle * change.sqrt(), zooms: true }
     }
 }
 
@@ -163,6 +179,34 @@ impl Coordinates {
     }
 }
 
+/// Which frames are linked, directly or through others.
+struct Parts(Vec<usize>);
+
+impl Parts {
+    fn new(count: usize) -> Self {
+        Self((0..count).collect())
+    }
+
+    fn of(&mut self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            self.0[i] = self.0[self.0[i]];
+            i = self.0[i];
+        }
+        i
+    }
+
+    fn joined(&mut self, a: usize, b: usize) -> bool {
+        self.of(a) == self.of(b)
+    }
+
+    /// Whether this joined two parts that were apart.
+    fn join(&mut self, a: usize, b: usize) -> bool {
+        let (a, b) = (self.of(a), self.of(b));
+        self.0[a] = b;
+        a != b
+    }
+}
+
 struct Graph {
     coords: Coordinates,
     links: Vec<Link>,
@@ -171,14 +215,27 @@ struct Graph {
 
 impl Graph {
     fn add(&mut self, src: usize, dst: usize, points: Vec<Match>, ratio: f64) -> bool {
-        let h = ransac::estimate(
-            &points,
-            self.coords.extent,
-            self.coords.threshold,
-            None,
-            None,
-            ratio,
-        );
+        self.add_at(src, dst, points, ratio, 1.0)
+    }
+
+    /// The homography between frames of which the second is zoomed in by about
+    /// `zoom`. Without that, a large change of scale looks like a mistake.
+    fn fit_at(&self, points: &[Match], ratio: f64, zoom: f64) -> Option<Consensus> {
+        let fit = |points: &[Match]| {
+            ransac::estimate(points, self.coords.extent, self.coords.threshold, None, None, ratio)
+        };
+        if zoom == 1.0 {
+            return fit(points);
+        }
+        let (a, b) = (zoom.max(1.0), zoom.recip().max(1.0));
+        let level: Vec<_> = points.iter().map(|&(x, y, u, v, w)| (x * a, y * a, u * b, v * b, w)).collect();
+        let fit = fit(&level)?;
+        let matrix = normalize(Mat3::scale(b.recip(), b.recip()) * fit.matrix * Mat3::scale(a, a))?;
+        Some(Consensus { matrix, ..fit })
+    }
+
+    fn add_at(&mut self, src: usize, dst: usize, points: Vec<Match>, ratio: f64, zoom: f64) -> bool {
+        let h = self.fit_at(&points, ratio, zoom);
         if h.is_none() {
             return false;
         }
@@ -217,14 +274,20 @@ impl Graph {
         Some(warp)
     }
 
-    fn focal(&self) -> f64 {
+    /// The focal length that explains the homographies best. `zoom` is that of
+    /// each frame, if it changes.
+    fn focal(&self, zoom: Option<&[f64]>) -> f64 {
         let mut estimates: Vec<_> = self
             .links
             .iter()
             .filter_map(|edge| {
                 let c = edge.h.as_ref()?;
-                let estimate = ransac::focal_guess(c.matrix)?;
-                let m = c.matrix.m;
+                // As if neither frame was zoomed.
+                let matrix = zoom.map_or(c.matrix, |zoom| {
+                    between(c.matrix, zoom[edge.src].recip(), zoom[edge.dst].recip())
+                });
+                let estimate = ransac::focal_guess(matrix)?;
+                let m = matrix.m;
                 let perspective = m[2][0].hypot(m[2][1]) / m[2][2].abs();
                 let confidence = perspective * perspective * (c.indices.len() as f64).sqrt()
                     / (self.coords.threshold * 0.25 + c.rms);
@@ -248,16 +311,17 @@ impl Graph {
         1.0
     }
 
-    fn fit_rotations(&mut self, focal: f64, cancel: &dyn Fn() -> bool) {
+    fn fit_rotations(&mut self, focal: f64, zoom: Option<&[f64]>, cancel: &dyn Fn() -> bool) {
         for edge in &mut self.links {
             if cancel() {
                 break;
             }
+            let focals = zoom.map_or(Focals { from: focal, to: focal, zooms: false }, |zoom| edge.focals(focal, zoom));
             edge.r = ransac::estimate(
                 &edge.points,
                 self.coords.extent,
                 self.coords.threshold,
-                Some(focal),
+                Some(focals),
                 edge.h.as_ref(),
                 0.20,
             );
@@ -266,6 +330,89 @@ impl Graph {
 }
 
 impl Graph {
+    /// The focal length with which turning and zooming explains the widest links
+    /// best. A zoom hides the signs that `focal` goes by.
+    fn search_focal(&self, zoom: &[f64]) -> f64 {
+        const LINKS: usize = 48;
+        let mut links: Vec<_> = self.links.iter().filter_map(|edge| {
+            let h = edge.h.as_ref()?;
+            let center = project(h.matrix, 0.0, 0.0)?;
+            Some((center.x.hypot(center.y) * (h.indices.len() as f64).sqrt(), edge))
+        }).collect();
+        links.sort_by(|a, b| b.0.total_cmp(&a.0));
+        links.truncate(LINKS);
+        let score = |focal: f64| -> f64 {
+            links.par_iter().filter_map(|(_, edge)| {
+                let fit = ransac::estimate(
+                    &edge.points,
+                    self.coords.extent,
+                    self.coords.threshold,
+                    Some(edge.focals(focal, zoom)),
+                    edge.h.as_ref(),
+                    0.20,
+                )?;
+                let share = fit.indices.len() as f64 / edge.points.len() as f64;
+                Some(share * (1.0 - 0.35 * (fit.rms / self.coords.threshold).powi(2)))
+            }).sum()
+        };
+        let first = self.focal(Some(zoom));
+        std::iter::once(first)
+            .chain((0..20).map(|i| 0.4 * 1.17_f64.powi(i)))
+            .map(|focal| (focal, score(focal)))
+            .fold((first, 0.0), |best, new| if new.1 > best.1 { new } else { best })
+            .0
+    }
+
+    /// Join parts of the shot that no rotation links, as where the camera zooms
+    /// quickly or somebody fills the picture. Fits there are loose, so they only
+    /// serve where nothing better does.
+    fn reconnect(&mut self, count: usize, focal: f64, zoom: &[f64], cancel: &dyn Fn() -> bool) {
+        let mut parts = Parts::new(count);
+        for edge in self.links.iter().filter(|edge| edge.r.is_some()) {
+            parts.join(edge.src, edge.dst);
+        }
+        let mut loose = Vec::new();
+        for (i, edge) in self.links.iter().enumerate() {
+            if cancel() {
+                return;
+            }
+            if edge.r.is_none() && !parts.joined(edge.src, edge.dst) {
+                let fit = ransac::estimate(
+                    &edge.points,
+                    self.coords.extent,
+                    self.coords.threshold * 2.5,
+                    Some(edge.focals(focal, zoom)),
+                    edge.h.as_ref(),
+                    0.15,
+                );
+                loose.extend(fit.map(|fit| (i, fit)));
+            }
+        }
+        loose.sort_by_key(|(i, fit)| (std::cmp::Reverse(fit.indices.len()), *i));
+        for (i, fit) in loose {
+            if parts.join(self.links[i].src, self.links[i].dst) {
+                self.links[i].r = Some(fit);
+            }
+        }
+    }
+
+    /// Whether turning the camera explains how frames follow each other. A better
+    /// unconstrained fit is expected, so that has to be markedly worse.
+    fn turns(&self) -> bool {
+        let (mut mismatches, mut tested) = (0, 0);
+        for edge in self.links.iter().filter(|edge| edge.dst == edge.src + 1) {
+            let Some(h) = &edge.h else { continue };
+            tested += 1;
+            if edge.r.as_ref().is_none_or(|r| {
+                (r.indices.len() as f64) < 0.70 * h.indices.len() as f64
+                    || r.rms > h.rms * 2.0 + self.coords.threshold * 0.18
+            }) {
+                mismatches += 1;
+            }
+        }
+        mismatches * 3 <= tested.max(1)
+    }
+
     /// The same matches as a lens without distortion would have given.
     fn straightened(&self, lens: Lens) -> Self {
         let mut graph = Self { coords: self.coords, links: Vec::new(), accepted: HashMap::new() };
@@ -330,6 +477,35 @@ impl<'a> Matcher<'a> {
             }
         };
         coords.convert(points, first, second)
+    }
+
+    /// Match frames of which the second is zoomed in by about `zoom`.
+    fn pair_at(&mut self, a: usize, b: usize, method: Method, coords: Coordinates, zoom: f64) -> Vec<Match> {
+        let (Some(first), Some(second)) = (&self.frames[a], &self.frames[b]) else {
+            return Vec::new();
+        };
+        if zoom == 1.0 {
+            return self.pair(a, b, method, coords);
+        }
+        // Show the wider one as the other camera would have seen it.
+        let (by_first, by_second) = (zoom.max(1.0), zoom.recip().max(1.0));
+        let sized = |frame: &Arc<TrackFrame>, by: f64| {
+            if by > 1.0 { Arc::new(zoom::enlarged(frame, by)) } else { Arc::clone(frame) }
+        };
+        let (first, second) = (sized(first, by_first), sized(second, by_second));
+        let mut points = Vec::new();
+        #[cfg(feature = "ml")]
+        if let (Method::Ml, Some(ml)) = (method, &mut self.ml) {
+            points = ml.matches_once(&first, &second).unwrap_or_default();
+        }
+        if points.len() < 8 {
+            points = sift::matches(&sift::extract(&first), &sift::extract(&second));
+        }
+        let mut points = coords.convert(points, &first, &second);
+        for (x, y, u, v, _) in &mut points {
+            (*x, *y, *u, *v) = (*x / by_first, *y / by_first, *u / by_second, *v / by_second);
+        }
+        points
     }
 
     fn attempt(&mut self, graph: &mut Graph, a: usize, b: usize, method: Method) -> bool {
@@ -664,6 +840,8 @@ impl Ord for Candidate {
     }
 }
 
+/// A first path along the best chain of links from the anchor. The zoom it gives
+/// is only for shots that change it.
 fn initial(graph: &Graph, count: usize, anchor: usize, focal: f64, rotational: bool) -> State {
     let mut neighbors = vec![Vec::new(); count];
     for edge in &graph.links {
@@ -675,7 +853,8 @@ fn initial(graph: &Graph, count: usize, anchor: usize, focal: f64, rotational: b
             + (1.0 - quality)
             + 8.0 / fit.indices.len() as f64;
         let h = fit.matrix;
-        neighbors[edge.src].push((edge.dst, h, cost));
+        let zoom = if rotational { fit.zoom } else { geometry::zoom(h).unwrap_or(1.0) };
+        neighbors[edge.src].push((edge.dst, h, cost, zoom));
         neighbors[edge.dst].push((
             edge.src,
             if rotational {
@@ -684,9 +863,11 @@ fn initial(graph: &Graph, count: usize, anchor: usize, focal: f64, rotational: b
                 h.inverse()
             },
             cost,
+            zoom.recip(),
         ));
     }
     let mut poses = vec![None; count];
+    let mut zoom = vec![1.0; count];
     let mut distance = vec![f64::INFINITY; count];
     let mut queue = BinaryHeap::new();
     distance[anchor] = 0.0;
@@ -700,7 +881,7 @@ fn initial(graph: &Graph, count: usize, anchor: usize, focal: f64, rotational: b
             continue;
         }
         let pose = poses[node].unwrap();
-        for &(next, warp, score) in &neighbors[node] {
+        for &(next, warp, score, change) in &neighbors[node] {
             let cost = cost + score;
             if cost >= distance[next] {
                 continue;
@@ -713,6 +894,7 @@ fn initial(graph: &Graph, count: usize, anchor: usize, focal: f64, rotational: b
             if let Some(next_pose) = next_pose {
                 distance[next] = cost;
                 poses[next] = Some(next_pose);
+                zoom[next] = zoom[node] * change;
                 queue.push(Candidate { node: next, cost });
             }
         }
@@ -720,6 +902,7 @@ fn initial(graph: &Graph, count: usize, anchor: usize, focal: f64, rotational: b
     State {
         poses,
         focal,
+        zoom,
         rotational,
     }
 }
@@ -758,34 +941,40 @@ fn fit_path(
     report: &mut dyn FnMut(usize, bool, &Graph, &State, f64),
 ) -> State {
     remove_inconsistent_skips(graph);
-    let focal = graph.focal();
-    graph.fit_rotations(focal, cancel);
-    let rotation = initial(graph, count, anchor, focal, true);
-    let homography = initial(graph, count, anchor, focal, false);
-    let n_rotation = rotation.poses.iter().flatten().count();
-    let n_homography = homography.poses.iter().flatten().count();
-    // A better unconstrained fit is expected. Prefer it when the rotational
-    // fit is markedly worse or leaves reachable frames behind.
-    let mut mismatches = 0;
-    let mut tested = 0;
-    for edge in &graph.links {
-        let Some(h) = &edge.h else { continue };
-        if edge.dst == edge.src + 1 {
-            tested += 1;
-            if edge.r.as_ref().is_none_or(|r| {
-                (r.indices.len() as f64) < 0.70 * h.indices.len() as f64
-                    || r.rms > h.rms * 2.0 + graph.coords.threshold * 0.18
-            }) {
-                mismatches += 1;
+    let focal = graph.focal(None);
+    let mut homography = initial(graph, count, anchor, focal, false);
+    let zoom = std::mem::replace(&mut homography.zoom, vec![1.0; count]);
+    let placed = |state: &State| state.poses.iter().flatten().count();
+    let n_homography = placed(&homography);
+    graph.fit_rotations(focal, None, cancel);
+    let mut rotation = initial(graph, count, anchor, focal, true);
+    let mut fits = graph.turns() && placed(&rotation) * 100 >= n_homography * 95;
+    let mut zooms = false;
+    if !fits {
+        // The camera may have zoomed.
+        let before: Vec<_> = graph.links.iter_mut().map(|edge| edge.r.take()).collect();
+        let focal = graph.search_focal(&zoom);
+        graph.fit_rotations(focal, Some(&zoom), cancel);
+        graph.reconnect(count, focal, &zoom, cancel);
+        let zoomed = initial(graph, count, anchor, focal, true);
+        if graph.turns() && placed(&zoomed) * 100 >= n_homography * 95 {
+            (rotation, fits, zooms) = (zoomed, true, true);
+        } else {
+            for (edge, r) in graph.links.iter_mut().zip(before) {
+                edge.r = r;
             }
         }
     }
     let cutoff = graph.coords.threshold * 0.85;
     let graph = &*graph;
     let each = |step, state: &State, score| report(step, false, graph, state, score);
-    let (state, (steps, score)) = if n_rotation * 100 < n_homography * 95 || mismatches * 3 > tested.max(1) {
+    let (state, (steps, score)) = if !fits {
         let mut state = homography;
         let result = ba::optimize::<8>(&mut state, &graph.links, anchor, cutoff, cancel, each);
+        (state, result)
+    } else if zooms {
+        let mut state = rotation;
+        let result = ba::optimize::<4>(&mut state, &graph.links, anchor, cutoff, cancel, each);
         (state, result)
     } else {
         let mut state = rotation;
@@ -801,10 +990,11 @@ fn output(graph: Graph, state: State, size: (usize, usize), lens: Option<Lens>) 
         state
             .poses
             .iter()
-            .map(|pose| {
+            .enumerate()
+            .map(|(i, pose)| {
                 pose.and_then(|p| {
                     if state.rotational {
-                        Some(graph.coords.matrix(intrinsics(p, state.focal)))
+                        Some(graph.coords.matrix(between(p, state.focal_of(i), state.focal)))
                     } else if geometry::safe_quad(p, graph.coords.extent, false) {
                         Some(graph.coords.matrix(p))
                     } else {
@@ -819,6 +1009,7 @@ fn output(graph: Graph, state: State, size: (usize, usize), lens: Option<Lens>) 
     path.lens = lens;
     if state.rotational {
         path.rotations = state.poses.clone();
+        path.zoom = state.zoom.clone();
         let (mut previous, mut yaw, mut low, mut high) = (0.0, 0.0_f64, 0.0_f64, 0.0_f64);
         for pose in state.poses.iter().flatten() {
             let angle = pose.m[0][2].atan2(pose.m[2][2]);
@@ -927,6 +1118,10 @@ pub fn solve_camera_path(
         models.filter(|_| solver == TrackSolver::SuperPointLightGlueBa),
     );
     schedule(&mut graph, &mut matcher, solver, cancel, progress);
+    // SIFT seldom finds anything across such a gap, and takes long to try.
+    if solver == TrackSolver::SuperPointLightGlueBa {
+        zoom::bridge_gaps(&mut graph, &mut matcher, Method::Ml, cancel, progress);
+    }
     if cancel() {
         return None;
     }
@@ -965,7 +1160,7 @@ pub fn solve_camera_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::solver::geometry::rotate;
+    use crate::solver::geometry::{intrinsics, rotate};
 
     const SIZE: (usize, usize) = (640, 384);
 
@@ -1085,17 +1280,81 @@ mod tests {
     }
 
     #[test]
-    fn zoom_uses_homography_fallback() {
+    fn what_turning_cannot_explain_uses_homographies() {
         let mut graph = new_graph();
+        let pair = Mat3::affine(1.12, 0.08, 0.01, 0.0, 1.0, -0.01);
         for i in 0..3 {
-            let pair = Mat3::affine(1.12, 0.01, 0.01, 0.0, 1.12, -0.01);
             assert!(graph.add(i, i + 1, matches(pair, false), 0.20));
         }
         let state = fit_path(&mut graph, 4, 0, &|| false, &mut |_, _, _, _, _| {});
         assert!(!state.rotational);
-        let h = state.relative(2, 3).unwrap();
-        let expected = Mat3::affine(1.12, 0.01, 0.01, 0.0, 1.12, -0.01);
-        assert!(gap(h, expected) * (SIZE.0 as f64) < 0.05);
+        assert!(gap(state.relative(2, 3).unwrap(), pair) * (SIZE.0 as f64) < 0.05);
+    }
+
+    #[test]
+    fn a_shot_that_zooms_while_it_tilts_keeps_its_turns() {
+        // Tilts down by 88 degrees and zooms out twice, like a phone that changes
+        // lenses on the way.
+        let focal = 1.5;
+        let zoom = |i: usize| match i { 0..=7 => 1.0, 8 => 0.8, 9 => 0.62, 10..=17 => 0.5, 18 => 0.38, _ => 0.27 };
+        let known: Vec<_> = (0..28).map(|i| rotate([i as f64 * -0.057, 0.02 * (i as f64 * 0.4).sin(), 0.0])).collect();
+        let mut graph = new_graph();
+        for step in [1, 2, 3] {
+            for i in 0..known.len() - step {
+                let warp = between(transpose(known[i + step]) * known[i], focal * zoom(i), focal * zoom(i + step));
+                let added = graph.add(i, i + step, matches(warp, true), 0.20);
+                assert!(added || step > 1, "{i}");
+            }
+        }
+        let state = fit_path(&mut graph, known.len(), 0, &|| false, &mut |_, _, _, _, _| {});
+        assert!(state.rotational);
+        assert!((state.focal / focal - 1.0).abs() < 0.01, "{}", state.focal);
+        for (i, known) in known.iter().enumerate() {
+            assert!((state.zoom[i] / zoom(i) - 1.0).abs() < 0.01, "frame {i}: {}", state.zoom[i]);
+            let error = gap(transpose(*known) * state.poses[i].unwrap(), Mat3::IDENTITY);
+            assert!(error < 0.01, "frame {i}: {error}");
+        }
+        let path = output(graph, state, SIZE, None);
+        let bounds = crate::ofx::OfxRectI { x1: 0, y1: 0, x2: SIZE.0 as i32, y2: SIZE.1 as i32 };
+        let plan = crate::panogif::ProjectedPlan::new(&path, bounds, crate::panogif::Projection::Auto, 1 << 24).unwrap();
+        assert_eq!(plan.projection, crate::panogif::Projection::Cylindrical);
+        for i in 0..known.len() {
+            assert!((0..plan.h).step_by(8).any(|y| plan.canvas_to_source(i, plan.w / 2, y).is_some()), "frame {i} is missing");
+        }
+    }
+
+    #[test]
+    fn a_steady_shot_has_no_zoom() {
+        let mut graph = new_graph();
+        for i in 0..6 {
+            let warp = intrinsics(rotate([0.0, 0.1, 0.01]), 0.8);
+            assert!(graph.add(i, i + 1, matches(warp, true), 0.20));
+        }
+        let state = fit_path(&mut graph, 7, 0, &|| false, &mut |_, _, _, _, _| {});
+        assert!(state.rotational);
+        assert_eq!(state.zoom, [1.0; 7]);
+    }
+
+    #[test]
+    fn a_zoom_between_two_frames_is_told_apart_from_the_turn() {
+        for (focal, zoom) in [(0.7, 2.0), (1.4, 0.4), (3.0, 1.0)] {
+            let h = between(rotate([0.2, -0.12, 0.05]), focal, focal * zoom);
+            assert!((geometry::zoom(normalize(h).unwrap()).unwrap() - zoom).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn frames_a_large_zoom_apart_can_be_linked() {
+        let warp = between(rotate([0.03, -0.02, 0.0]), 0.8, 0.8 * 3.2);
+        let points: Vec<_> = (0..180).filter_map(|i| {
+            let (u, v) = ((i % 15) as f64 * 0.06 - 0.42, (i / 15) as f64 * 0.045 - 0.25);
+            let p = project(warp.inverse(), u, v)?;
+            Some((p.x, p.y, u, v, 0.9))
+        }).collect();
+        let mut graph = new_graph();
+        assert!(!graph.add(0, 1, points.clone(), 0.25));
+        assert!(graph.add_at(0, 1, points, 0.25, 2.8));
+        assert!(gap(graph.links[0].h.as_ref().unwrap().matrix, warp) < 1e-6);
     }
 
     #[test]
@@ -1112,7 +1371,8 @@ mod tests {
             let edge = graph.links.last_mut().unwrap();
             let h = edge.h.as_ref().unwrap();
             edge.r = Some(Consensus {
-                matrix: ransac::rotation(&edge.points, &h.indices, 0.95).unwrap(),
+                matrix: ransac::rotation(&edge.points, &h.indices, (0.95, 0.95)).unwrap(),
+                zoom: 1.0,
                 indices: h.indices.clone(),
                 rms: h.rms,
             });

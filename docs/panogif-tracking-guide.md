@@ -134,7 +134,7 @@ Ports OpenCV's **Dense Inverse Search (DIS)** optical flow algorithm to pure Rus
    - If a long skip link fails RANSAC validation, recursively bisect it (`bridge`) down to 3-frame gaps.
    - Store dense FB-consistent flow residuals relative to the fitted background transform as a dense foreground probability seed for Section 4.
 4. **Global optimization:**
-   - Feed all validated skip-link and consecutive correspondences into the shared Global BA (`SO(3) + f` by default, or weakly-regularized 8-DOF homography when zoom/planar motion dominates).
+   - Feed all validated skip-link and consecutive correspondences into the shared Global BA (`SO(3) + f` by default, `SO(3)` with a focal length per frame when the shot zooms, or weakly-regularized 8-DOF homography when planar motion dominates).
 
 #### Option 4: `SiftRotationBa` (Codex's Best Feature Matcher + BA)
 Pure-Rust **DoG + RootSIFT** matcher paired with a relaxed inlier gate and 3-point `SO(3)` LO-RANSAC + Global BA.
@@ -288,7 +288,8 @@ pub struct CameraPath {
    - Lift `features.py::rotation()` directly to Rust: back-project matched 2D points to unit rays via $K^{-1}$, sample 3 pairs, solve the `3 × 3` Kabsch/SVD rotation (ensure $\det(R) = +1$), score angular/pixel reprojection error with MSAC truncation (`threshold ≈ 2.5 px` at tracking resolution).
    - Refine on all inliers (2–3 SVD refits).
    - Enforce spatial spread (`≥ 5` occupied cells of a `4 × 3` grid or convex-hull area `≥ 12%`) and minimum support (`≥ max(8, 20% of matches)`).
-3. **Fallback when pure rotation fails (zoom or planar translation):**
+3. **Zoom:** If rotations with one focal length do not fit, each link is fitted with a rotation and a change of focal length, and BA solves 4 unknowns per frame. At the center of the frame, turning shrinks the picture by the same factor in both directions, so a homography and its inverse give the zoom between two frames without knowing the focal length.
+4. **Fallback when that fails too (planar translation):**
    - Run 4-point normalized DLT homography RANSAC with `flow.py::_valid()` determinant/convexity/edge-scale guards.
 
 ### Sparse Bundle Adjustment (`src/solver/ba.rs`)

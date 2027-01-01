@@ -49,6 +49,21 @@ pub(super) fn intrinsics(r: Mat3, focal: f64) -> Mat3 {
     Mat3::scale(focal, focal) * r * Mat3::scale(1.0 / focal, 1.0 / focal)
 }
 
+/// The homography from a camera with focal length `from` to one turned by `r`
+/// with focal length `to`.
+pub(super) fn between(r: Mat3, from: f64, to: f64) -> Mat3 {
+    Mat3::scale(to, to) * r * Mat3::scale(1.0 / from, 1.0 / from)
+}
+
+/// How much a homography between two turned cameras zooms in. At the center,
+/// turning shrinks the picture by the same factor in both directions, so it
+/// cancels out, whatever the focal length is.
+pub(super) fn zoom(h: Mat3) -> Option<f64> {
+    let (forth, back) = (h.m[2][2], h.inverse().m[2][2]);
+    let squared = h.determinant().abs() * (back / forth).abs().powf(1.5);
+    Some(squared.sqrt()).filter(|z| (0.1..=10.0).contains(z))
+}
+
 pub(super) fn project(h: Mat3, x: f64, y: f64) -> Option<Vec2> {
     let [u, v, z] = apply(h, [x, y, 1.0]);
     (z.abs() > 1e-9 && z.is_finite() && u.is_finite() && v.is_finite()).then(|| v2(u / z, v / z))

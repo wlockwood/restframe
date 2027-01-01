@@ -1,10 +1,12 @@
 use crate::math::Mat3;
 
-use super::geometry::{intrinsics, normalize, project, ray, safe_quad, safe_warp, solve};
+use super::geometry::{between, normalize, project, ray, safe_quad, safe_warp, solve};
 use super::Match;
 
 pub(super) struct Consensus {
     pub matrix: Mat3,
+    /// How much a rotation also zooms in. Homographies have it in `matrix`.
+    pub zoom: f64,
     pub indices: Vec<usize>,
     pub rms: f64,
 }
@@ -40,12 +42,12 @@ pub(super) fn homography(points: &[Match], indices: &[usize]) -> Option<Mat3> {
 
 /// Davenport's quaternion form of Wahba's problem. Both input sets are
 /// unit camera rays, so the best-fit matrix is a proper rotation.
-pub(super) fn rotation(points: &[Match], indices: &[usize], focal: f64) -> Option<Mat3> {
+pub(super) fn rotation(points: &[Match], indices: &[usize], (from, to): (f64, f64)) -> Option<Mat3> {
     let mut s = [[0.0; 3]; 3];
     for &index in indices {
         let (x, y, u, v, weight) = points[index];
-        let a = ray(x, y, focal);
-        let b = ray(u, v, focal);
+        let a = ray(x, y, from);
+        let b = ray(u, v, to);
         for i in 0..3 {
             for j in 0..3 {
                 s[i][j] += a[i] * b[j] * f64::from(weight);
@@ -165,11 +167,43 @@ fn spread(points: &[Match], indices: &[usize], extent: (f64, f64), target: bool)
     cells.count_ones() as usize
 }
 
+/// Focal lengths of the two cameras a rotation is between.
+#[derive(Clone, Copy)]
+pub(super) struct Focals {
+    pub from: f64,
+    pub to: f64,
+    /// Whether `to` is only a first guess.
+    pub zooms: bool,
+}
+
+/// The rotation between two cameras, and the focal length of the second.
+fn turn(points: &[Match], indices: &[usize], focals: Focals) -> Option<(Mat3, f64)> {
+    let Focals { from, mut to, zooms } = focals;
+    let mut matrix = rotation(points, indices, (from, to))?;
+    for _ in 0..if zooms { 4 } else { 0 } {
+        let h = between(matrix, from, to);
+        let (mut found, mut expected) = (0.0, 0.0);
+        for &index in indices {
+            let (x, y, u, v, weight) = points[index];
+            let p = project(h, x, y)?;
+            found += f64::from(weight) * (p.x * u + p.y * v);
+            expected += f64::from(weight) * (p.x * p.x + p.y * p.y);
+        }
+        to *= (found / expected.max(1e-12)).clamp(0.5, 2.0);
+        if !(0.1..=10.0).contains(&(to / from)) {
+            return None;
+        }
+        matrix = rotation(points, indices, (from, to))?;
+    }
+    Some((matrix, to))
+}
+
+/// Fits a rotation if there are `focals`, or else any homography.
 pub(super) fn estimate(
     points: &[Match],
     extent: (f64, f64),
     threshold: f64,
-    focal: Option<f64>,
+    focals: Option<Focals>,
     seed: Option<&Consensus>,
     minimum_ratio: f64,
 ) -> Option<Consensus> {
@@ -177,10 +211,11 @@ pub(super) fn estimate(
     if points.len() < required {
         return None;
     }
-    let samples = if focal.is_some() { 3 } else { 4 };
-    let fit = |indices: &[usize]| match focal {
-        Some(f) => rotation(points, indices, f),
-        None => homography(points, indices),
+    let samples = if focals.is_some() { 3 } else { 4 };
+    // The second number is the focal length of the second camera.
+    let fit = |indices: &[usize]| match focals {
+        Some(focals) => turn(points, indices, focals),
+        None => Some((homography(points, indices)?, 1.0)),
     };
     let mut best = None::<Consensus>;
     let mut best_score = f64::NEG_INFINITY;
@@ -216,9 +251,10 @@ pub(super) fn estimate(
             continue;
         };
         for refine in 0..3 {
-            let h = focal.map_or(candidate, |f| intrinsics(candidate, f));
+            let (matrix, to) = candidate;
+            let h = focals.map_or(matrix, |focals| between(matrix, focals.from, to));
             let inv = h.inverse();
-            let valid = if focal.is_some() {
+            let valid = if focals.is_some() {
                 safe_warp(h, extent) && safe_warp(inv, extent)
             } else {
                 safe_quad(h, extent, true) && safe_quad(inv, extent, true)
@@ -250,7 +286,8 @@ pub(super) fn estimate(
             let needed = (0.005_f64.ln() / (-ratio.powi(samples as i32)).ln_1p()).ceil() as usize;
             trials = trials.min(needed.max(16));
             best = Some(Consensus {
-                matrix: candidate,
+                matrix,
+                zoom: focals.map_or(1.0, |focals| to / focals.from),
                 rms: (sum / indices.len() as f64).sqrt(),
                 indices: indices.clone(),
             });
