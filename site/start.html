@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Getting started with Restframe</title>
-  <meta name="description" content="Build Restframe from source, run the app or command line, add the optional AI models and GPU support, and install the DaVinci Resolve OpenFX plugin.">
+  <meta name="description" content="Download Restframe for Windows or build it from source, add the optional AI models and GPU support, and install the DaVinci Resolve and Lightroom Classic plugins.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Getting started with Restframe">
-  <meta property="og:description" content="Build Restframe from source, run the app or command line, add optional AI models, and install the DaVinci Resolve plugin.">
+  <meta property="og:description" content="Download Restframe for Windows or build it from source, add optional AI models, and install the plugins.">
   <meta property="og:site_name" content="Restframe">
   <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
   <link rel="canonical" href="__SITE_URL__/start.html">
@@ -51,11 +51,13 @@
 
   <main id="main" class="wrap">
     <h1>Getting started</h1>
-    <p class="lede">There are no ready-made downloads. You compile Restframe yourself, which takes a few commands in a terminal.</p>
+    <p class="lede">On Windows, download Restframe and open it. On macOS and Linux, you compile it yourself, which takes a few commands in a terminal.</p>
     <nav class="toc" aria-label="On this page">
       <ul>
-        <li><a href="#requirements">What you need</a></li>
-        <li><a href="#app">Build and run the app</a></li>
+        <li><a href="#windows">Download for Windows</a></li>
+        <li><a href="#first-run">A first run</a></li>
+        <li><a href="#requirements">FFmpeg</a></li>
+        <li><a href="#app">Build from source</a></li>
         <li><a href="#cli">Command line</a></li>
         <li><a href="#ml">AI models and GPU (optional)</a></li>
         <li><a href="#openfx">DaVinci Resolve plugin</a></li>
@@ -63,23 +65,24 @@
       </ul>
     </nav>
 
-    <section id="requirements" aria-labelledby="req-title">
-      <h2 id="req-title">What you need</h2>
-      <dl class="sheet">
-        <div><dt>Rust 1.88 or newer</dt><dd>The free Rust toolchain, usually installed with <a href="https://rustup.rs/">rustup</a>. On Windows it also needs Microsoft's C++ build tools, which the installer asks about. On Debian or Ubuntu, first run <code>sudo apt install build-essential pkg-config libasound2-dev</code>. The app needs the last one for sound.</dd></div>
-        <div><dt>FFmpeg</dt><dd>A free video tool, needed to open and export video files. Install it from <a href="https://ffmpeg.org/download.html">ffmpeg.org</a> so that <code>ffmpeg</code> and <code>ffprobe</code> are on your PATH. Without it, Restframe can still work with folders of numbered pictures.</dd></div>
-        <div><dt>The source code</dt><dd>Clone or copy the Restframe repository to your computer. <span data-repo hidden>It is <a>on GitHub</a>, so with Git installed you can run <code>git clone <span data-repo-url></span></code>. </span>Then open a terminal in its folder, the one that contains <code>Cargo.toml</code>. Run every command below from there.</dd></div>
-      </dl>
+    <section id="windows" aria-labelledby="win-title">
+      <h2 id="win-title">Download for Windows</h2>
+      <div class="actions" data-repo hidden>
+        <a class="button" data-path="/releases/latest/download/restframe-windows-x64.zip">Download for Windows (x64)</a>
+        <a class="button" data-path="/releases/latest/download/restframe-windows-arm64.zip">Download for Windows on Arm</a>
+      </div>
+      <p>Most computers need x64. Choose Arm if yours has a Snapdragon processor. To check, open <strong>Settings &gt; System &gt; About</strong> and look at <strong>System type</strong>.</p>
+      <ol>
+        <li>Right-click the downloaded zip, choose <strong>Extract All</strong>, and open the new folder.</li>
+        <li>Double-click <strong>Install FFmpeg</strong>. Restframe needs this free video tool to open and export video. Skip this step if you already have it.</li>
+        <li>Double-click <strong>restframe-gui</strong>.</li>
+      </ol>
+      <p>Restframe is not signed, so Windows may show a "Windows protected your PC" message. Choose <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
+      <p class="note">If the window does not open on a Snapdragon computer, install the "OpenCL, OpenGL and Vulkan Compatibility Pack" from the Microsoft Store and try again. The download leaves out the <a href="#ml">optional AI models</a> and the plugins. <span data-repo hidden><a data-path="/releases">See every release</a>.</span></p>
     </section>
 
-    <section id="app" aria-labelledby="app-title">
-      <h2 id="app-title">Build and run the app</h2>
-      <pre tabindex="0"><code>cargo run --release --bin restframe-gui --features gui</code></pre>
-      <p>This compiles the app and starts it. The first build takes a while. Keep <code>--release</code>: without it, playback and export are much slower.</p>
-      <p>To compile without starting it:</p>
-      <pre tabindex="0"><code>cargo build --release --bin restframe-gui --features gui</code></pre>
-      <p>The program is then at <code>target\release\restframe-gui.exe</code> on Windows, or <code>target/release/restframe-gui</code> on macOS and Linux.</p>
-      <h3>A first run</h3>
+    <section id="first-run" aria-labelledby="first-title">
+      <h2 id="first-title">A first run</h2>
       <ol>
         <li>The app starts with a built-in demo clip.</li>
         <li>Choose <strong>Open video…</strong> or drop a video on the window.</li>
@@ -88,8 +91,28 @@
       <p class="note">Video is unpacked into your temporary folder while Restframe works on it. Long or 4K clips can need tens of gigabytes. Set the <code>TMP</code> environment variable (<code>TMPDIR</code> on macOS and Linux) to use another drive.</p>
     </section>
 
+    <section id="requirements" aria-labelledby="req-title">
+      <h2 id="req-title">FFmpeg</h2>
+      <p>Restframe uses FFmpeg, a free video tool, to open and export video files. The Windows download includes a shortcut that installs it. Otherwise, get it from <a href="https://ffmpeg.org/download.html">ffmpeg.org</a> so that <code>ffmpeg</code> and <code>ffprobe</code> are on your PATH. Without it, Restframe can still work with folders of numbered pictures.</p>
+    </section>
+
+    <section id="app" aria-labelledby="app-title">
+      <h2 id="app-title">Build from source</h2>
+      <p>You need this on macOS and Linux, for the plugins, or to change Restframe yourself.</p>
+      <dl class="sheet">
+        <div><dt>Rust 1.88 or newer</dt><dd>The free Rust toolchain, usually installed with <a href="https://rustup.rs/">rustup</a>. On Windows it also needs Microsoft's C++ build tools, which the installer asks about. On Debian or Ubuntu, first run <code>sudo apt install build-essential pkg-config libasound2-dev</code>. The app needs the last one for sound.</dd></div>
+        <div><dt>The source code</dt><dd>Clone or copy the Restframe repository to your computer. <span data-repo hidden>It is <a>on GitHub</a>, so with Git installed you can run <code>git clone <span data-repo-url></span></code>. </span>Then open a terminal in its folder, the one that contains <code>Cargo.toml</code>. Run every command below from there.</dd></div>
+      </dl>
+      <pre tabindex="0"><code>cargo run --release --bin restframe-gui --features gui</code></pre>
+      <p>This compiles the app and starts it. The first build takes a while. Keep <code>--release</code>: without it, playback and export are much slower.</p>
+      <p>To compile without starting it:</p>
+      <pre tabindex="0"><code>cargo build --release --bin restframe-gui --features gui</code></pre>
+      <p>The program is then at <code>target\release\restframe-gui.exe</code> on Windows, or <code>target/release/restframe-gui</code> on macOS and Linux.</p>
+    </section>
+
     <section id="cli" aria-labelledby="cli-title">
       <h2 id="cli-title">Command line</h2>
+      <p>The Windows download includes <code>restframe-cli.exe</code>. In the examples below, use <code>.\restframe-cli.exe</code> in place of <code>.\target\release\restframe-cli.exe</code>. To build it from source instead:</p>
       <pre tabindex="0"><code>cargo build --release --features cli --bin restframe-cli</code></pre>
       <p>Then render a video. This example tracks with KLT, builds a clean background and draws only the moving subject over it. Replace <code>shot.mp4</code> with your file.</p>
       <p>Windows (PowerShell):</p>
@@ -117,13 +140,13 @@
       <h2 id="ml-title">AI models and GPU (optional)</h2>
       <p>Restframe works without these. It then tracks with KLT and builds the background without a people mask. Adding them enables SuperPoint + LightGlue tracking and MODNet people masking. These are separate downloads, and each model has its own license to check.</p>
       <ol>
-        <li>Get <a href="https://github.com/microsoft/onnxruntime/releases">ONNX Runtime</a> (1.22 or newer) and set <code>ORT_DYLIB_PATH</code> to its shared library. In PowerShell, for the current window:
+        <li>Get <a href="https://github.com/microsoft/onnxruntime/releases">ONNX Runtime</a> (1.22 or newer). With the Windows download, put <code>onnxruntime.dll</code> for your processor beside <code>restframe-gui.exe</code>. Otherwise, set <code>ORT_DYLIB_PATH</code> to its shared library. In PowerShell, for the current window:
           <pre tabindex="0"><code>$env:ORT_DYLIB_PATH = "C:\path\to\onnxruntime.dll"</code></pre>
         </li>
         <li>Download the three models, about 75 MB. This needs <a href="https://www.python.org/downloads/">Python</a> 3.8 or newer. The script also makes the small change that the LightGlue model needs:
           <pre tabindex="0"><code>python -m pip install onnx
 python tools/get_models.py</code></pre>
-          On macOS and Linux, the command may be <code>python3</code>.
+          On macOS and Linux, the command may be <code>python3</code>. <span data-repo hidden>If you do not have the source code, save <a data-path="/blob/main/tools/get_models.py">get_models.py</a> and give Python the path to that file.</span>
         </li>
       </ol>
       <p>The script saves <a href="https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0">SuperPoint and LightGlue</a> and <a href="https://huggingface.co/Xenova/modnet">MODNet</a> where Restframe looks for them: <code>%LOCALAPPDATA%\restframe\models</code> on Windows, <code>~/Library/Application Support/restframe/models</code> on macOS, and <code>~/.local/share/restframe/models</code> on Linux. To use another folder, set <code>RESTFRAME_MODELS_DIR</code> before you run the script and Restframe.</p>

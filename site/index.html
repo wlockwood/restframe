@@ -60,9 +60,13 @@
       </figure>
 
       <div class="actions">
-        <a class="button" href="start.html">Build Restframe from source</a>
-        <span class="note">There are no ready-made downloads yet, so installing means compiling it with Rust.</span>
+        <span class="downloads" data-repo hidden>
+          <a class="button" data-path="/releases/latest/download/restframe-windows-x64.zip">Download for Windows</a>
+          <a class="button" data-path="/releases/latest/download/restframe-windows-arm64.zip">Download for Windows on Arm</a>
+        </span>
+        <a href="start.html">Setup steps, macOS and Linux</a>
       </div>
+      <p class="note">Free, about 7 MB. Most Windows computers need the first download. Pick the Arm one if yours has a Snapdragon processor. You also need FFmpeg, a free video tool, and the download includes a shortcut that installs it.</p>
     </section>
 
     <section id="how" aria-labelledby="how-title">
@@ -188,7 +192,7 @@
 
     <section aria-labelledby="next-title">
       <h2 id="next-title">Try it</h2>
-      <p>You need Rust to build Restframe and FFmpeg to work with video files. The app starts with a built-in demo clip, so you can look around before loading your own footage.</p>
+      <p>On Windows, download Restframe, extract it and open it. On macOS and Linux, you build it from source with Rust. The app starts with a built-in demo clip, so you can look around before loading your own footage.</p>
       <div class="actions">
         <a class="button" href="start.html">Getting started</a>
         <span data-repo hidden><a data-path="#readme">Read the full README</a></span>

@@ -45,6 +45,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'private_paths.ps1')
 $targetTriple = 'aarch64-pc-windows-msvc'
 if (-not $OutDir) {
     $OutDir = Join-Path $root 'target\win-arm64'
@@ -64,7 +65,7 @@ if (-not $SkipBuild) {
     Write-Host "Building Restframe GUI and CLI for $targetTriple..." -ForegroundColor Cyan
     Push-Location $root
     try {
-        cargo build --release --target $targetTriple --features gui --bin restframe-gui --bin restframe-cli
+        Invoke-PrivateBuild $root { cargo build --release --target $targetTriple --features gui --bin restframe-gui --bin restframe-cli }
         if ($LASTEXITCODE -ne 0) {
             if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') {
                 Write-Warning "When cross-compiling from x64, install the Visual Studio component: 'MSVC v143 - VS 2022 C++ ARM64/ARM64EC build tools' (or the matching ARM64 build tools for your VS version)."
@@ -83,6 +84,7 @@ foreach ($exe in @($guiExe, $cliExe)) {
     if (-not (Test-Path $exe)) {
         throw "Not found: $exe (build first, or drop -SkipBuild)"
     }
+    Assert-NoPrivatePaths $exe $root
 }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

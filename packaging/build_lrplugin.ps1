@@ -13,6 +13,7 @@ param(
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot = Split-Path -Parent $ScriptDir
+. (Join-Path $ScriptDir "private_paths.ps1")
 
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host "  Restframe - Adobe Lightroom Classic Plugin Builder        " -ForegroundColor Cyan
@@ -27,7 +28,7 @@ try {
     if ($DebugBuild) {
         cargo build --bin restframe-cli --features cli
     } else {
-        cargo build --release --bin restframe-cli --features cli
+        Invoke-PrivateBuild $RepoRoot { cargo build --release --bin restframe-cli --features cli }
     }
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 } finally {
@@ -39,6 +40,7 @@ if (-not (Test-Path $CliExe)) {
     Write-Error "Failed to locate compiled binary at $CliExe"
     exit 1
 }
+if (-not $DebugBuild) { Assert-NoPrivatePaths $CliExe $RepoRoot }
 
 Write-Host "`n[2/3] Assembling RestframePanogif.lrplugin bundle..." -ForegroundColor Yellow
 $PluginSrc = Join-Path $ScriptDir "lightroom\RestframePanogif.lrplugin"

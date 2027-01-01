@@ -1,3 +1,0 @@
-
-The ML tracker and masks need ONNX Runtime and model files, which are not
-included. Without them, Restframe uses the KLT tracker.

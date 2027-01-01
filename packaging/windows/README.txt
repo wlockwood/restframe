@@ -1,18 +1,25 @@
-Restframe for Windows (x64 and Arm64)
+Restframe for Windows
 
 1. Extract the whole zip.
-2. Install FFmpeg, which Restframe needs to open and export video:
+2. Double-click "Install FFmpeg.cmd". Restframe needs FFmpeg, a free video
+   tool, to open and export video. Skip this if you already have it.
+   You can also put ffmpeg.exe and ffprobe.exe in this folder yourself.
+3. Double-click restframe-gui.exe.
 
-       winget install Gyan.FFmpeg
+Restframe is not signed, so Windows may show a "Windows protected your PC"
+message. Choose "More info", then "Run anyway".
 
-   Or put ffmpeg.exe and ffprobe.exe in the x64 or arm64 folder, whichever
-   your computer uses.
-3. Double-click Restframe.cmd. It starts the version made for your processor.
+If you get a message that the program cannot run on your PC, you have the
+download for the other kind of processor. Most computers need "x64".
+Computers with a Snapdragon processor need "arm64".
 
-These programs are not signed, so Windows may show a "Windows protected your
-PC" message. Choose "More info", then "Run anyway".
+If the window does not open on a Snapdragon computer, install the "OpenCL,
+OpenGL and Vulkan Compatibility Pack" from the Microsoft Store and try again.
 
-If the window does not open on an Arm64 computer, install the "OpenCL, OpenGL
-and Vulkan Compatibility Pack" from the Microsoft Store and try again.
+The optional AI models are not included. Without them, Restframe uses its
+built-in tracking.
 
-The command-line version is restframe-cli.exe in the same folders.
+restframe-cli.exe is the command-line version. Run it with --help.
+
+Restframe is licensed under MIT or Apache-2.0, at your option. The licenses
+folder covers the open-source packages inside it.

@@ -10,6 +10,12 @@ Written in pure Rust, no C++ shim, no OFX SDK dependency. The C ABI is bound dir
 
 ---
 
+## Download for Windows
+
+Get the zip for your processor from the [latest release](https://github.com/wlockwood/restframe/releases/latest): `restframe-windows-x64.zip` for most computers, or `restframe-windows-arm64.zip` for those with a Snapdragon processor. Extract it, run `Install FFmpeg.cmd` if you do not have FFmpeg, and open `restframe-gui.exe`. The ML models and the plugins are not included. On macOS and Linux, build from source.
+
+---
+
 ## Quick Start & Building
 
 Requires **Rust 1.88** or newer. ML support is built in by default; see [ML models and GPU](#ml-models-and-gpu) for the files it needs at run time.
@@ -190,11 +196,11 @@ Restframe tries CUDA first and falls back to the CPU with a message. On Windows,
 
 This was tested with ONNX Runtime 1.32.0 and an RTX 4070 Ti. A 150-frame 720×1280 export with `--track-solver ml-ba --canvas-mode ml` took about 5.5 s with CUDA and 15.5 s on a Ryzen 9 9950X CPU.
 
-#### One release for x64 and ARM64
+#### Windows releases
 
-`.\packaging\build_win_release.ps1` builds both and writes `target\windows-release\restframe-<version>-windows.zip`. `Restframe.cmd` in the zip starts the version that matches the processor. FFmpeg, ONNX Runtime and the models are not included.
+`.\packaging\build_win_release.ps1` builds for x64 and ARM64 and writes `restframe-windows-x64.zip` and `restframe-windows-arm64.zip` to `target\windows-release`. FFmpeg, ONNX Runtime and the models are not included. The Windows build scripts replace your own folder names in the programs, and stop if one is left.
 
-To include ML, download `Microsoft.ML.OnnxRuntime.DirectML` and `Microsoft.AI.DirectML` from NuGet, then pass `-ModelsDir <folder> -Nupkg <both files>`. That writes `restframe-<version>-windows-ml.zip`, which needs nothing else but FFmpeg. Check each model's license before you give it to anybody else.
+To include ML, download `Microsoft.ML.OnnxRuntime.DirectML` and `Microsoft.AI.DirectML` from NuGet, then pass `-ModelsDir <folder> -Nupkg <both files>`. That writes one zip for both processors, `restframe-<version>-windows-ml.zip`, which needs nothing but FFmpeg. `Restframe.cmd` in it starts the version that matches the processor. Keep that zip for your own computers: SuperPoint's license allows only noncommercial research and does not let you pass the model on.
 
 #### Windows on ARM64 (NPU and GPU)
 
