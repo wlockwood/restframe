@@ -16,8 +16,16 @@ Computers with a Snapdragon processor need "arm64".
 If the window does not open on a Snapdragon computer, install the "OpenCL,
 OpenGL and Vulkan Compatibility Pack" from the Microsoft Store and try again.
 
-The optional AI models are not included. Without them, Restframe uses its
-built-in tracking.
+When it first starts, Restframe downloads its AI models, about 90 MB. They
+track the camera and keep people out of the background. They run on your
+computer, and your videos are never uploaded. You can stop the download, or
+turn it off in Settings. Restframe then uses its built-in tracking.
+
+If Restframe closes by itself or people are not removed well, double-click
+"Restframe (AI on CPU).cmd" instead. It keeps the AI off the graphics
+processor. "Check AI devices.cmd" shows how fast each processor is.
+
+Keep the .dll files beside restframe-gui.exe.
 
 restframe-cli.exe is the command-line version. Run it with --help.
 

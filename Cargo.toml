@@ -1,6 +1,6 @@
 [package]
 name = "restframe"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Living panoramas from moving shots, plus an OpenFX temporal border fill plugin"
@@ -24,6 +24,15 @@ features = ["std", "load-dynamic", "preload-dylibs", "api-22"]
 # Checks an ONNX Runtime library before `ort`, which hangs on one it rejects.
 [dependencies.libloading]
 version = "0.9"
+optional = true
+
+# Check and unpack the AI models and ONNX Runtime after downloading them.
+[dependencies.sha2]
+version = "0.10"
+optional = true
+
+[dependencies.flate2]
+version = "1"
 optional = true
 
 # Optional interop only. The hot math is a hand-rolled 3x3 f64 `Mat3` (see
@@ -101,7 +110,7 @@ features = ["derive"]
 [features]
 # Build with `--no-default-features` for a minimal build without ML.
 default = ["ml"]
-ml = ["cli", "dep:ort", "dep:libloading"]
+ml = ["cli", "dep:ort", "dep:libloading", "dep:sha2", "dep:flate2"]
 glam-interop = ["dep:glam"]
 cli = ["dep:image", "dep:crossbeam-channel", "dep:ctrlc", "dep:num_cpus"]
 gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]

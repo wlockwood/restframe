@@ -19,6 +19,7 @@ use restframe::engine::sequence::{ImageSequence, MediaSequence};
 use restframe::engine::shared::SharedSetup;
 use restframe::engine::video::VideoSequence;
 use restframe::panogif::LoopTrim;
+use crate::ai_setup::{AiSetup, Asked, News, Row};
 use crate::batch::BatchPanel;
 use crate::crop_tool::{self, CropTool, Ending};
 use crate::job_view::{JobView, LiveView};
@@ -311,7 +312,7 @@ fn pano_choice<T: Copy + PartialEq>(
                     let mut tip = explain(value);
                     if !available {
                         tip = tip.needs(if cfg!(feature = "ml") {
-                            "Needs AI model files and ONNX Runtime, which are separate downloads. See \"ML models and GPU\" in the README."
+                            "Needs the AI models. Choose Settings to download them."
                         } else {
                             "This copy of Restframe was built without AI support."
                         });
@@ -1090,11 +1091,16 @@ pub struct RestframeGuiApp {
     show_settings: bool,
     /// CPU cores for ML. `None` is automatic.
     ml_cores: Option<usize>,
+    ai: AiSetup,
+    /// The solver and canvas that were chosen because the AI models were missing.
+    stand_in: Option<(TrackSolver, CanvasMode)>,
 }
 
 impl RestframeGuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::new_with_context(&cc.egui_ctx, cc.storage)
+        let mut app = Self::new_with_context(&cc.egui_ctx, cc.storage);
+        app.ai.start_automatically();
+        app
     }
 
     fn new_with_context(ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
@@ -1228,6 +1234,9 @@ impl RestframeGuiApp {
             export_view: JobView::default(),
             show_settings: false,
             ml_cores: saved.ml_cores,
+            ai: AiSetup::new(saved.ai_only_on_request),
+            stand_in: Some((default_params.pano.solver, default_params.pano.canvas))
+                .filter(|&chosen| chosen != (TrackSolver::SuperPointLightGlueBa, CanvasMode::Ml)),
             export_dir,
             export_filename: "restframe".to_string(),
             export_format: ExportFormat::Mp4H264,
@@ -2102,6 +2111,9 @@ impl RestframeGuiApp {
             self.cleaners.push(std::thread::spawn(move || drop(old)));
         }
         self.loop_trim = None;
+        if self.stand_in.is_some() && (ml_available(false) || ml_available(true)) {
+            self.use_ai();
+        }
         // A crop belongs to the panorama it was made on.
         self.cropping = None;
         self.params.pano.crop = None;
@@ -2114,6 +2126,45 @@ impl RestframeGuiApp {
         self.begin_new_sequence();
         self.notice = None;
         self.request_render();
+    }
+
+    fn follow_ai_setup(&mut self, ctx: &egui::Context) {
+        match self.ai.poll(ctx) {
+            Some(News::Ready) if self.stand_in_is_used() => {
+                // Nobody waits for the demo, but a clip may have taken minutes.
+                if matches!(self.sequence.as_deref(), Some(MediaSequence::Demo(_))) {
+                    self.use_ai();
+                } else {
+                    self.ai.row = Row::Ready;
+                }
+            }
+            Some(News::Failed(reason)) => self.report(
+                Notice::warning(format!("The AI models are not available. {reason}."))
+                    .with_remedy("Restframe uses its built-in tracking until then. To try again, choose Settings, or restart Restframe."),
+            ),
+            _ => {}
+        }
+    }
+
+    fn stand_in_is_used(&self) -> bool {
+        self.stand_in.is_some_and(|(solver, canvas)| self.params.pano.solver == solver || self.params.pano.canvas == canvas)
+    }
+
+    /// Switch to the AI versions, except where another one was chosen.
+    fn use_ai(&mut self) {
+        self.ai.row = Row::Hidden;
+        let Some((solver, canvas)) = self.stand_in.take() else { return };
+        let best = PanoOptions::recommended();
+        let before = self.params;
+        if self.params.pano.solver == solver {
+            self.params.pano.solver = best.solver;
+        }
+        if self.params.pano.canvas == canvas {
+            self.params.pano.canvas = best.canvas;
+        }
+        if self.params != before {
+            self.request_render();
+        }
     }
 
     /// The length of a video is only known for sure once it has been unpacked.
@@ -2404,6 +2455,8 @@ struct Settings {
     hide_work: bool,
     #[serde(default)]
     enlarge_work: bool,
+    #[serde(default)]
+    ai_only_on_request: bool,
 }
 
 /// Where a picture of this size goes in the preview area. At a zoom of 1 it
@@ -2458,12 +2511,14 @@ impl eframe::App for RestframeGuiApp {
             ml_cores: self.ml_cores,
             hide_work: !self.live.on,
             enlarge_work: self.live.large,
+            ai_only_on_request: self.ai.only_on_request,
         };
         eframe::set_value(storage, "restframe_settings", &settings);
     }
 
     /// Exiting while a worker still holds a video would leave its frames on disk.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.ai.stop();
         self.current_cancel_token.store(true, Ordering::Relaxed);
         if let Some(handle) = &self.export_handle {
             handle.cancel();
@@ -2500,6 +2555,8 @@ impl RestframeGuiApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
+                self.ai.show_settings(ui);
+                ui.separator();
                 let mut auto = chosen.is_none();
                 if ui
                     .checkbox(&mut auto, format!("Pick AI CPU cores automatically ({automatic} of {cores})"))
@@ -2660,6 +2717,7 @@ impl RestframeGuiApp {
             }
         }
 
+        self.follow_ai_setup(ctx);
         self.follow_unpacking();
         self.update_playback();
         self.update_textures(ctx);
@@ -2700,6 +2758,11 @@ impl RestframeGuiApp {
         egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
             ui.add_space(4.0);
             self.show_notice_bar(ui);
+            match self.ai.show_row(ui) {
+                Some(Asked::UseNow) => self.use_ai(),
+                Some(Asked::Hide) => self.ai.row = Row::Hidden,
+                None => {}
+            }
             // Row 1: Mode Switcher & Media Info
             ui.horizontal(|ui| {
                 ui.heading("Restframe");
@@ -2797,7 +2860,7 @@ impl RestframeGuiApp {
                     ui.separator();
                     if ui
                         .button("Settings…")
-                        .tip("Choose how much of this computer Restframe's AI features use.")
+                        .tip("Get the AI models, and choose how much of this computer they use.")
                         .clicked()
                     {
                         self.show_settings = true;
@@ -4226,6 +4289,48 @@ mod tests {
         shoot(&mut hover, "4_done", vec![]);
     }
 
+    /// Start this with `LOCALAPPDATA` set to an empty folder, and without `ORT_DYLIB_PATH`.
+    #[test]
+    #[ignore = "downloads the AI models and saves pictures to look at"]
+    #[cfg(debug_assertions)]
+    fn shows_the_ai_setup() {
+        let folder = PathBuf::from(std::env::var_os("RESTFRAME_VIEW_DIR").expect("RESTFRAME_VIEW_DIR"));
+        let ctx = egui::Context::default();
+        let mut hover = Hover { app: RestframeGuiApp::new_with_context(&ctx, None), ctx, time: 0.0 };
+        let mut raster = crate::raster::Raster::default();
+        let mut shoot = |hover: &mut Hover, name: &str, ready: &dyn Fn(&RestframeGuiApp) -> bool| {
+            let started = Instant::now();
+            loop {
+                let output = hover.frame_of(vec![]);
+                raster.update(&output.textures_delta);
+                // A new window needs a few frames to settle.
+                if ready(&hover.app) && started.elapsed().as_millis() > 300 {
+                    let shapes = hover.ctx.tessellate(output.shapes, output.pixels_per_point);
+                    raster.draw(&shapes, (1360, 1100)).save(folder.join(format!("{name}.png"))).unwrap();
+                    return;
+                }
+                assert!(started.elapsed().as_secs() < 300, "{name} never came");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        assert_eq!(hover.app.params.pano.solver, TrackSolver::KltRotationBa, "the AI models are already here");
+        hover.app.show_settings = true;
+        shoot(&mut hover, "1_missing", &|_| true);
+        hover.app.show_settings = false;
+        hover.app.ai.start_automatically();
+        shoot(&mut hover, "2_getting", &|app| matches!(app.ai.row, Row::Getting(done, total) if done > total / 4));
+        shoot(&mut hover, "3_used", &|app| {
+            app.ai.row == Row::Hidden && app.active_render.is_none() && app.displayed_target == Some(app.render_target())
+        });
+        assert_eq!(hover.app.params.pano.solver, TrackSolver::SuperPointLightGlueBa);
+        assert_eq!(hover.app.params.pano.canvas, CanvasMode::Ml);
+        hover.app.show_settings = true;
+        shoot(&mut hover, "4_installed", &|_| true);
+        hover.app.show_settings = false;
+        hover.app.ai.row = Row::Ready;
+        shoot(&mut hover, "5_offered", &|_| true);
+    }
+
     #[cfg(debug_assertions)]
     fn hover_panogif(solver: TrackSolver) -> usize {
         let mut hover = Hover::new();
@@ -4274,6 +4379,30 @@ mod tests {
         hover.check("Settings, automatic");
         hover.app.ml_cores = Some(1);
         hover.check("Settings, chosen");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn every_ai_setup_control_has_a_tooltip() {
+        let mut hover = Hover::new();
+        let plain = hover.check("No AI setup");
+        hover.app.ai.row = Row::Getting(34_000_000, 91_000_000);
+        assert_eq!(hover.check("Getting AI models"), plain + 1);
+        hover.app.ai.row = Row::Ready;
+        assert_eq!(hover.check("AI models ready"), plain + 2);
+    }
+
+    #[test]
+    fn the_ai_replaces_only_what_stood_in_for_it() {
+        let mut app = RestframeGuiApp::new_with_context(&egui::Context::default(), None);
+        app.stand_in = Some((TrackSolver::KltRotationBa, CanvasMode::Medoid));
+        app.params.pano.solver = TrackSolver::DisKeyframeBa;
+        app.params.pano.canvas = CanvasMode::Medoid;
+        app.ai.row = Row::Ready;
+        app.use_ai();
+        assert_eq!(app.params.pano.solver, TrackSolver::DisKeyframeBa);
+        assert_eq!(app.params.pano.canvas, PanoOptions::recommended().canvas);
+        assert!(app.ai.row == Row::Hidden && app.stand_in.is_none());
     }
 
     #[test]

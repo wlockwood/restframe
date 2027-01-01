@@ -78,7 +78,7 @@
       <h2 id="settings-title">What you can change</h2>
       <div class="setting" id="solver">
         <h3>Solver</h3>
-        <p class="where">App: Camera tracking › Solver · Command line: <code>--track-solver</code> · Default: the AI models if they are installed, otherwise KLT</p>
+        <p class="where">App: Camera tracking › Solver · Command line: <code>--track-solver</code> · Default: the AI models if they can run, otherwise KLT</p>
         <p>The solver decides which details are followed and how they are found again. If the background wobbles or shows things twice, try another one.</p>
         <div class="compare" data-label="Solver">
           <div class="stack">
@@ -94,9 +94,9 @@
               <img src="../img/track-sift.webp" width="925" height="566" alt="Green dots on a few distinctive places such as roofs, windows and mountain edges." loading="lazy">
               <figcaption><strong>RootSIFT.</strong> Describes distinctive details so well that they can be recognized after a big jump. Try it on fast camera moves. Slower. <code>sift-ba</code></figcaption>
             </figure>
-            <figure class="shot" data-name="SuperPoint + LightGlue (AI)">
+            <figure class="shot" data-name="AI matching (LightGlue)">
               <img src="../img/track-ml.webp" width="925" height="566" alt="Green dots spread over the scenery, much like the KLT picture." loading="lazy">
-              <figcaption><strong>SuperPoint + LightGlue (AI).</strong> Two AI models recognize the same details in frames that are further apart, while KLT follows the frames between. Needs <a href="../start.html#ml">extra downloads</a>, and is quicker with an NVIDIA graphics card. <code>ml-ba</code></figcaption>
+              <figcaption><strong>AI matching (LightGlue).</strong> Two AI models, one that finds details and one that matches them, recognize the same details in frames that are further apart, while KLT follows the frames between. Restframe <a href="../start.html#ml">downloads them</a> when it first starts. It is quicker with an NVIDIA graphics card. <code>ml-ba</code></figcaption>
             </figure>
           </div>
         </div>

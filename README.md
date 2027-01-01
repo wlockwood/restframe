@@ -12,7 +12,7 @@ Written in pure Rust, no C++ shim, no OFX SDK dependency. The C ABI is bound dir
 
 ## Download for Windows
 
-Get the zip for your processor from the [latest release](https://github.com/wlockwood/restframe/releases/latest): `restframe-windows-x64.zip` for most computers, or `restframe-windows-arm64.zip` for those with a Snapdragon processor. Extract it, run `Install FFmpeg.cmd` if you do not have FFmpeg, and open `restframe-gui.exe`. The ML models and the plugins are not included. On macOS and Linux, build from source.
+Get the zip for your processor from the [latest release](https://github.com/wlockwood/restframe/releases/latest): `restframe-windows-x64.zip` for most computers, or `restframe-windows-arm64.zip` for those with a Snapdragon processor. Extract it, run `Install FFmpeg.cmd` if you do not have FFmpeg, and open `restframe-gui.exe`. Restframe downloads its AI models when it first starts, about 90 MB. The plugins are not included. On macOS and Linux, build from source.
 
 ---
 
@@ -93,14 +93,14 @@ The standalone GUI (`restframe-gui`) provides a visual workbench for video proce
 
 ### Panogif controls
 
-The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ONNX Runtime](#ml-models-and-gpu) are installed, and **KLT + rotation BA** otherwise. **Affine LK** gives the original planar result, and its **Track model** menu lets you compare photometric models. In the CLI, a `--motion-mode` or `--track-model` other than the default selects Affine LK, because only that solver uses them. The [native benchmark](tools/tracker_lab/README.md#native-panogif-camera-paths) compares coverage, timing and overlap on the fireworks clip. Poor tracking during a flash can still produce a convincing inlier count. Inspect stationary edges with the seam overlay.
+The default solver is **AI matching (LightGlue) + BA** when the [AI models](#ml-models-and-gpu) can run, and **KLT + rotation BA** otherwise. **Affine LK** gives the original planar result, and its **Track model** menu lets you compare photometric models. In the CLI, a `--motion-mode` or `--track-model` other than the default selects Affine LK, because only that solver uses them. The [native benchmark](tools/tracker_lab/README.md#native-panogif-camera-paths) compares coverage, timing and overlap on the fireworks clip. Poor tracking during a flash can still produce a convincing inlier count. Inspect stationary edges with the seam overlay.
 
 | Control | What to choose |
 |---|---|
 | Solver | KLT tracks corners over time. DIS uses a dense grid of patches. RootSIFT matches distinctive details across large jumps. All three fit a global camera path with bundle adjustment (BA). |
 | Projection | Auto uses a cylinder for rotation sweeps over 45° and follows the dominant pan direction. Affine LK always uses a plane, and so do shots whose movement is not a turn or a zoom, such as walking past a wall. |
-| Zooming | Needs no setting. The BA solvers measure the zoom of every frame if a fixed focal length does not explain the shot, so you can zoom or switch lenses while filming. SuperPoint + LightGlue also finds its way across zooms too fast to follow. While a person fills most of the picture, the tracker can follow them instead of the background, and those frames end up in the wrong place. |
-| Canvas | The default is the ML mask when [MODNet and ONNX Runtime](#ml-models-and-gpu) are installed, and Medoid otherwise. With Affine LK, the CLI always defaults to First view. First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
+| Zooming | Needs no setting. The BA solvers measure the zoom of every frame if a fixed focal length does not explain the shot, so you can zoom or switch lenses while filming. AI matching also finds its way across zooms too fast to follow. While a person fills most of the picture, the tracker can follow them instead of the background, and those frames end up in the wrong place. |
+| Canvas | The default is the ML mask when the [AI models](#ml-models-and-gpu) can run, and Medoid otherwise. With Affine LK, the CLI always defaults to First view. First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
 | Whole panorama from the start | Shows the finished canvas on every frame and plays the current frame over it. Off by default, so the canvas is revealed as the camera moves. In the CLI, pass `--full-canvas`. |
 | Trim for loop | Cuts the export to the frames that loop with the least visible jump. It compares the finished output, including a few frames either side of the jump so that motion carries on in the same direction, and prefers longer loops. A loop is at least a quarter of the shot, or one second. The whole panorama shows throughout. Restframe reports the frames it chose and how visible the jump is: a shot that never returns to where it was stays nearly whole, with a jump. In the CLI, pass `--trim-for-loop`; `--start-frame` and `--end-frame` limit the search. |
 | Crop to the subject | Shows only the part of the canvas the subject passes through. The crop covers the whole shot and does not move. Off by default. **Breathing room** sets the space on each side as a percentage of the subject's size in one frame, so it means the same at any resolution. Lower is tighter. The default is 25%. In the CLI, pass `--crop-to-subject` or `--crop-room 40`. |
@@ -169,24 +169,47 @@ restframe-cli --videos a.mp4 b.mov --output-dir results --format gif
 
 ### ML models and GPU
 
-Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (1.22 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `RESTFRAME_MODELS_DIR`. By default Restframe checks for a `models` folder beside the program or one folder up, and then the platform data directory under `restframe/models`, such as `%LOCALAPPDATA%\restframe\models` on Windows. Model weights and runtime binaries are separate downloads. This script downloads the three tested models to that folder and prepares them:
+Restframe gets the AI models and ONNX Runtime, which runs them, by itself. The app does it when it starts and something is missing, and the CLI does it before the first export that uses them. That is about 90 MB, once. Every file is pinned to one version and checked against its SHA-256 checksum. Until then, or without an internet connection, Restframe uses KLT and the medoid.
 
-```sh
-python -m pip install onnx
-python tools/get_models.py
-```
+| What | From | License |
+|---|---|---|
+| `disk.onnx`, `lightglue_disk.onnx` | [LightGlue-ONNX v1.0.0](https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0) | Apache 2.0 |
+| `modnet.onnx` | [Xenova/modnet](https://huggingface.co/Xenova/modnet) | Apache 2.0 |
+| ONNX Runtime 1.24.4 (1.23.2 on Intel Macs) | NuGet on Windows, [GitHub](https://github.com/microsoft/onnxruntime/releases) elsewhere | MIT |
+| DirectML 1.15.4, on Windows | [NuGet](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4) | Microsoft's own |
+
+- `restframe-cli --ml-download` gets them ahead of time, for example on a server. It needs `curl`, and `tar` on macOS and Linux.
+- To stop automatic downloads, turn them off in **Settings**, pass `--no-download`, or set `RESTFRAME_NO_DOWNLOAD=1`, which covers the app and the CLI.
+- `--ml-download-superpoint`, or the button in **Settings**, gets SuperPoint. That never happens by itself, because its license allows only noncommercial research.
+
+They are kept in `restframe/models` and `restframe/runtime-1` in the platform data directory, such as `%LOCALAPPDATA%\restframe` on Windows. A `models` folder beside the program or one folder up is used first. `--ml-models-dir` or `RESTFRAME_MODELS_DIR` selects another folder for the models. To use an ONNX Runtime of your own (1.22 or newer), set `ORT_DYLIB_PATH` to its shared library or put it beside the program.
 
 | Graph | Expected tensors |
 |---|---|
+| `disk.onnx` | Float input [1,3,H,W] in [0,1], padded to multiples of 16. Restframe repeats its grayscale frame in all three channels. Outputs `keypoints` in pixel coordinates and float `descriptors` [1,N,128]. |
+| `lightglue_disk.onnx` | The same as `lightglue_sp.onnx`, with `desc0`, `desc1` [1,N,128]. |
 | `superpoint.onnx` | One grayscale float input [1,1,H,W] in [0,1], padded to multiples of eight. Outputs `keypoints` in pixel coordinates and float `descriptors` [1,N,256]. |
-| `lightglue_sp.onnx` | Normalized float `kpts0`, `kpts1` [1,N,2] and float `desc0`, `desc1` [1,N,256]. Outputs int64 `matches` with two indices per row or a leading batch index, plus float `mscores` or `scores`. |
+| `lightglue_sp.onnx` | Normalized float `kpts0`, `kpts1` [1,N,2] and float `desc0`, `desc1` [1,N,256]. Outputs int64 `matches` or `matches0` with two indices per row or a leading batch index, plus float `mscores`, `mscores0` or `scores`. |
 | `modnet.onnx` | RGB float [1,3,512,512] in [−1,1]. The first output is a 512 × 512 foreground alpha map. |
 
-`--track-solver ml-ba` combines keyframe inference with KLT. `--canvas-mode ml` uses MODNet. Missing models disable the corresponding GUI choice. CLI requests fall back to KLT tracking or the medoid canvas with a warning. Both are on by default when installed. To turn them off, pass `--track-solver klt-ba --canvas-mode medoid` or choose those in the GUI.
+`--track-solver ml-ba` combines keyframe inference with KLT. `--canvas-mode ml` uses MODNet. While a model is missing, its choice in the GUI is off, and the CLI falls back to KLT tracking or the medoid canvas with a warning. Otherwise both are the default. To turn them off, pass `--track-solver klt-ba --canvas-mode medoid` or choose those in the GUI.
 
-Tested sources: `superpoint.onnx` and `superpoint_lightglue_fused_cpu.onnx` from [LightGlue-ONNX v1.0.0](https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0), and `onnx/model.onnx` from [Xenova/modnet](https://huggingface.co/Xenova/modnet) saved as `modnet.onnx`. The script does the following, which you can also do by hand. Rename the LightGlue file to `lightglue_sp.onnx`, and rename its graph outputs `matches0` and `mscores0` to `matches` and `mscores` (for example with the `onnx` Python package). Despite its name, this matcher also runs on CUDA. Check each model's license before use.
+The tracker needs a point detector and the LightGlue model trained for it: DISK or SuperPoint. With both installed, Restframe uses SuperPoint.
 
-Restframe matches the 512 strongest SuperPoint points of each frame. DirectML and QNN compile a model again whenever its input size changes, which took far longer than the matching itself. On those devices frames with fewer points are filled up with blank ones, and the sizes are set when the model is opened. That works for inputs whose dimensions are named as in the sources above: `num_keypoints0` and `num_keypoints1`, `height` and `width`. With other names it still runs, but more slowly.
+| | DISK | SuperPoint |
+|---|---|---|
+| License | Apache 2.0 | Noncommercial research only, and you may not pass it on |
+| Frames placed within 2 pixels, 20 frames apart | 64.3% | 65.0% |
+| The same in the dark | 67% | 76% |
+| The same with flashes | 54% | 38% |
+| Time to match two new frames, RTX 4070 Ti with CUDA | 36 ms | 15 ms |
+| The same on a Ryzen 9 9950X CPU | 0.4 s | 0.1 s |
+
+The first three rows come from 84 generated shots whose camera movement is known. KLT alone places 53.4% of those frames. On 13 real clips the two scored nearly the same.
+
+The names in the LightGlue-ONNX release are `disk.onnx` and `disk_lightglue_fused_cpu.onnx`, or `superpoint.onnx` and `superpoint_lightglue_fused_cpu.onnx`. Despite their names, these matchers also run on CUDA.
+
+Restframe matches the 512 strongest SuperPoint points of each frame, or the 1,024 strongest DISK points. DirectML and QNN compile a model again whenever its input size changes, which took far longer than the matching itself. On those devices frames with fewer points are filled up with blank ones, and the sizes are set when the model is opened. That works for inputs whose dimensions are named as in the sources above: `num_keypoints0` and `num_keypoints1`, `height` and `width`. With other names it still runs, but more slowly.
 
 #### CUDA (NVIDIA GPUs)
 
@@ -195,23 +218,23 @@ Restframe tries CUDA first and falls back to the CPU with a message. On Windows,
 - the DLLs from the `onnxruntime-win-x64-gpu_cuda12` [ONNX Runtime release](https://github.com/microsoft/onnxruntime/releases)
 - the DLLs from NVIDIA's `nvidia-cuda-runtime-cu12`, `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` wheels on PyPI (a wheel is a zip archive)
 
-This was tested with ONNX Runtime 1.32.0 and an RTX 4070 Ti. A 150-frame 720×1280 export with `--track-solver ml-ba --canvas-mode ml` took about 5.5 s with CUDA and 15.5 s on a Ryzen 9 9950X CPU.
+This was tested with ONNX Runtime 1.32.0 and an RTX 4070 Ti. With SuperPoint, a 150-frame 720×1280 export with `--track-solver ml-ba --canvas-mode ml` took about 5.5 s with CUDA and 15.5 s on a Ryzen 9 9950X CPU.
 
 #### Windows releases
 
-`.\packaging\build_win_release.ps1` builds for x64 and ARM64 and writes `restframe-windows-x64.zip` and `restframe-windows-arm64.zip` to `target\windows-release`. FFmpeg, ONNX Runtime and the models are not included. The Windows build scripts replace your own folder names in the programs, and stop if one is left.
+`.\packaging\build_win_release.ps1` builds for x64 and ARM64 and writes `restframe-windows-x64.zip` and `restframe-windows-arm64.zip` to `target\windows-release`. FFmpeg is not included. Restframe downloads ONNX Runtime and the models, and the zips have the Visual C++ runtime that ONNX Runtime needs. The Windows build scripts replace your own folder names in the programs, and stop if one is left.
 
-To include ML, download `Microsoft.ML.OnnxRuntime.DirectML` and `Microsoft.AI.DirectML` from NuGet, then pass `-ModelsDir <folder> -Nupkg <both files>`. That writes one zip for both processors, `restframe-<version>-windows-ml.zip`, which needs nothing but FFmpeg. `Restframe.cmd` in it starts the version that matches the processor. Keep that zip for your own computers: SuperPoint's license allows only noncommercial research and does not let you pass the model on.
+To also write `restframe-windows-x64-ai.zip` and `restframe-windows-arm64-ai.zip`, for computers without internet access, run `restframe-cli --ml-download`, download `Microsoft.ML.OnnxRuntime.DirectML` and `Microsoft.AI.DirectML` from NuGet, and pass `-ModelsDir "$env:LOCALAPPDATA\restframe\models" -Nupkg <both files>`. They contain DISK, LightGlue and MODNet. The script leaves SuperPoint out, because its license does not let you pass it on.
 
 #### Windows on ARM64 (NPU and GPU)
 
 Build the native ARM64 GUI and CLI with ML enabled using `.\packaging\build_win_arm64.ps1` (or directly with `cargo build --release --target aarch64-pc-windows-msvc --features gui --bin restframe-gui --bin restframe-cli`). When cross-compiling from an x64 Windows PC, install Visual Studio's C++ ARM64 build tools component.
 
-Drop the Windows ARM64 ONNX Runtime DLLs beside `restframe-gui.exe` and `restframe-cli.exe` (or pass `-Nupkg` / `-RuntimeDir` to `build_win_arm64.ps1`, or point `ORT_DYLIB_PATH` at `onnxruntime.dll`):
+Restframe downloads the DirectML version by itself. To use the NPU, or another version, put the Windows ARM64 ONNX Runtime DLLs beside `restframe-gui.exe` and `restframe-cli.exe` (or pass `-Nupkg` / `-RuntimeDir` to `build_win_arm64.ps1`, or point `ORT_DYLIB_PATH` at `onnxruntime.dll`):
 
-- **Qualcomm Snapdragon NPU & Adreno GPU (QNN):** download `Microsoft.ML.OnnxRuntime.QNN` (or `Qualcomm.ML.OnnxRuntime.QNN`) from NuGet (a `.nupkg` is a zip archive) and extract `runtimes/win-arm64/native/` (`onnxruntime.dll`, `QnnHtp.dll`, `QnnGpu.dll`, `QnnSystem.dll`, `QnnHtpPrepare.dll`, and the `QnnHtpV*` libraries). By default Restframe tries the Hexagon NPU (`QnnHtp.dll`, FP16) first, then the Adreno GPU (`QnnGpu.dll`), then the CPU. Fixed-shape `modnet.onnx` maps cleanly to the NPU, whereas dynamic-shape graphs (`superpoint.onnx` and `lightglue_sp.onnx`) may fall back to GPU or CPU depending on your QNN/ONNX Runtime version.
+- **Qualcomm Snapdragon NPU & Adreno GPU (QNN):** download `Microsoft.ML.OnnxRuntime.QNN` (or `Qualcomm.ML.OnnxRuntime.QNN`) from NuGet (a `.nupkg` is a zip archive) and extract `runtimes/win-arm64/native/` (`onnxruntime.dll`, `QnnHtp.dll`, `QnnGpu.dll`, `QnnSystem.dll`, `QnnHtpPrepare.dll`, and the `QnnHtpV*` libraries). By default Restframe tries the Hexagon NPU (`QnnHtp.dll`, FP16) first, then the Adreno GPU (`QnnGpu.dll`), then the CPU. Fixed-shape `modnet.onnx` maps cleanly to the NPU, whereas dynamic-shape graphs (the point detector and LightGlue) may fall back to GPU or CPU depending on your QNN/ONNX Runtime version.
 - **DirectML (any Windows DirectX 12 GPU, ARM64 or x64):** extract `runtimes/win-arm64/native/onnxruntime.dll` from `Microsoft.ML.OnnxRuntime.DirectML` and `DirectML.dll` from `Microsoft.AI.DirectML` (`runtimes/win-arm64/native/` or `bin/arm64-win/`) into the same folder. Restframe preloads the bundled `DirectML.dll` before loading ONNX Runtime and enables the sequential, non-memory-pattern session options DirectML requires.
-- **DirectML with masks on the Snapdragon NPU:** keep the DirectML files above, ONNX Runtime 1.24.1 or newer, and add a folder named `npu` inside the models folder. MODNet then runs on the NPU, while SuperPoint and LightGlue stay on the GPU. If the NPU does not work, Restframe uses the GPU. The folder needs:
+- **DirectML with masks on the Snapdragon NPU:** keep the DirectML files above, ONNX Runtime 1.24.1 or newer, and add a folder named `npu` inside the models folder. MODNet then runs on the NPU, while the point detector and LightGlue stay on the GPU. If the NPU does not work, Restframe uses the GPU. The folder needs:
   - from `runtimes/win-arm64/native/` in the NuGet package `Qualcomm.ML.OnnxRuntime.QNN` 2.x: `onnxruntime_providers_qnn.dll`, `QnnHtp.dll`, `QnnSystem.dll`, `QnnHtpV73Stub.dll`, `libQnnHtpV73Skel.so` and `libqnnhtpv73.cat`
   - `modnet.onnx` compiled for the chip with `packaging/compile_npu_model.py`, which is set up for the Snapdragon X Elite
 

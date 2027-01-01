@@ -13,3 +13,35 @@ pub mod mesh;
 pub mod timeline;
 pub mod timing;
 pub mod batch;
+#[cfg(feature = "ml")]
+pub mod downloads;
+/// A build without ML has nothing to get.
+#[cfg(not(feature = "ml"))]
+pub mod downloads {
+    pub enum Download {}
+
+    impl Download {
+        pub fn start(_superpoint: bool) -> Option<std::sync::Arc<Self>> {
+            None
+        }
+        pub fn size(_superpoint: bool) -> u64 {
+            0
+        }
+        pub fn progress(&self) -> (u64, u64) {
+            match *self {}
+        }
+        pub fn result(&self) -> Option<&Result<(), String>> {
+            match *self {}
+        }
+        pub fn cancelled(&self) -> bool {
+            match *self {}
+        }
+        pub fn cancel(&self) {
+            match *self {}
+        }
+    }
+
+    pub fn allowed() -> bool {
+        false
+    }
+}

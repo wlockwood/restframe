@@ -1,4 +1,4 @@
-//! Dynamic ONNX inference for separate SuperPoint, LightGlue and MODNet graphs.
+//! Dynamic ONNX inference for separate point detector, LightGlue and MODNet graphs.
 //! The model file and tensor contracts are documented in README.md.
 use crate::{
     engine::{
@@ -17,7 +17,7 @@ use ort::{
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
     time::Instant,
 };
 
@@ -157,23 +157,63 @@ fn runtime_dir() -> Option<&'static Path> {
     RUNTIME_DIR.get().and_then(Option::as_deref)
 }
 
-/// Whether ONNX Runtime loads. Tried once, on the first call.
+/// Why ONNX Runtime does not work, or nothing if it does. Only looked for once,
+/// until [`retry_runtime`].
+static RUNTIME: Mutex<Option<Result<(), String>>> = Mutex::new(None);
+
+/// Whether ONNX Runtime loads.
 pub(crate) fn runtime_ready() -> bool {
-    // Explicit initialization is fallible, unlike implicit runtime loading.
-    static READY: OnceLock<bool> = OnceLock::new();
-    *READY.get_or_init(|| {
-        let name = libloading::library_filename("onnxruntime");
-        let lib = std::env::var_os("ORT_DYLIB_PATH").filter(|path| !path.is_empty()).unwrap_or(name);
-        // `ort` looks beside the program first, so check the same file it will load.
-        let lib = std::env::current_exe().ok()
-            .and_then(|exe| Some(exe.parent()?.join(&lib)))
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| lib.into());
-        let dir = lib
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf);
-        let _ = RUNTIME_DIR.set(dir.clone());
+    runtime_error().is_none()
+}
+
+pub(crate) fn runtime_error() -> Option<String> {
+    let mut state = RUNTIME.lock().unwrap_or_else(|broken| broken.into_inner());
+    state.get_or_insert_with(load_runtime).clone().err()
+}
+
+/// Look for ONNX Runtime again, after it was installed.
+pub(crate) fn retry_runtime() {
+    let mut state = RUNTIME.lock().unwrap_or_else(|broken| broken.into_inner());
+    if matches!(*state, Some(Err(_))) {
+        *state = None;
+    }
+}
+
+/// Where ONNX Runtime may be, best first.
+fn runtime_candidates() -> Vec<PathBuf> {
+    let name = libloading::library_filename("onnxruntime");
+    let beside = |file: &Path| Some(std::env::current_exe().ok()?.parent()?.join(file)).filter(|path| path.is_file());
+    let mut found = Vec::new();
+    if let Some(chosen) = std::env::var_os("ORT_DYLIB_PATH").filter(|path| !path.is_empty()).map(PathBuf::from) {
+        found.push(beside(&chosen).unwrap_or(chosen));
+    }
+    found.extend(beside(Path::new(&name)));
+    found.extend(crate::engine::downloads::runtime_library());
+    if cfg!(windows) {
+        // Windows has an old copy of its own. Loading that one could tie a newer
+        // one to the old DirectML beside it.
+        let windows = std::env::var_os("SystemRoot").map(PathBuf::from);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        found.extend(std::env::split_paths(&path)
+            .filter(|folder| !windows.as_ref().is_some_and(|windows| is_inside(folder, windows)))
+            .map(|folder| folder.join(&name))
+            .filter(|path| path.is_absolute() && path.is_file()));
+    } else {
+        found.push(name.into());
+    }
+    found
+}
+
+/// Whether a Windows folder is in another. Upper and lower case are the same.
+fn is_inside(folder: &Path, parent: &Path) -> bool {
+    let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
+    lower(folder).starts_with(lower(parent))
+}
+
+fn load_runtime() -> Result<(), String> {
+    let mut problem = None;
+    for lib in runtime_candidates() {
+        let dir = lib.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf);
         #[cfg(windows)]
         if let Some(dir) = &dir {
             // Bind Microsoft.ML.OnnxRuntime.DirectML to the bundled DirectML.dll
@@ -183,31 +223,23 @@ pub(crate) fn runtime_ready() -> bool {
                 let _ = ort::util::preload_dylib(dml);
             }
         }
-        let loaded = check_runtime(&lib)
-            .and_then(|()| ort::init_from(&lib).map_err(|e| e.to_string()));
-        match loaded {
+        // Explicit initialization is fallible, unlike implicit runtime loading.
+        match check_runtime(&lib).and_then(|()| ort::init_from(&lib).map_err(|e| e.to_string())) {
             Ok(env) => {
                 env.commit();
-                true
+                let _ = RUNTIME_DIR.set(dir);
+                return Ok(());
             }
-            Err(reason) => {
-                eprintln!(
-                    "ONNX Runtime unavailable, using classical tracking and masking ({reason}). \
-                     Set ORT_DYLIB_PATH to version 1.{} or newer.",
-                    ort::MINOR_VERSION,
-                );
-                false
-            }
+            Err(reason) => problem = problem.or(Some(reason)),
         }
-    })
+    }
+    Err(problem.unwrap_or_else(|| "it is not installed".into()))
 }
 
 /// Whether `ort` will accept this library.
 ///
 /// `ort` creates its errors through the runtime, so reporting that the runtime
-/// did not load tries to load it again and hangs. Windows ships an old
-/// onnxruntime.dll in System32, which makes that the usual case without
-/// `ORT_DYLIB_PATH`.
+/// did not load tries to load it again and hangs.
 fn check_runtime(path: &Path) -> Result<(), String> {
     // SAFETY: loading runs the library's own start-up code, which `ort` would
     // do anyway. The signature is ONNX Runtime's stable entry point, and the
@@ -441,19 +473,20 @@ pub fn check() {
 }
 
 fn check_tracking() {
-    let Some(dir) = options::models_dir().filter(|dir| Matcher::models(dir, None).iter().all(|(path, _)| path.is_file())) else {
+    let installed = options::models_dir().and_then(|dir| Some((Detector::installed(&dir)?, dir)));
+    let Some((kind, dir)) = installed else {
         return println!("There are no tracking models to check with.");
     };
-    if !runtime_ready() {
-        return;
+    if let Some(reason) = runtime_error() {
+        return println!("ONNX Runtime does not work: {reason}.");
     }
-    println!("Tracking");
+    println!("Tracking with {}", kind.file);
     let mut backends = plan_backends(DeviceChoice::Auto, available_eps());
     backends.rotate_right(1); // the CPU, which cannot crash a driver
     for backend in backends {
         print!("{:<16}", backend.label());
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        match Matcher::time(&dir, backend) {
+        match Matcher::time(&dir, kind, backend) {
             Ok((find, pair, found)) => println!("{find:6.1} ms to find points in a frame, {pair:6.1} ms to match two frames ({found} matches)"),
             Err(error) => println!("does not work: {error}"),
         }
@@ -609,9 +642,32 @@ fn preload_directml() -> ort::Result<()> {
     result.clone().map_err(ort::Error::new)
 }
 
-/// Most points kept in a frame. The matcher's work grows with the square of
-/// this. Twice as many gave the same camera path in tests.
-const POINTS: usize = 512;
+/// A point detector with the LightGlue model that was trained for it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Detector {
+    file: &'static str,
+    matcher: &'static str,
+    /// Color channels it reads. Frames are gray, so all get the same values.
+    channels: usize,
+    /// The sides of its input are multiples of this.
+    step: usize,
+    /// Numbers that describe a point.
+    numbers: usize,
+    /// Most points kept in a frame. The matcher's work grows with the square of this.
+    points: usize,
+}
+
+/// The first one that is installed is used.
+const DETECTORS: [Detector; 2] = [
+    Detector { file: "superpoint.onnx", matcher: "lightglue_sp.onnx", channels: 1, step: 8, numbers: 256, points: 512 },
+    Detector { file: "disk.onnx", matcher: "lightglue_disk.onnx", channels: 3, step: 16, numbers: 128, points: 1024 },
+];
+
+impl Detector {
+    pub(crate) fn installed(dir: &Path) -> Option<&'static Self> {
+        DETECTORS.iter().find(|kind| dir.join(kind.file).is_file() && dir.join(kind.matcher).is_file())
+    }
+}
 
 struct Features {
     points: Vec<f32>,
@@ -620,22 +676,23 @@ struct Features {
 }
 
 impl Features {
-    fn extract(net: &mut Model, frame: &TrackFrame) -> Option<Self> {
+    fn extract(net: &mut Model, kind: &Detector, frame: &TrackFrame) -> Option<Self> {
         let (w, h) = (frame.width as usize, frame.height as usize);
-        let (pw, ph) = (w.next_multiple_of(8), h.next_multiple_of(8));
+        let (pw, ph) = (w.next_multiple_of(kind.step), h.next_multiple_of(kind.step));
         let mut data = vec![0f32; pw * ph];
         for (src, dst) in frame.luma.chunks_exact(w).zip(data.chunks_exact_mut(pw)) {
             for (v, &g) in dst.iter_mut().zip(src) {
                 *v = g as f32 / 255.;
             }
         }
+        let data = data.repeat(kind.channels);
         net.run(|net| {
-            let input = TensorRef::from_array_view(([1, 1, ph, pw], &*data))?;
-            Ok(Self::read(&net.run(ort::inputs![input])?, pw, ph))
+            let input = TensorRef::from_array_view(([1, kind.channels, ph, pw], &*data))?;
+            Ok(Self::read(&net.run(ort::inputs![input])?, kind, pw, ph))
         })?
     }
 
-    fn read(out: &SessionOutputs, pw: usize, ph: usize) -> Option<Self> {
+    fn read(out: &SessionOutputs, kind: &Detector, pw: usize, ph: usize) -> Option<Self> {
         let k = out.get("keypoints")?;
         let points = if let Ok((_, p)) = k.try_extract_tensor::<f32>() {
             p.to_vec()
@@ -651,12 +708,12 @@ impl Features {
         let scores = out.get("scores").and_then(|v| Some(v.try_extract_tensor::<f32>().ok()?.1));
         if points.is_empty()
             || points.len() % 2 != 0
-            || shape.last() != Some(&256)
-            || desc.len() != points.len() / 2 * 256
+            || shape.last() != Some(&(kind.numbers as i64))
+            || desc.len() != points.len() / 2 * kind.numbers
         {
             return None;
         }
-        let (points, desc) = strongest(points, desc, scores);
+        let (points, desc) = strongest(points, desc, kind, scores);
         let normalized = points
             .as_chunks::<2>()
             .0
@@ -684,35 +741,35 @@ impl Features {
     }
 }
 
-/// The best [`POINTS`] points and their descriptors, in their original order.
-fn strongest(points: Vec<f32>, desc: &[f32], scores: Option<&[f32]>) -> (Vec<f32>, Vec<f32>) {
-    let count = points.len() / 2;
-    if count <= POINTS {
+/// The best points and their descriptors, in their original order.
+fn strongest(points: Vec<f32>, desc: &[f32], kind: &Detector, scores: Option<&[f32]>) -> (Vec<f32>, Vec<f32>) {
+    let (count, most, numbers) = (points.len() / 2, kind.points, kind.numbers);
+    if count <= most {
         return (points, desc.to_vec());
     }
     let mut order: Vec<_> = (0..count).collect();
     if let Some(scores) = scores.filter(|scores| scores.len() == count) {
-        order.select_nth_unstable_by(POINTS, |&a, &b| scores[b].total_cmp(&scores[a]));
-        order.truncate(POINTS);
+        order.select_nth_unstable_by(most, |&a, &b| scores[b].total_cmp(&scores[a]));
+        order.truncate(most);
         order.sort_unstable();
     } else {
         // Without scores, thin them out evenly.
-        order = (0..POINTS).map(|k| k * count / POINTS).collect();
+        order = (0..most).map(|k| k * count / most).collect();
     }
     (
         order.iter().flat_map(|&i| &points[2 * i..][..2]).copied().collect(),
-        order.iter().flat_map(|&i| &desc[256 * i..][..256]).copied().collect(),
+        order.iter().flat_map(|&i| &desc[numbers * i..][..numbers]).copied().collect(),
     )
 }
 
-/// One row per point. `pad` adds rows up to [`POINTS`], for devices that need a
+/// One row per point. `pad` adds rows up to that many, for devices that need a
 /// fixed size. They are blank points in a far corner of the frame, where they
 /// hardly affect the others. Blank points in the middle do.
-fn rows(data: &[f32], width: usize, pad: bool) -> ort::Result<Tensor<f32>> {
+fn rows(data: &[f32], width: usize, pad: Option<usize>) -> ort::Result<Tensor<f32>> {
     let mut data = data.to_vec();
-    if pad {
+    if let Some(points) = pad {
         let blank = if width == 2 { 1.0 } else { 0.0 };
-        data.resize(data.len().max(POINTS * width), blank);
+        data.resize(data.len().max(points * width), blank);
     }
     Tensor::from_array(([1, data.len() / width, width], data))
 }
@@ -722,6 +779,7 @@ fn rows(data: &[f32], width: usize, pad: bool) -> ort::Result<Tensor<f32>> {
 const CACHED: usize = 64;
 
 pub(super) struct Matcher {
+    kind: &'static Detector,
     detector: Model,
     glue: Model,
     cache: VecDeque<(usize, Features)>,
@@ -730,26 +788,28 @@ pub(super) struct Matcher {
 impl Matcher {
     /// `frame` has the size of the frames to come, if they are all alike.
     pub(super) fn new(dir: &Path, frame: Option<(usize, usize)>) -> Option<Self> {
-        let [detector, glue] = Self::models(dir, frame);
+        let kind = Detector::installed(dir)?;
+        let [detector, glue] = Self::models(dir, kind, frame);
         Some(Self {
+            kind,
             detector: Model::new(detector.0, detector.1)?,
             glue: Model::new(glue.0, glue.1)?,
             cache: VecDeque::new(),
         })
     }
 
-    fn models(dir: &Path, frame: Option<(usize, usize)>) -> [(PathBuf, Sizes); 2] {
-        let size = frame.map(|(w, h)| vec![("width", w.next_multiple_of(8)), ("height", h.next_multiple_of(8))]);
-        let count = vec![("num_keypoints0", POINTS), ("num_keypoints1", POINTS)];
+    fn models(dir: &Path, kind: &Detector, frame: Option<(usize, usize)>) -> [(PathBuf, Sizes); 2] {
+        let size = frame.map(|(w, h)| vec![("width", w.next_multiple_of(kind.step)), ("height", h.next_multiple_of(kind.step))]);
+        let count = vec![("num_keypoints0", kind.points), ("num_keypoints1", kind.points)];
         [
-            (dir.join("superpoint.onnx"), size.unwrap_or_default()),
-            (dir.join("lightglue_sp.onnx"), count),
+            (dir.join(kind.file), size.unwrap_or_default()),
+            (dir.join(kind.matcher), count),
         ]
     }
 
     /// Time finding points and matching them on one device, in milliseconds,
     /// and count the matches.
-    fn time(dir: &Path, backend: Backend) -> Result<(f64, f64, usize), String> {
+    fn time(dir: &Path, kind: &'static Detector, backend: Backend) -> Result<(f64, f64, usize), String> {
         const SIZE: (usize, usize) = (360, 480);
         const FRAMES: usize = 6;
         // Blocks of random brightness, which slide a little from frame to frame.
@@ -762,11 +822,11 @@ impl Matcher {
             }).collect(),
             scale: 1.0,
         }).collect();
-        let [detector, glue] = Self::models(dir, Some(SIZE)).map(|(path, sizes)| {
+        let [detector, glue] = Self::models(dir, kind, Some(SIZE)).map(|(path, sizes)| {
             open(&path, &sizes, backend).map(|session| Model { session, backend, path, sizes })
         });
         let error = |e: ort::Error| e.to_string();
-        let mut matcher = Self { detector: detector.map_err(error)?, glue: glue.map_err(error)?, cache: VecDeque::new() };
+        let mut matcher = Self { kind, detector: detector.map_err(error)?, glue: glue.map_err(error)?, cache: VecDeque::new() };
         let mut run = |a: usize, b: usize| {
             let started = Instant::now();
             let found = matcher.matches(a, b, &frames[a], &frames[b]).map(|found| found.len());
@@ -802,18 +862,19 @@ impl Matcher {
             let entry = if let Some(pos) = self.cache.iter().position(|v| v.0 == i) {
                 self.cache.remove(pos)?
             } else {
-                (i, Features::extract(&mut self.detector, frame)?)
+                (i, Features::extract(&mut self.detector, self.kind, frame)?)
             };
             self.cache.push_front(entry);
             self.cache.truncate(CACHED);
         }
         let (a, b) = (&self.cache.get(1)?.1, &self.cache.front()?.1);
-        let pad = self.glue.backend.compiles_per_size();
+        let numbers = self.kind.numbers;
+        let pad = self.glue.backend.compiles_per_size().then_some(self.kind.points);
         self.glue.run(|glue| {
             // A match with a blank point has no position, so `read` drops it.
             let out = glue.run(ort::inputs![
                 "kpts0"=>rows(&a.normalized,2,pad)?, "kpts1"=>rows(&b.normalized,2,pad)?,
-                "desc0"=>rows(&a.desc,256,pad)?, "desc1"=>rows(&b.desc,256,pad)?
+                "desc0"=>rows(&a.desc,numbers,pad)?, "desc1"=>rows(&b.desc,numbers,pad)?
             ])?;
             Ok(Self::read(&out, a, b))
         })?
@@ -827,13 +888,14 @@ impl Matcher {
     }
 
     fn read(out: &SessionOutputs, a: &Features, b: &Features) -> Option<Vec<super::Match>> {
-        let (dims, indices) = out.get("matches")?.try_extract_tensor::<i64>().ok()?;
+        let (dims, indices) = out.get("matches").or_else(|| out.get("matches0"))?.try_extract_tensor::<i64>().ok()?;
         let columns = *dims.last()? as usize;
         if !matches!(columns, 2 | 3) {
             return None;
         }
         let scores = out
             .get("mscores")
+            .or_else(|| out.get("mscores0"))
             .or_else(|| out.get("scores"))?
             .try_extract_tensor::<f32>()
             .ok()?
@@ -924,21 +986,22 @@ fn the_npu_needs_both_its_add_on_and_a_compiled_model() {
 
 #[test]
 fn the_strongest_points_are_kept_with_their_descriptors() {
-    let count = POINTS + 100;
+    let kind = &DETECTORS[0];
+    let count = kind.points + 100;
     let points: Vec<_> = (0..count).flat_map(|i| [i as f32, 0.0]).collect();
     let desc: Vec<_> = (0..count).flat_map(|i| [i as f32; 256]).collect();
     // The 100 weakest are spread over the list.
     let scores: Vec<_> = (0..count).map(|i| if i % 6 == 0 && i < 600 { 0.1 } else { 0.5 + i as f32 * 1e-4 }).collect();
-    let (kept, kept_desc) = strongest(points.clone(), &desc, Some(&scores));
-    assert_eq!((kept.len(), kept_desc.len()), (2 * POINTS, 256 * POINTS));
+    let (kept, kept_desc) = strongest(points.clone(), &desc, kind, Some(&scores));
+    assert_eq!((kept.len(), kept_desc.len()), (2 * kind.points, 256 * kind.points));
     for (k, point) in kept.as_chunks::<2>().0.iter().enumerate() {
         assert!(scores[point[0] as usize] > 0.1);
         assert!(kept_desc[256 * k..][..256].iter().all(|&d| d == point[0]));
     }
     assert!(kept.as_chunks::<2>().0.iter().is_sorted_by(|a, b| a[0] < b[0]));
     // Scores are optional, and a short list is left alone.
-    assert_eq!(strongest(points.clone(), &desc, None).0.len(), 2 * POINTS);
-    assert_eq!(strongest(points[..8].to_vec(), &desc[..1024], None).0, points[..8]);
+    assert_eq!(strongest(points.clone(), &desc, kind, None).0.len(), 2 * kind.points);
+    assert_eq!(strongest(points[..8].to_vec(), &desc[..1024], kind, None).0, points[..8]);
 }
 
 #[test]

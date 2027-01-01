@@ -3,6 +3,7 @@
 // console, which is where panics and the engine's diagnostics go.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_setup;
 mod app;
 mod batch;
 mod crop_tool;

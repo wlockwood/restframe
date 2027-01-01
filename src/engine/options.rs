@@ -140,7 +140,7 @@ pub fn chosen_ml_cores() -> Option<usize> {
 /// where builds for several processors share them.
 fn bundled_models(program: &std::path::Path) -> Option<PathBuf> {
     program.ancestors().skip(1).take(2).map(|dir| dir.join("models")).find(|dir| {
-        ["modnet.onnx", "superpoint.onnx"].iter().any(|file| dir.join(file).is_file())
+        ["modnet.onnx", "superpoint.onnx", "disk.onnx"].iter().any(|file| dir.join(file).is_file())
     })
 }
 
@@ -151,6 +151,11 @@ pub fn models_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::current_exe().ok().and_then(|program| bundled_models(&program)) {
         return Some(dir);
     }
+    Some(data_dir()?.join("models"))
+}
+
+/// Where Restframe keeps what it downloads.
+pub(crate) fn data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
     #[cfg(target_os = "macos")]
@@ -159,11 +164,20 @@ pub fn models_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
-    Some(base.join("restframe/models"))
+    Some(base.join("restframe"))
 }
 
 #[cfg(feature = "ml")]
 use crate::solver::ml::runtime_ready;
+
+#[cfg(feature = "ml")]
+fn tracker_installed(dir: &std::path::Path) -> bool {
+    crate::solver::ml::Detector::installed(dir).is_some()
+}
+#[cfg(not(feature = "ml"))]
+fn tracker_installed(_: &std::path::Path) -> bool {
+    false
+}
 #[cfg(not(feature = "ml"))]
 fn runtime_ready() -> bool {
     false
@@ -175,7 +189,7 @@ pub fn ml_available(matte: bool) -> bool {
         if matte {
             dir.join("modnet.onnx").is_file()
         } else {
-            dir.join("superpoint.onnx").is_file() && dir.join("lightglue_sp.onnx").is_file()
+            tracker_installed(&dir)
         }
     });
     installed && runtime_ready()
@@ -195,7 +209,7 @@ pub const SOLVERS: &[Choice<TrackSolver>] = &[
     (
         TrackSolver::SuperPointLightGlueBa,
         "ml-ba",
-        "SuperPoint + LightGlue + BA",
+        "AI matching (LightGlue) + BA",
     ),
 ];
 pub const PROJECTIONS: &[Choice<Projection>] = &[
@@ -276,7 +290,7 @@ fn models_that_came_with_the_program_are_found() {
     std::fs::write(root.join("models/modnet.onnx"), "").unwrap();
     assert_eq!(bundled_models(&program), Some(root.join("models")));
     std::fs::create_dir_all(root.join("arm64/models")).unwrap();
-    std::fs::write(root.join("arm64/models/superpoint.onnx"), "").unwrap();
+    std::fs::write(root.join("arm64/models/disk.onnx"), "").unwrap();
     assert_eq!(bundled_models(&program), Some(root.join("arm64/models")));
     std::fs::remove_dir_all(&root).unwrap();
 }

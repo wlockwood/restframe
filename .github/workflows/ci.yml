@@ -36,6 +36,8 @@ jobs:
         run: cargo test --all-features
       - name: Cargo Build (Release)
         run: cargo build --release
+      - name: Download the AI models and load ONNX Runtime
+        run: cargo run --release --bin restframe-cli -- --ml-download
 
   windows-arm64:
     name: Build & Test (Windows ARM64)
@@ -50,6 +52,8 @@ jobs:
         run: cargo test --target aarch64-pc-windows-msvc --all-features
       - name: Cargo Build Release GUI & CLI (ARM64)
         run: cargo build --release --target aarch64-pc-windows-msvc --features gui --bin restframe-gui --bin restframe-cli
+      - name: Download the AI models and load ONNX Runtime (ARM64)
+        run: target\aarch64-pc-windows-msvc\release\restframe-cli.exe --ml-download
 
   bundle:
     name: Package Bundles (${{ matrix.os }})

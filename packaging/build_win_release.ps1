@@ -5,24 +5,25 @@
 .DESCRIPTION
     Compiles `restframe-gui.exe` and `restframe-cli.exe` for both processors and
     writes `restframe-windows-x64.zip` and `restframe-windows-arm64.zip`. The
-    Visual C++ runtime is linked in, so the other computer does not need it
-    installed. FFmpeg is not included.
+    Visual C++ runtime comes with them, so the other computer does not need it
+    installed. FFmpeg is not included. Restframe downloads its AI models itself.
 
-    With `-ModelsDir` and `-Nupkg` it instead writes one zip with both versions,
-    ONNX Runtime and the ML models, for use on your own computers.
+    With `-ModelsDir` and `-Nupkg` it also writes `restframe-windows-x64-ai.zip`
+    and `restframe-windows-arm64-ai.zip`, which add ONNX Runtime and the AI models,
+    for computers without internet access.
 
     To publish a version, commit everything, run this in a fresh clone, then:
-    gh release create v<version> restframe-windows-x64.zip restframe-windows-arm64.zip
-    The website links to those two names in the latest release.
+    gh release create v<version> (Get-Item restframe-windows-*.zip)
+    The website links to those names in the latest release.
 
 .PARAMETER OutDir
     Where to write the zips and their unpacked folders.
     Defaults to `<repo>\target\windows-release`.
 
 .PARAMETER ModelsDir
-    Folder with superpoint.onnx, lightglue_sp.onnx and modnet.onnx to include.
-    Needs `-Nupkg` too. Do not publish that zip: SuperPoint's license allows
-    only noncommercial research and does not let you pass it on.
+    Folder with the files that `restframe-cli --ml-download` gets. Needs
+    `-Nupkg` too. SuperPoint is never included, because its license does not let you
+    pass it on.
 
 .PARAMETER Nupkg
     NuGet packages with ONNX Runtime for both processors:
@@ -55,21 +56,27 @@ $builds = @(
 )
 $programs = 'restframe-gui', 'restframe-cli'
 
-$models = 'superpoint.onnx', 'lightglue_sp.onnx', 'modnet.onnx'
+# The same files as in src/engine/downloads.rs. windows/AI-models-license.txt describes these exact files.
+$models = [ordered]@{
+    'disk.onnx'           = 'f02f18e254bd52d978981c715a4e7961f15afaa23290379b9b357f6745df12c4'
+    'lightglue_disk.onnx' = '2528772049c4d745102a389cb87ad0326d30bb3f4dbdf6520fee4fa04786e029'
+    'modnet.onnx'         = '07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9'
+}
 if ([bool]$ModelsDir -ne [bool]$Nupkg.Count) { throw 'Give both -ModelsDir and -Nupkg, or neither.' }
 if ($ModelsDir) {
-    foreach ($model in $models) {
-        if (-not (Test-Path (Join-Path $ModelsDir $model))) { throw "Not found: $(Join-Path $ModelsDir $model)" }
+    foreach ($model in $models.Keys) {
+        $path = Join-Path $ModelsDir $model
+        if ((Get-FileHash $path).Hash -ne $models[$model]) { throw "$path is not the file that restframe-cli --ml-download gets." }
     }
     $Nupkg = (Resolve-Path $Nupkg).Path
-    # ONNX Runtime needs the Visual C++ runtime, which a clean computer lacks.
-    $redist = @{}
-    foreach ($build in $builds) {
-        $redist[$build.Folder] = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\$($build.Folder)\Microsoft.VC*.CRT",
-            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\$($build.Folder)\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue |
-            Sort-Object { [version]$_.Parent.Parent.Name } | Select-Object -Last 1
-        if (-not $redist[$build.Folder]) { throw "No Visual C++ redistributable files for $($build.Folder). Add its C++ build tools in the Visual Studio Installer." }
-    }
+}
+# ONNX Runtime needs the Visual C++ runtime, which a clean computer lacks.
+$redist = @{}
+foreach ($build in $builds) {
+    $redist[$build.Folder] = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\$($build.Folder)\Microsoft.VC*.CRT",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\$($build.Folder)\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object { [version]$_.Parent.Parent.Name } | Select-Object -Last 1
+    if (-not $redist[$build.Folder]) { throw "No Visual C++ redistributable files for $($build.Folder). Add its C++ build tools in the Visual Studio Installer." }
 }
 
 $installed = rustup target list --installed
@@ -87,7 +94,7 @@ function Assert-Machine([string]$Path, [int]$Expected) {
 
 $manifest = Join-Path $root 'Cargo.toml'
 $buildDir = Join-Path $OutDir 'build'
-Invoke-PrivateBuild $root -Flags '-C', 'target-feature=+crt-static' {
+Invoke-PrivateBuild $root, $buildDir -Flags '-C', 'target-feature=+crt-static' {
     cargo build --release --manifest-path $manifest --target-dir $buildDir --features gui `
         --bin $programs[0] --bin $programs[1] --target $builds[0].Target --target $builds[1].Target
     if ($LASTEXITCODE -ne 0) {
@@ -101,7 +108,7 @@ function Copy-Programs($Build, [string]$Folder) {
         $exe = Join-Path $Folder "$program.exe"
         Copy-Item (Join-Path $buildDir "$($Build.Target)\release\$program.exe") $exe
         Assert-Machine $exe $Build.Machine
-        Assert-NoPrivatePaths $exe $root
+        Assert-NoPrivatePaths $exe $root, $buildDir
     }
 }
 
@@ -119,62 +126,59 @@ function New-Zip([string]$Stage, [string]$Name) {
 
 $version = (Select-String -Path $manifest -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 
-if (-not $ModelsDir) {
-    foreach ($build in $builds) {
-        $stage = Join-Path $OutDir "Restframe $version ($($build.Folder))"
-        if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-        Copy-Programs $build $stage
-        Copy-Text 'README.txt' $stage
-        Copy-Text 'Install FFmpeg.cmd' $stage
-        $licenses = New-Item -ItemType Directory (Join-Path $stage 'licenses')
-        & (Join-Path $PSScriptRoot 'third_party_licenses.ps1') -OutFile (Join-Path $licenses 'Packages.txt') -Target $build.Target
-        Copy-Item (Join-Path (rustc --print sysroot) 'share\doc\rust\COPYRIGHT-library.html') (Join-Path $licenses 'Rust standard library.html')
-        # No version in the name, so that a link to the latest release keeps working.
-        New-Zip $stage "restframe-windows-$($build.Folder)"
+function Assert-Libraries([string]$Folder, $Build, [string[]]$Names) {
+    foreach ($name in $Names) {
+        if (-not (Test-Path (Join-Path $Folder $name))) { throw "$name for $($Build.Folder) is missing." }
     }
-    return
+    foreach ($library in Get-ChildItem $Folder -Filter *.dll) { Assert-Machine $library.FullName $Build.Machine }
 }
 
-$name = "restframe-$version-windows-ml"
-$stage = Join-Path $OutDir $name
-if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-foreach ($build in $builds) { Copy-Programs $build (Join-Path $stage $build.Folder) }
-Copy-Text 'README-ml.txt' $stage 'README.txt'
-foreach ($launcher in 'Restframe.cmd', 'Restframe (AI on CPU).cmd', 'Check AI devices.cmd') { Copy-Text $launcher $stage }
+# Everything both downloads have. Returns the folder.
+function New-Stage($Build, [string]$Readme, [string]$Note = '') {
+    $stage = Join-Path $OutDir "Restframe $version ($($Build.Folder)$Note)"
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    Copy-Programs $Build $stage
+    $arch = $Build.Folder
+    Copy-Item (Join-Path $redist[$arch] '*') $stage -Include 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll'
+    # Only x64 code uses this one. The copy in the arm64 folder is for x64 as well.
+    if ($arch -eq 'x64') { Copy-Item (Join-Path $redist.x64 'vcruntime140_1.dll') $stage }
+    Assert-Libraries $stage $Build 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll'
+    Copy-Text $Readme $stage 'README.txt'
+    foreach ($script in 'Install FFmpeg.cmd', 'Restframe (AI on CPU).cmd', 'Check AI devices.cmd') { Copy-Text $script $stage }
+    $licenses = New-Item -ItemType Directory (Join-Path $stage 'licenses')
+    & (Join-Path $PSScriptRoot 'third_party_licenses.ps1') -OutFile (Join-Path $licenses 'Packages.txt') -Target $Build.Target
+    Copy-Item (Join-Path (rustc --print sysroot) 'share\doc\rust\COPYRIGHT-library.html') (Join-Path $licenses 'Rust standard library.html')
+    $stage
+}
 
-$folder = Join-Path $stage 'models'
-New-Item -ItemType Directory $folder | Out-Null
-foreach ($model in $models) { Copy-Item (Join-Path $ModelsDir $model) $folder }
+# No version in the names, so that links to the latest release keep working.
+foreach ($build in $builds) { New-Zip (New-Stage $build 'README.txt') "restframe-windows-$($build.Folder)" }
+if (-not $ModelsDir) { return }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-$licenses = Join-Path $stage 'licenses'
-foreach ($package in $Nupkg) {
-    $notices = Join-Path $licenses ([IO.Path]::GetFileNameWithoutExtension($package))
-    New-Item -ItemType Directory -Force $notices | Out-Null
-    $archive = [IO.Compression.ZipFile]::OpenRead($package)
-    try {
-        foreach ($entry in $archive.Entries) {
-            $to = switch -Regex ($entry.FullName) {
-                '^(runtimes/win-(x64|arm64)/native|bin/(x64|arm64)-win)/(onnxruntime|onnxruntime_providers_shared|DirectML)\.dll$' {
-                    Join-Path $stage "$($Matches[2])$($Matches[3])"
-                }
-                '^(LICENSE|ThirdPartyNotices)[^/]*$' { $notices }
-            }
-            if ($to) { [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $to $entry.Name), $true) }
-        }
-    } finally {
-        $archive.Dispose()
-    }
-}
 foreach ($build in $builds) {
-    $folder = Join-Path $stage $build.Folder
-    Copy-Item (Join-Path $redist[$build.Folder] '*') $folder -Include 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll'
-    # Only x64 code uses this one. The copy in the arm64 folder is for x64 as well.
-    if ($build.Folder -eq 'x64') { Copy-Item (Join-Path $redist.x64 'vcruntime140_1.dll') $folder }
-    foreach ($library in 'onnxruntime.dll', 'DirectML.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll') {
-        if (-not (Test-Path (Join-Path $folder $library))) { throw "$library for $($build.Folder) is in none of the packages." }
-    }
-    foreach ($library in Get-ChildItem $folder -Filter *.dll) { Assert-Machine $library.FullName $build.Machine }
-}
+    $arch = $build.Folder
+    $stage = New-Stage $build 'README-ai.txt' ', with AI'
+    $licenses = Join-Path $stage 'licenses'
+    Copy-Text 'AI-models-license.txt' $licenses 'AI models.txt'
+    $folder = New-Item -ItemType Directory (Join-Path $stage 'models')
+    foreach ($model in $models.Keys) { Copy-Item (Join-Path $ModelsDir $model) $folder }
 
-New-Zip $stage $name
+    foreach ($package in $Nupkg) {
+        $notices = New-Item -ItemType Directory (Join-Path $licenses ([IO.Path]::GetFileNameWithoutExtension($package)))
+        $archive = [IO.Compression.ZipFile]::OpenRead($package)
+        try {
+            foreach ($entry in $archive.Entries) {
+                $to = switch -Regex ($entry.FullName) {
+                    "^(runtimes/win-$arch/native|bin/$arch-win)/(onnxruntime|onnxruntime_providers_shared|DirectML)\.dll$" { $stage }
+                    '^(LICENSE|ThirdPartyNotices)[^/]*$' { $notices }
+                }
+                if ($to) { [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $to $entry.Name), $true) }
+            }
+        } finally {
+            $archive.Dispose()
+        }
+    }
+    Assert-Libraries $stage $build 'onnxruntime.dll', 'DirectML.dll'
+    New-Zip $stage "restframe-windows-$arch-ai"
+}

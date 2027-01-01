@@ -59,7 +59,7 @@
         <li><a href="#requirements">FFmpeg</a></li>
         <li><a href="#app">Build from source</a></li>
         <li><a href="#cli">Command line</a></li>
-        <li><a href="#ml">AI models and GPU (optional)</a></li>
+        <li><a href="#ml">AI models and GPU</a></li>
         <li><a href="#openfx">DaVinci Resolve plugin</a></li>
         <li><a href="#lightroom">Lightroom Classic plugin</a></li>
       </ul>
@@ -78,13 +78,13 @@
         <li>Double-click <strong>restframe-gui</strong>.</li>
       </ol>
       <p>Restframe is not signed, so Windows may show a "Windows protected your PC" message. Choose <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
-      <p class="note">If the window does not open on a Snapdragon computer, install the "OpenCL, OpenGL and Vulkan Compatibility Pack" from the Microsoft Store and try again. The download leaves out the <a href="#ml">optional AI models</a> and the plugins. <span data-repo hidden><a data-path="/releases">See every release</a>.</span></p>
+      <p class="note">If the window does not open on a Snapdragon computer, install the "OpenCL, OpenGL and Vulkan Compatibility Pack" from the Microsoft Store and try again. The downloads leave out the plugins. <span data-repo hidden><a data-path="/releases">See every release</a>.</span></p>
     </section>
 
     <section id="first-run" aria-labelledby="first-title">
       <h2 id="first-title">A first run</h2>
       <ol>
-        <li>The app starts with a built-in demo clip.</li>
+        <li>The app starts with a built-in demo clip. The first time, it also downloads its <a href="#ml">AI models</a>, about 90 MB. You can use it meanwhile.</li>
         <li>Choose <strong>Open video…</strong> or drop a video on the window.</li>
         <li>Preview the result, then choose <strong>Export Panogif Animation / Video...</strong> (Ctrl+E).</li>
       </ol>
@@ -137,21 +137,17 @@
     </section>
 
     <section id="ml" aria-labelledby="ml-title">
-      <h2 id="ml-title">AI models and GPU (optional)</h2>
-      <p>Restframe works without these. It then tracks with KLT and builds the background without a people mask. Adding them enables SuperPoint + LightGlue tracking and MODNet people masking. These are separate downloads, and each model has its own license to check.</p>
-      <ol>
-        <li>Get <a href="https://github.com/microsoft/onnxruntime/releases">ONNX Runtime</a> (1.22 or newer). With the Windows download, put <code>onnxruntime.dll</code> for your processor beside <code>restframe-gui.exe</code>. Otherwise, set <code>ORT_DYLIB_PATH</code> to its shared library. In PowerShell, for the current window:
-          <pre tabindex="0"><code>$env:ORT_DYLIB_PATH = "C:\path\to\onnxruntime.dll"</code></pre>
-        </li>
-        <li>Download the three models, about 75 MB. This needs <a href="https://www.python.org/downloads/">Python</a> 3.8 or newer. The script also makes the small change that the LightGlue model needs:
-          <pre tabindex="0"><code>python -m pip install onnx
-python tools/get_models.py</code></pre>
-          On macOS and Linux, the command may be <code>python3</code>. <span data-repo hidden>If you do not have the source code, save <a data-path="/blob/main/tools/get_models.py">get_models.py</a> and give Python the path to that file.</span>
-        </li>
-      </ol>
-      <p>The script saves <a href="https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0">SuperPoint and LightGlue</a> and <a href="https://huggingface.co/Xenova/modnet">MODNet</a> where Restframe looks for them: <code>%LOCALAPPDATA%\restframe\models</code> on Windows, <code>~/Library/Application Support/restframe/models</code> on macOS, and <code>~/.local/share/restframe/models</code> on Linux. To use another folder, set <code>RESTFRAME_MODELS_DIR</code> before you run the script and Restframe.</p>
+      <h2 id="ml-title">AI models and GPU</h2>
+      <p>Restframe uses AI models to follow the camera and to keep people out of the background. They cope better with fast or difficult camera movement. They run on your computer, and your videos are never uploaded.</p>
+      <p>You do not have to install them. When something is missing, the app downloads it as it starts, and the command-line program does so before its first export. That happens once, and is about 90 MB. Until then, or without an internet connection, Restframe uses its built-in tracking.</p>
+      <ul>
+        <li><strong>What it gets:</strong> <a href="https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0">DISK and LightGlue</a>, <a href="https://huggingface.co/Xenova/modnet">MODNet</a>, and <a href="https://github.com/microsoft/onnxruntime">ONNX Runtime</a>, which runs them. On Windows, also Microsoft's DirectML, for graphics cards. Each comes straight from the project that publishes it, and is checked before it is used.</li>
+        <li><strong>To turn this off:</strong> choose <strong>Settings</strong> in the app, or pass <code>--no-download</code> on the command line.</li>
+        <li><strong>To get them ahead of time:</strong> run <code>restframe-cli --ml-download</code>.</li>
+        <li><strong>SuperPoint:</strong> a quicker alternative to DISK that is a little better in the dark. Its license allows only noncommercial research, so Restframe gets it only if you ask for it in Settings.</li>
+      </ul>
       <h3>Using a GPU or NPU</h3>
-      <p>By default Restframe tries NVIDIA CUDA, then a Qualcomm NPU or GPU, then DirectML, and otherwise uses the CPU. Each needs its own runtime files. Set <code>RESTFRAME_ML_DEVICE=cpu</code> to force the CPU. The exact files are listed in <code>README.md</code> in the source folder, under "CUDA (NVIDIA GPUs)" and "Windows on ARM64 (NPU and GPU)". <span data-repo hidden><a data-path="#readme">Open the README</a>.</span></p>
+      <p>By default Restframe tries NVIDIA CUDA, then a Qualcomm NPU or GPU, then DirectML, and otherwise uses the CPU. On Windows, the files it downloads work with most graphics cards. CUDA and Qualcomm NPUs need other files. Set <code>RESTFRAME_ML_DEVICE=cpu</code> to force the CPU. Those files are listed in <code>README.md</code> in the source folder, under "CUDA (NVIDIA GPUs)" and "Windows on ARM64 (NPU and GPU)". <span data-repo hidden><a data-path="#readme">Open the README</a>.</span></p>
       <p>For a sense of scale, the README reports that a 150-frame 720×1280 export with <code>--track-solver ml-ba --canvas-mode ml</code> took about 5.5 s with CUDA on an RTX 4070 Ti (ONNX Runtime 1.32.0), and 15.5 s on a Ryzen 9 9950X CPU. Your times will differ.</p>
     </section>
 

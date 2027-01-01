@@ -81,7 +81,9 @@ def render(cli, work, job):
         old.unlink()
     form = [] if "--format" in options else ["--format", "png"]
     # The AI models know photos, not drawings, so only the picture about them uses them.
-    env = {k: v for k, v in os.environ.items() if name == "trk-ml" or k != "RESTFRAME_MODELS_DIR"}
+    env = dict(os.environ, RESTFRAME_NO_DOWNLOAD="1")
+    if name != "trk-ml":
+        env["RESTFRAME_MODELS_DIR"] = str(work / "no-models")
     done = subprocess.run([cli, "--dir", work / "clips" / clip, "--output-dir", out, "--output-name", "f", *form, *options],
                           env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode:

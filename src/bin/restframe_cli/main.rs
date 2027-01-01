@@ -4,7 +4,7 @@
 //! batch rendering, and headless command-line workflows.
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use std::time::Duration;
 use crossbeam_channel::RecvTimeoutError;
 
 use restframe::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
+use restframe::engine::downloads::{self, Download};
 use restframe::engine::timeline::Timeline;
 use restframe::engine::export::{
     save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat, ExportProgress,
@@ -129,10 +130,10 @@ fn print_help() {
     println!("    --mode <MODE>            Processing mode (default: panogif)");
     println!("                             Choices: panogif, panorama (static consensus panorama)");
     println!("    --track-solver <NAME>    affine-lk, klt-ba, dis-ba, sift-ba, ml-ba");
-    println!("                             Default: ml-ba if the models and ONNX Runtime are installed, or else klt-ba");
+    println!("                             Default: ml-ba if the AI models can run here, or else klt-ba");
     println!("    --projection <MODE>      auto (default), planar, cylindrical");
     println!("    --canvas-mode <MODE>     first-writer, medoid, motion-masked, ml");
-    println!("                             Default: ml if MODNet and ONNX Runtime are installed, or else medoid.");
+    println!("                             Default: ml if the AI models can run here, or else medoid.");
     println!("                             With affine-lk the default is always first-writer");
     println!("    --full-canvas            Show the whole panorama from the first frame instead of revealing it");
     println!("    --trim-for-loop          Cut to the frames that loop with the least visible jump.");
@@ -147,6 +148,15 @@ fn print_help() {
     println!("    --no-lens-correction     Never correct lens distortion. By default it is corrected in shots");
     println!("                             that show it clearly. Needs a BA solver");
     println!("    --ml-models-dir <DIR>    Directory containing optional ONNX models");
+    #[cfg(feature = "ml")]
+    println!("    --ml-download            Get the AI models and ONNX Runtime now, and exit. Exports also do this");
+    #[cfg(feature = "ml")]
+    println!("                             when they are missing");
+    #[cfg(feature = "ml")]
+    println!("    --ml-download-superpoint Get SuperPoint to use instead of DISK, and exit. Its license allows only");
+    #[cfg(feature = "ml")]
+    println!("                             noncommercial research");
+    println!("    --no-download            Never download anything. Setting RESTFRAME_NO_DOWNLOAD=1 does the same");
     #[cfg(feature = "ml")]
     println!("    --ml-check               Time the ML models on each device here, and exit");
     println!("    --motion-mode <MODE>     Motion alignment mode (default: hybrid). Others select affine-lk");
@@ -190,6 +200,10 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
     let mut solver_given = false;
     let mut canvas_given = false;
+    // Tests read options too.
+    let mut may_download = downloads::allowed() && !cfg!(test);
+    #[cfg_attr(not(feature = "ml"), allow(unused_mut))]
+    let (mut only_get_models, mut superpoint) = (false, false);
     let mut i = 0;
 
     while i < raw_args.len() {
@@ -314,6 +328,12 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                 restframe::solver::ml::check();
                 std::process::exit(0);
             }
+            #[cfg(feature = "ml")]
+            "--ml-download" | "--ml-download-superpoint" => {
+                only_get_models = true;
+                superpoint |= arg == "--ml-download-superpoint";
+            }
+            "--no-download" => may_download = false,
             "--polish-to-canvas" => args.pano.polish = true,
             "--mesh" => args.pano.mesh = true,
             "--no-lens-correction" => args.pano.lens = false,
@@ -443,12 +463,24 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
         // Set once at CLI startup before any worker threads are launched.
         std::env::set_var("RESTFRAME_MODELS_DIR", dir);
     }
+    if only_get_models {
+        get_models(superpoint, None)?;
+        println!("The AI models are installed.");
+        std::process::exit(0);
+    }
+    if args.mode == CliMode::PanoGif && may_download && source_exists(&args) {
+        let tracking = if solver_given { args.pano.solver == TrackSolver::SuperPointLightGlueBa } else { !asks_for_affine(&args) };
+        let masking = if canvas_given { args.pano.canvas == CanvasMode::Ml } else { tracking || solver_given && args.pano.solver != TrackSolver::AffineLk };
+        if tracking || masking {
+            if let Err(reason) = get_models(false, args.cancel_file.as_deref()) {
+                eprintln!("{reason}. Continuing without the AI models that are missing.");
+            }
+        }
+    }
     if args.mode == CliMode::PanoGif && !(solver_given && canvas_given) {
         let recommended = PanoOptions::recommended();
         if !solver_given {
-            // Only Affine LK has these options, so asking for one asks for it.
-            let affine = args.motion_mode != MotionMode::Hybrid || args.track_model != TrackModel::Auto;
-            args.pano.solver = if affine { TrackSolver::AffineLk } else { recommended.solver };
+            args.pano.solver = if asks_for_affine(&args) { TrackSolver::AffineLk } else { recommended.solver };
         }
         // Affine LK with the first view is the original planar result.
         if !canvas_given && args.pano.solver != TrackSolver::AffineLk {
@@ -456,7 +488,7 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
         }
     }
     if args.pano.solver == TrackSolver::SuperPointLightGlueBa && !ml_available(false) {
-        eprintln!("ML tracking requires a build with ML, ONNX Runtime and the SuperPoint/LightGlue models. Using KLT.");
+        eprintln!("ML tracking requires a build with ML, ONNX Runtime, and DISK or SuperPoint with its LightGlue model. Using KLT.");
         args.pano.solver = TrackSolver::KltRotationBa;
     }
     if args.pano.canvas == CanvasMode::Ml && !ml_available(true) {
@@ -469,6 +501,47 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
         return Err("Cylindrical projection, mesh correction and track overlays require a BA solver. Try --track-solver klt-ba.".into());
     }
     Ok(args)
+}
+
+/// Only Affine LK has these options, so asking for one asks for it.
+fn asks_for_affine(args: &CliArgs) -> bool {
+    args.motion_mode != MotionMode::Hybrid || args.track_model != TrackModel::Auto
+}
+
+/// Whether there is something to work on. A typing mistake should not start a
+/// large download.
+fn source_exists(args: &CliArgs) -> bool {
+    let single = [&args.manifest_path, &args.input_dir, &args.video_path, &args.batch_dir];
+    let mut given = single.into_iter().flatten().chain(&args.input_files).chain(&args.batch_videos);
+    given.any(|path| path.exists())
+}
+
+/// Get the AI models and ONNX Runtime, if any are missing. Messages go to
+/// stderr, because a host reads stdout.
+fn get_models(superpoint: bool, cancel_file: Option<&Path>) -> Result<(), String> {
+    let Some(download) = Download::start(superpoint) else { return Ok(()) };
+    let live = io::stderr().is_terminal();
+    let (_, total) = download.progress();
+    let megabytes = total.div_ceil(1_000_000);
+    eprintln!("Getting the AI models, {megabytes} MB. This happens once.");
+    let mut shown = 0;
+    while download.result().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if cancel_file.is_some_and(Path::exists) {
+            download.cancel();
+        }
+        let percent = download.progress().0 * 100 / total;
+        if live && percent != shown {
+            eprint!("\r{percent:3}%");
+        } else if !live && percent / 25 != shown / 25 {
+            eprintln!("{percent}%");
+        }
+        shown = percent;
+    }
+    if live {
+        eprintln!();
+    }
+    download.result().cloned().unwrap_or(Ok(()))
 }
 
 fn is_batch(args: &CliArgs) -> bool {

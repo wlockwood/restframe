@@ -145,8 +145,9 @@ if ($Nupkg.Count -gt 0) {
 Write-Host ""
 Write-Host "Windows ARM64 bundle staged at: $OutDir" -ForegroundColor Green
 Write-Host "Next steps on a Windows ARM64 machine:"
+Write-Host "Restframe downloads DirectML, ONNX Runtime and the AI models by itself. To use others:"
 Write-Host "  1. Place Windows ARM64 ONNX Runtime DLLs in $OutDir (or set ORT_DYLIB_PATH):"
 Write-Host "     - Qualcomm Snapdragon NPU/GPU (QNN): onnxruntime.dll, QnnHtp.dll, QnnGpu.dll, QnnSystem.dll, QnnHtpPrepare.dll, QnnHtpV*"
 Write-Host "     - DirectML (DX12 GPU): onnxruntime.dll + DirectML.dll"
-Write-Host "  2. Put superpoint.onnx, lightglue_sp.onnx, and modnet.onnx in %LOCALAPPDATA%\restframe\models (or pass --ml-models-dir / RESTFRAME_MODELS_DIR)."
+Write-Host "  2. Put your own disk.onnx, lightglue_disk.onnx, and modnet.onnx in %LOCALAPPDATA%\restframe\models (or pass --ml-models-dir / RESTFRAME_MODELS_DIR)."
 Write-Host "  3. Optional: set RESTFRAME_ML_DEVICE to auto, npu, gpu, qnn, qnn-gpu, directml, directml-npu, or cpu."
