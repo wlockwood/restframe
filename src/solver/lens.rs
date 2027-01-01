@@ -649,7 +649,7 @@ mod tests {
         }).collect();
 
         let progress = Progress::default();
-        progress.viewer().look();
+        *progress.viewer().record.lock().unwrap() = Some(Vec::new());
         let mut done = 0.0;
         for (turn, (graph, lens)) in [(&mut graph, None), (&mut straight, Some(lens))].into_iter().enumerate() {
             let mut solve = Solve::new(&progress, &frames, lens, (turn, 2));
