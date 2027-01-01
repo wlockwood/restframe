@@ -7,22 +7,25 @@ local LrView = import 'LrView'
 local LrDialogs = import 'LrDialogs'
 local LrFileUtils = import 'LrFileUtils'
 local LrPathUtils = import 'LrPathUtils'
-local LrTasks = import 'LrTasks'
-local LrProgressScope = import 'LrProgressScope'
 
 local RestframeInit = require 'RestframeInit'
+local RestframeRun = require 'RestframeRun'
 
 local exportServiceProvider = {}
 
-exportServiceProvider.exportPresetProperties = {
-    restframe_mode = "panogif",
-    restframe_format = "gif",
-    restframe_motion_mode = "hybrid",
-    restframe_exposure_equalize = true,
-    restframe_show_live = true,
-    restframe_bg_mode = "black",
-    restframe_fps = 24.0,
+exportServiceProvider.exportPresetFields = {
+    { key = 'restframe_mode', default = "panogif" },
+    { key = 'restframe_format', default = "gif" },
+    { key = 'restframe_motion_mode', default = "hybrid" },
+    { key = 'restframe_exposure_equalize', default = true },
+    { key = 'restframe_show_live', default = true },
+    { key = 'restframe_bg_mode', default = "black" },
+    { key = 'restframe_fps', default = 24 },
 }
+
+function exportServiceProvider.startDialog(propertyTable)
+    RestframeRun.followMode(propertyTable, 'restframe_')
+end
 
 function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
     return {
@@ -55,13 +58,7 @@ function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
                     },
                     f:popup_menu {
                         value = LrView.bind 'restframe_format',
-                        items = {
-                            { title = "Animated GIF (.gif)", value = "gif" },
-                            { title = "MP4 Video (.mp4)", value = "mp4" },
-                            { title = "QuickTime ProRes (.mov)", value = "mov-prores" },
-                            { title = "TIFF Master (.tif)", value = "tiff" },
-                            { title = "PNG Image (.png)", value = "png" },
-                        },
+                        items = LrView.bind 'restframe_format_items',
                         fill_horizontal = 1,
                     },
                 },
@@ -74,11 +71,7 @@ function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
                     },
                     f:popup_menu {
                         value = LrView.bind 'restframe_motion_mode',
-                        items = {
-                            { title = "Hybrid LK + Trajectory (Recommended)", value = "hybrid" },
-                            { title = "Affine Lucas-Kanade", value = "affine" },
-                            { title = "Translation Only", value = "translation" },
-                        },
+                        items = RestframeRun.MOTION_MODES,
                         fill_horizontal = 1,
                     },
                 },
@@ -103,75 +96,43 @@ function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
     }
 end
 
-function exportServiceProvider.processRenderedPhotos(functionContext, exportSession)
-    local exportSettings = exportSession.propertyTable
-    local progress = exportSession.customProgressScope
+function exportServiceProvider.processRenderedPhotos(functionContext, exportContext)
+    local options = exportContext.propertyTable
+    local progress = exportContext:configureProgress { title = "Restframe PanoGIF Export" }
 
-    local renderedFiles = {}
-    for _, rendition in exportSession:renditions() do
-        local success, pathOrMsg = rendition:waitForRender()
+    local files = {}
+    local skipped = 0
+    for _, rendition in exportContext:renditions { stopIfCanceled = true } do
+        local success, path = rendition:waitForRender()
         if success then
-            table.insert(renderedFiles, pathOrMsg)
+            files[#files + 1] = path
+        else
+            skipped = skipped + 1
         end
     end
-
-    if #renderedFiles == 0 then
+    if #files == 0 or progress:isCanceled() then
         return
     end
 
-    local cliPath = RestframeInit.findExecutable()
-    if not cliPath then
-        LrDialogs.message("Restframe Export Error", "restframe-cli executable not found.", "critical")
-        return
+    local settings = {}
+    for _, field in ipairs(exportServiceProvider.exportPresetFields) do
+        settings[field.key:gsub("^restframe_", "")] = options[field.key]
     end
-
     local tempDir = RestframeInit.getTempDir("export")
-    local manifestPath = LrPathUtils.child(tempDir, "manifest.txt")
-    local manifestFile = io.open(manifestPath, "w")
-    if manifestFile then
-        for _, p in ipairs(renderedFiles) do
-            manifestFile:write(p .. "\n")
-        end
-        manifestFile:close()
+    functionContext:addCleanupHandler(function()
+        LrFileUtils.delete(tempDir)
+    end)
+
+    local baseName = LrPathUtils.removeExtension(LrPathUtils.leafName(files[1])) .. "_restframe"
+    local outputPath = RestframeRun.unusedPath(LrPathUtils.parent(files[1]), baseName, settings.format)
+    progress:setCaption("Processing with Restframe...")
+    local input = RestframeRun.manifest(tempDir, files)
+    local done, reason = RestframeRun.execute(input, outputPath, settings, tempDir, progress)
+    if not done and reason then
+        LrDialogs.message("Restframe Export Error", reason, "critical")
+    elseif done and skipped > 0 then
+        LrDialogs.message("Restframe Export", RestframeRun.skippedNote(skipped), "warning")
     end
-
-    local firstFile = renderedFiles[1]
-    local outputDir = LrPathUtils.parent(firstFile)
-    local baseName = LrPathUtils.removeExtension(LrPathUtils.leafName(firstFile))
-    local ext = exportSettings.restframe_format or "gif"
-    if ext == "mov-prores" then ext = "mov" end
-    if ext == "tiff" then ext = "tif" end
-
-    local outPath = LrPathUtils.child(outputDir, string.format("%s_restframe.%s", baseName, ext))
-
-    local cmd = string.format(
-        '"%s" --manifest "%s" --output-file "%s" --format %s --mode %s --motion-mode %s --bg-mode %s --fps %.2f',
-        cliPath,
-        manifestPath,
-        outPath,
-        exportSettings.restframe_format or "gif",
-        exportSettings.restframe_mode or "panogif",
-        exportSettings.restframe_motion_mode or "hybrid",
-        exportSettings.restframe_bg_mode or "black",
-        exportSettings.restframe_fps or 24.0
-    )
-
-    if exportSettings.restframe_exposure_equalize then
-        cmd = cmd .. " --exposure-equalize"
-    else
-        cmd = cmd .. " --no-exposure-equalize"
-    end
-
-    if exportSettings.restframe_show_live then
-        cmd = cmd .. " --show-live"
-    else
-        cmd = cmd .. " --no-show-live"
-    end
-
-    progress:setCaption("Assembling PanoGIF with Restframe...")
-    LrTasks.execute(cmd)
-
-    LrFileUtils.delete(tempDir)
 end
 
 return exportServiceProvider

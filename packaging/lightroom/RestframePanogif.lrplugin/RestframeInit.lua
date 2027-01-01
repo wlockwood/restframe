@@ -31,17 +31,16 @@ function RestframeInit.findExecutable()
             end
         end
 
-        -- 2. Check parent dev folders (if running directly from source tree)
-        local devParent = LrPathUtils.parent(LrPathUtils.parent(pluginRoot))
-        if devParent then
-            local devCandidates = {
-                LrPathUtils.child(LrPathUtils.child(LrPathUtils.child(devParent, "target"), "release"), exeName),
-                LrPathUtils.child(LrPathUtils.child(LrPathUtils.child(devParent, "target"), "debug"), exeName),
-            }
-            for _, path in ipairs(devCandidates) do
-                if LrFileUtils.exists(path) == 'file' then
-                    return path
-                end
+        -- 2. Check the build folder, if this is packaging/lightroom/ in the source tree
+        local folder = pluginRoot
+        for _ = 1, 3 do
+            folder = folder and LrPathUtils.parent(folder)
+        end
+        for _, build in ipairs { "release", "debug" } do
+            local path = folder
+                and LrPathUtils.child(LrPathUtils.child(LrPathUtils.child(folder, "target"), build), exeName)
+            if path and LrFileUtils.exists(path) == 'file' then
+                return path
             end
         end
     end

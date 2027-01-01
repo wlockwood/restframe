@@ -5,7 +5,8 @@ RestframeDialog.lua — Native Lightroom Parameter Modal Dialog
 
 local LrView = import 'LrView'
 local LrDialogs = import 'LrDialogs'
-local LrBinding = import 'LrBinding'
+
+local RestframeRun = require 'RestframeRun'
 
 local RestframeDialog = {}
 
@@ -15,6 +16,16 @@ local RestframeDialog = {}
 -- @return "ok" if user clicked Create/Render, "cancel" otherwise
 function RestframeDialog.show(propertyTable, isVideo)
     local f = LrView.osFactory()
+
+    local rates = {
+        { title = "24 fps (Cinematic)", value = 24 },
+        { title = "30 fps (Standard)", value = 30 },
+        { title = "60 fps (Smooth)", value = 60 },
+        { title = "12 fps (Timelapse / Compact GIF)", value = 12 },
+    }
+    if isVideo then
+        table.insert(rates, 1, { title = "Same as the video", value = 0 })
+    end
 
     local contents = f:column {
         bind_to_object = propertyTable,
@@ -61,15 +72,7 @@ function RestframeDialog.show(propertyTable, isVideo)
                 },
                 f:popup_menu {
                     value = LrView.bind 'format',
-                    items = {
-                        { title = "Animated GIF (.gif)", value = "gif" },
-                        { title = "MP4 Video (H.264 / AAC Audio)", value = "mp4" },
-                        { title = "MP4 Video (H.265 / HEVC)", value = "mp4-h265" },
-                        { title = "QuickTime MOV (ProRes 422 HQ)", value = "mov-prores" },
-                        { title = "TIFF Master (.tif)", value = "tiff" },
-                        { title = "PNG Image (.png)", value = "png" },
-                        { title = "JPEG Image (.jpg)", value = "jpeg" },
-                    },
+                    items = LrView.bind 'format_items',
                     fill_horizontal = 1,
                 },
             },
@@ -82,12 +85,7 @@ function RestframeDialog.show(propertyTable, isVideo)
                 },
                 f:popup_menu {
                     value = LrView.bind 'fps',
-                    items = {
-                        { title = "24.0 fps (Cinematic)", value = 24.0 },
-                        { title = "30.0 fps (Standard)", value = 30.0 },
-                        { title = "60.0 fps (Smooth)", value = 60.0 },
-                        { title = "12.0 fps (Timelapse / Compact GIF)", value = 12.0 },
-                    },
+                    items = rates,
                     fill_horizontal = 1,
                 },
             },
@@ -107,11 +105,7 @@ function RestframeDialog.show(propertyTable, isVideo)
                 },
                 f:popup_menu {
                     value = LrView.bind 'motion_mode',
-                    items = {
-                        { title = "Hybrid LK + Trajectory (Recommended)", value = "hybrid" },
-                        { title = "Affine Lucas-Kanade", value = "affine" },
-                        { title = "Translation Only", value = "translation" },
-                    },
+                    items = RestframeRun.MOTION_MODES,
                     fill_horizontal = 1,
                 },
             },
@@ -167,7 +161,7 @@ function RestframeDialog.show(propertyTable, isVideo)
             f:row {
                 f:spacer { width = LrView.share 'label_width' },
                 f:checkbox {
-                    title = "Stack generated output with original selection",
+                    title = "Stack generated output with the first selected photo",
                     value = LrView.bind 'stack_with_originals',
                 },
             },

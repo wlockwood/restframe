@@ -15,7 +15,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot = Split-Path -Parent $ScriptDir
 
 Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host "  Restframe — Adobe Lightroom Classic Plugin Builder        " -ForegroundColor Cyan
+Write-Host "  Restframe - Adobe Lightroom Classic Plugin Builder        " -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
 $ProfileArg = if ($DebugBuild) { "" } else { "--release" }
@@ -29,6 +29,7 @@ try {
     } else {
         cargo build --release --bin restframe-cli --features cli
     }
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
 }
