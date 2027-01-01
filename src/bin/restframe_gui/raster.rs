@@ -49,7 +49,13 @@ impl Raster {
                             ((to - from).x * (p - from).y - (to - from).y * (p - from).x) / area
                         };
                         let weights = [side(b.pos, c.pos), side(c.pos, a.pos), side(a.pos, b.pos)];
-                        if weights.iter().any(|w| *w < 0.0) || !shape.clip_rect.contains(p) {
+                        // A pixel on the edge between two triangles belongs to one.
+                        let owns = |from: egui::Pos2, to: egui::Pos2| {
+                            let along = (to - from) * area.signum();
+                            along.y > 0.0 || along.y == 0.0 && along.x > 0.0
+                        };
+                        let owned = [owns(b.pos, c.pos), owns(c.pos, a.pos), owns(a.pos, b.pos)];
+                        if weights.iter().zip(owned).any(|(w, owned)| *w < 0.0 || *w == 0.0 && !owned) || !shape.clip_rect.contains(p) {
                             continue;
                         }
                         let mix = |get: &dyn Fn(&egui::epaint::Vertex) -> f32| {

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Shape, Stroke};
 use restframe::panogif::LoopTrim;
 use restframe::progress::{Progress, ProgressSnapshot, Stage};
-use restframe::viewer::{overlay, Color, Grey, Mark, Painting, Picture, Scene, Solving};
+use restframe::viewer::{overlay, Color, Grey, Mark, Matched, Movement, Painting, Picture, Scene, Solving};
 
 use crate::app::theme;
 use crate::tips::WithTip;
@@ -27,6 +27,14 @@ const LATER: Color32 = Color32::from_rgb(70, 150, 255);
 const ROOM_FOR_PATH: f32 = 560.0;
 /// How much the close-up of a pair magnifies. The caption says so.
 pub const CLOSE_UP: f32 = 3.0;
+/// Two matched frames are first shown beside each other for this long, in
+/// seconds, and then move together. `viewer::MATCHED` leaves time to look at
+/// the result.
+const COMPARE: f32 = 1.0;
+const JOIN: f32 = 0.7;
+/// Once the work has moved on, the comparison is cut to this, and the result
+/// stays for this long.
+const BRIEFLY: f32 = 0.5;
 const WHOLE: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 
 /// Whether to show the work, and how large.
@@ -58,9 +66,31 @@ impl LiveView {
 
 struct Shown {
     picture: Arc<Picture>,
-    texture: Option<egui::TextureHandle>,
+    /// Two for frames that are matched, and at most one for the rest.
+    textures: Vec<egui::TextureHandle>,
     since: Instant,
     change: Change,
+    /// Seconds of the comparison of two frames that were left out.
+    skipped: f32,
+}
+
+impl Shown {
+    /// How far along the picture is, in seconds.
+    fn age(&self) -> f32 {
+        self.since.elapsed().as_secs_f32() + self.skipped
+    }
+
+    /// Whether this is a pair of frames that is still moving together. If so,
+    /// it does not take longer than needed from here.
+    fn is_landing(&mut self) -> bool {
+        if !matches!(self.picture.scene, Scene::Matched(_)) {
+            return false;
+        }
+        if self.skipped == 0.0 {
+            self.skipped = (COMPARE - self.age().max(BRIEFLY)).max(0.0);
+        }
+        self.age() < COMPARE + JOIN + BRIEFLY
+    }
 }
 
 /// How a picture takes over from the last one.
@@ -101,25 +131,25 @@ fn change(from: &Scene, to: &Scene) -> Change {
     }
 }
 
-fn load(ctx: &egui::Context, scene: &Scene) -> Option<egui::TextureHandle> {
+fn load(ctx: &egui::Context, scene: &Scene) -> Vec<egui::TextureHandle> {
     let grey = |image: &Grey| egui::ColorImage::from_gray([image.width, image.height], &image.luma);
     let color = |image: &Color| {
         egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba)
     };
-    let image = match scene {
-        Scene::Frame { image, .. } | Scene::Tracked { image, .. } => grey(image),
+    let images = match scene {
+        Scene::Matched(matched) => matched.pair.levelled().iter().map(grey).collect(),
+        Scene::Frame { image, .. } | Scene::Tracked { image, .. } => vec![grey(image)],
         Scene::Aligned(pair) | Scene::Looped { ends: pair, .. } => {
-            color(&overlay(pair, (0.5, 0.5), 1.0, (pair.later.width, pair.later.height)))
+            vec![color(&overlay(pair, (0.5, 0.5), 1.0, (pair.later.width, pair.later.height)))]
         }
-        Scene::Solving(solving) => {
-            let close = solving.pair.as_ref()?;
+        Scene::Solving(solving) => solving.pair.iter().map(|close| {
             let size = (close.pair.later.width, close.pair.later.height);
             color(&overlay(&close.pair, close.center, CLOSE_UP, size))
-        }
-        Scene::Canvas { image, .. } => color(image),
-        Scene::Finished { image, .. } => color(image),
+        }).collect(),
+        Scene::Canvas { image, .. } => vec![color(image)],
+        Scene::Finished { image, .. } => vec![color(image)],
     };
-    Some(ctx.load_texture("job_view", image, egui::TextureOptions::LINEAR))
+    images.into_iter().map(|image| ctx.load_texture("job_view", image, egui::TextureOptions::LINEAR)).collect()
 }
 
 impl JobView {
@@ -132,9 +162,11 @@ impl JobView {
         let latest = job.viewer().look();
         ctx.request_repaint_after(Duration::from_millis(50));
         let Some(picture) = latest else { return false };
-        if let Some(shown) = &self.shown {
+        if let Some(shown) = &mut self.shown {
             // The work carries on meanwhile.
-            if shown.since.elapsed() < stays(&shown.picture.scene) {
+            if shown.since.elapsed() < stays(&shown.picture.scene)
+                || picture.stage != shown.picture.stage && shown.is_landing()
+            {
                 return true;
             }
         }
@@ -142,11 +174,11 @@ impl JobView {
         if self.shown.as_ref().is_some_and(|shown| shown.picture.serial == picture.serial) {
             return true;
         }
-        let texture = load(ctx, &picture.scene);
+        let textures = load(ctx, &picture.scene);
         let last = self.shown.take();
         let change = last.as_ref().map_or(Change::Cut, |last| change(&last.picture.scene, &picture.scene));
-        self.before = last.and_then(|last| last.texture);
-        self.shown = Some(Shown { picture, texture, since: Instant::now(), change });
+        self.before = last.and_then(|last| last.textures.into_iter().next());
+        self.shown = Some(Shown { picture, textures, since: Instant::now(), change, skipped: 0.0 });
         true
     }
 
@@ -174,7 +206,8 @@ impl JobView {
         let (Some(shown), Some(job)) = (&self.shown, &self.job) else { return };
         let Some(run) = job.snapshot() else { return };
         let picture = &shown.picture;
-        let words = describe(picture, &run);
+        let age = shown.age();
+        let words = describe(picture, &run, age);
 
         let text_height = 36.0;
         let (body, text) = rect.split_top_bottom_at_y(rect.bottom() - text_height);
@@ -204,6 +237,16 @@ impl JobView {
             Scene::Aligned(pair) => {
                 self.image(ui, &painter, body, Color32::WHITE);
                 show_position(&painter, strip, picture.clip, &[(pair.frames.0, EARLIER), (pair.frames.1, LATER)]);
+            }
+            Scene::Matched(matched) => {
+                if let [earlier, later] = &shown.textures[..] {
+                    show_match(&painter, body, matched, [earlier.id(), later.id()], age);
+                }
+                if age < COMPARE + JOIN + FADE.as_secs_f32() {
+                    ui.ctx().request_repaint();
+                }
+                let (a, b) = matched.pair.frames;
+                show_position(&painter, strip, picture.clip, &[(a, EARLIER), (b, LATER)]);
             }
             Scene::Looped { ends, .. } => {
                 self.image(ui, &painter, body, Color32::WHITE);
@@ -248,7 +291,7 @@ impl JobView {
 
     /// Draw the picture as large as fits, and return where it went.
     fn image(&self, ui: &egui::Ui, painter: &egui::Painter, room: Rect, tint: Color32) -> Rect {
-        let Some((shown, texture)) = self.shown.as_ref().and_then(|s| Some((s, s.texture.as_ref()?))) else {
+        let Some((shown, texture)) = self.shown.as_ref().and_then(|s| Some((s, s.textures.first()?))) else {
             return room;
         };
         let size = texture.size_vec2();
@@ -284,8 +327,9 @@ impl JobView {
     }
 }
 
-/// What is happening, and how to read the picture.
-fn describe(picture: &Picture, run: &ProgressSnapshot) -> (String, String) {
+/// What is happening, and how to read the picture, which was up for `age`
+/// seconds.
+fn describe(picture: &Picture, run: &ProgressSnapshot, age: f32) -> (String, String) {
     let active = run.phases.iter().find(|phase| phase.active);
     let total = active.map_or(0, |phase| phase.total);
     let of = |n: usize, total: usize| if total > 0 { format!("{n} of {total}") } else { n.to_string() };
@@ -297,6 +341,19 @@ fn describe(picture: &Picture, run: &ProgressSnapshot) -> (String, String) {
             format!("Best loop: frames {first} to {last}, {verdict}"),
             "Orange is the start, blue is the end, gray is a match.".into(),
         );
+    }
+    if let Scene::Matched(matched) = &picture.scene {
+        let (a, b) = matched.pair.frames;
+        let checked = active.filter(|phase| phase.stage == picture.stage)
+            .map_or_else(String::new, |phase| format!(" · checked {}", of(phase.done, total)));
+        if age < COMPARE {
+            let (agree, all) = matched.agree;
+            return (
+                format!("Comparing frames {a} and {b}{checked}"),
+                format!("{agree} of {all} matched details agree on one movement."),
+            );
+        }
+        return (format!("Frames {a} and {b} line up{checked}"), tell(matched.pair.movement()));
     }
     let output = |stage| matches!(stage, Stage::Rendering | Stage::Writing | Stage::Compressing);
     // The next phase may not have a picture yet, or never have one.
@@ -334,13 +391,7 @@ fn describe(picture: &Picture, run: &ProgressSnapshot) -> (String, String) {
         }
         Scene::Aligned(pair) => {
             let (a, b) = pair.frames;
-            let title = if stage == Stage::Revisits {
-                let checked = active.map_or(0, |phase| phase.done);
-                format!("Frames {a} and {b} line up · checked {}", of(checked, total))
-            } else {
-                format!("Lining up frames {a} and {b}")
-            };
-            (title, "Orange is earlier, blue is later, gray is a match.".into())
+            (format!("Lining up frames {a} and {b}"), "Orange is earlier, blue is later, gray is a match.".into())
         }
         Scene::Solving(solving) => {
             let what = if solving.lens { "Adjusting again without lens distortion" } else { "Adjusting the whole path" };
@@ -368,7 +419,7 @@ fn describe(picture: &Picture, run: &ProgressSnapshot) -> (String, String) {
             ),
             Painting::Done => ("The finished background".into(), String::new()),
         },
-        Scene::Looped { .. } => unreachable!("described above"),
+        Scene::Looped { .. } | Scene::Matched(_) => unreachable!("described above"),
         Scene::Finished { .. } if stage == Stage::Looping && active.is_some_and(|phase| phase.done >= phase.total) => (
             "Choosing the best start and end".into(),
             "Every start is compared with every end.".into(),
@@ -379,6 +430,29 @@ fn describe(picture: &Picture, run: &ProgressSnapshot) -> (String, String) {
         ),
         Scene::Finished { frame, .. } => (format!("Drawing frame {frame}"), String::new()),
     }
+}
+
+/// A movement of the view in words.
+fn tell(movement: Movement) -> String {
+    let mut parts = Vec::new();
+    for (share, forth, back) in [(movement.right, "right", "left"), (movement.down, "down", "up")] {
+        let percent = (share.abs() * 100.0).round();
+        if percent >= 1.0 {
+            parts.push(format!("{percent}% {}", if share > 0.0 { forth } else { back }));
+        }
+    }
+    if movement.turn.abs() >= 0.5 {
+        parts.push(format!("turned {:.0}°", movement.turn.abs().max(1.0)));
+    }
+    if movement.closer >= 1.05 {
+        parts.push(format!("{:.1}× closer", movement.closer));
+    } else if movement.closer <= 1.0 / 1.05 {
+        parts.push(format!("{:.1}× wider", movement.closer.recip()));
+    }
+    if parts.is_empty() {
+        return "The camera shows the same view in both.".into();
+    }
+    format!("Camera movement: {}", parts.join(", "))
 }
 
 /// For a phase without a picture of its own.
@@ -429,15 +503,127 @@ fn show_marks(painter: &egui::Painter, at: Rect, marks: &[Mark]) {
                 Stroke::new(1.5_f32, tint.gamma_multiply(left * 0.8)),
             );
         }
-        let head = within(at, head);
-        if mark.used {
-            painter.circle(head, 2.6, tint, Stroke::new(0.8_f32, Color32::from_black_alpha(160)));
-        } else {
-            for arm in [vec2(3.2, 3.2), vec2(3.2, -3.2)] {
-                painter.line_segment([head - arm, head + arm], Stroke::new(1.6_f32, tint));
-            }
+        show_mark(painter, within(at, head), mark.used, tint);
+    }
+}
+
+fn show_mark(painter: &egui::Painter, at: Pos2, used: bool, tint: Color32) {
+    if used {
+        let edge = Color32::from_black_alpha((160.0 * tint.a() as f32 / 255.0) as u8);
+        painter.circle(at, 2.6, tint, Stroke::new(0.8_f32, edge));
+    } else {
+        for arm in [vec2(3.2, 3.2), vec2(3.2, -3.2)] {
+            painter.line_segment([at - arm, at + arm], Stroke::new(1.6_f32, tint));
         }
     }
+}
+
+/// Two frames beside each other, and then the earlier one where the warp puts it
+/// on the later one. Both are drawn whole. The details that were matched are
+/// joined by lines, which shrink to nothing if the warp is right.
+fn show_match(painter: &egui::Painter, room: Rect, matched: &Matched, textures: [egui::TextureId; 2], age: f32) {
+    let pair = &matched.pair;
+    let room = room.shrink(2.0);
+    let size = vec2(pair.later.width as f32, pair.later.height as f32);
+    if !room.is_positive() || size.min_elem() < 1.0 {
+        return;
+    }
+    let fit = |size: egui::Vec2| (room.width() / size.x).min(room.height() / size.y);
+
+    // Beside each other, or one above the other if that makes them larger.
+    const SPACE: f32 = 1.06;
+    let (beside, above) = (vec2(size.x * (1.0 + SPACE), size.y), vec2(size.x, size.y * (1.0 + SPACE)));
+    let (scale, step) = if fit(beside) >= fit(above) {
+        (fit(beside), vec2(size.x * SPACE, 0.0))
+    } else {
+        (fit(above), vec2(0.0, size.y * SPACE))
+    };
+    let apart = [-0.5, 0.5].map(|side| Rect::from_center_size(room.center() + step * side * scale, size * scale));
+
+    // Around both, unless the earlier one is far larger.
+    let mut bounds = WHOLE;
+    for corner in CORNERS {
+        if let Some((x, y)) = pair.place(corner) {
+            bounds.extend_with(pos2(x.clamp(-1.6, 2.6), y.clamp(-1.6, 2.6)));
+        }
+    }
+    let scale = size * fit(bounds.size() * size);
+    let together = |(x, y): (f32, f32)| room.center() + (pos2(x, y) - bounds.center()) * scale;
+
+    let t = ((age - COMPARE) / JOIN).clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    let earlier = |p| Some(within(apart[0], p).lerp(together(pair.place(p)?), t));
+    let later = |p| Some(within(apart[1], p).lerp(together(p), t));
+
+    // Added to each other, the two tints give gray where the frames agree. They
+    // start out gray, and have to be there by the time the frames overlap.
+    let tint = |full: [f32; 3]| {
+        let [r, g, b] = full.map(|v| (230.0 + (v - 230.0) * (t * 3.0).min(1.0)).round() as u8);
+        Color32::from_rgba_premultiplied(r, g, b, 0)
+    };
+    let backs = [sheet(textures[0], Color32::BLACK, earlier), sheet(textures[1], Color32::BLACK, later)];
+    let fronts = [
+        sheet(textures[0], tint([255.0, 128.0, 0.0]), earlier),
+        sheet(textures[1], tint([0.0, 127.0, 255.0]), later),
+    ];
+    for mesh in backs.into_iter().chain(fronts) {
+        painter.add(mesh);
+    }
+    for (corners, color) in [(CORNERS.map(earlier), EARLIER), (CORNERS.map(later), LATER)] {
+        if let [Some(a), Some(b), Some(c), Some(d)] = corners {
+            painter.add(Shape::closed_line(vec![a, b, c, d], Stroke::new(1.5_f32, color)));
+        }
+    }
+
+    let appear = (age / 0.3).clamp(0.0, 1.0);
+    let leave = 1.0 - ((age - COMPARE - JOIN) / FADE.as_secs_f32()).clamp(0.0, 1.0);
+    for join in &matched.joins {
+        // Lines that do not fit would only be in the way while the frames move.
+        let strength = appear * if join.used { leave } else { 1.0 - t };
+        let (Some(a), Some(b)) = (earlier(join.earlier), later(join.later)) else { continue };
+        if strength <= 0.0 {
+            continue;
+        }
+        let tint = if join.used { theme::OK } else { theme::DANGER };
+        painter.line_segment([a, b], Stroke::new(1.0_f32, tint.gamma_multiply(strength * 0.55)));
+        for end in [a, b] {
+            show_mark(painter, end, join.used, tint.gamma_multiply(strength));
+        }
+    }
+
+    // From the middle of the earlier view to the middle of the later one.
+    if let Some((a, b)) = earlier((0.5, 0.5)).zip(later((0.5, 0.5))).filter(|(a, b)| leave < 1.0 && a.distance(*b) > 14.0) {
+        for (width, color) in [(5.0_f32, Color32::from_black_alpha(170)), (2.0, Color32::WHITE)] {
+            painter.arrow(a, b - a, Stroke::new(width, color.gamma_multiply(1.0 - leave)));
+        }
+    }
+}
+
+const CORNERS: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+
+/// A picture bent to where `place` puts each part of it.
+fn sheet(texture: egui::TextureId, tint: Color32, place: impl Fn((f32, f32)) -> Option<Pos2>) -> egui::Mesh {
+    /// Triangles do not follow perspective, so there have to be many.
+    const PARTS: u32 = 16;
+    let mut mesh = egui::Mesh::with_texture(texture);
+    let at = |i: u32| (i % (PARTS + 1), i / (PARTS + 1));
+    let spots: Vec<_> = (0..(PARTS + 1).pow(2)).map(|i| {
+        let (x, y) = at(i);
+        let uv = (x as f32 / PARTS as f32, y as f32 / PARTS as f32);
+        let pos = place(uv);
+        mesh.vertices.push(egui::epaint::Vertex { pos: pos.unwrap_or_default(), uv: uv.into(), color: tint });
+        pos
+    }).collect();
+    for i in 0..spots.len() as u32 {
+        let (x, y) = at(i);
+        let corners = [i, i + 1, i + PARTS + 1, i + PARTS + 2];
+        if x < PARTS && y < PARTS && corners.iter().all(|&i| spots[i as usize].is_some()) {
+            let [a, b, c, d] = corners;
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(c, b, d);
+        }
+    }
+    mesh
 }
 
 /// Where in the clip some frames are.
@@ -529,11 +715,105 @@ fn runs(route: &[Option<(f32, f32)>]) -> Vec<Vec<(f32, f32)>> {
 /// Whether some text on screen is the first line of a caption.
 #[cfg(test)]
 pub fn is_caption(text: &str) -> bool {
-    const STARTS: [&str; 19] = [
+    const STARTS: [&str; 20] = [
         "Unpacking", "Reading frame", "Reading small", "Starting the tracker", "Following the camera", "Frames ",
-        "Checking which", "Lining up", "Adjusting", "Adding frame", "Refining", "The finished background",
+        "Checking which", "Comparing frames", "Lining up", "Adjusting", "Adding frame", "Refining", "The finished background",
         "Drawing", "Writing the result", "Finishing the file", "Looking for a loop", "Finding the best loop", "Choosing the best", "Best loop",
     ];
     STARTS.iter().any(|start| text.starts_with(start))
         || text == "Laying out the panorama" || text == "Getting ready to adjust the path"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use restframe::math::{v2, Mat3};
+    use restframe::viewer::{Join, Pair};
+
+    fn view(shift: f64) -> Arc<Grey> {
+        let (width, height) = (160, 90);
+        let luma = (0..width * height).map(|i| {
+            let (x, y) = ((i % width) as f64 + shift, (i / width) as f64);
+            (120.0 + 60.0 * (x * 0.21).sin() + 50.0 * (y * 0.17 + x * 0.05).cos()) as u8
+        }).collect();
+        Arc::new(Grey { width, height, luma })
+    }
+
+    /// Set RESTFRAME_VIEW_DIR to save the pictures.
+    #[test]
+    fn matched_frames_start_apart_and_cancel_to_gray() {
+        // The camera went a quarter of the frame to the right.
+        let warp = Mat3::translation(-0.25, 0.0);
+        let joins = (0..12).map(|i| {
+            let p = v2(0.3 + 0.2 * f64::from(i % 4), 0.2 + 0.3 * f64::from(i / 4));
+            let q = warp.transform_point(p);
+            Join { earlier: (p.x as f32, p.y as f32), later: (q.x as f32, q.y as f32), used: true }
+        }).collect();
+        let pair = Pair { earlier: view(0.0), later: view(40.0), frames: (3, 90), warp };
+        assert_eq!(tell(pair.movement()), "Camera movement: 25% right");
+        let matched = Matched { pair, joins, agree: (12, 12) };
+        let (width, height) = (400, 200);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
+        let ctx = egui::Context::default();
+        let mut raster = crate::raster::Raster::default();
+        let textures = load(&ctx, &Scene::Matched(Box::new(matched.clone())));
+        let mut draw = |age: f32| {
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let output = ctx.run(input, |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                show_match(&painter, screen, &matched, [textures[0].id(), textures[1].id()], age);
+            });
+            raster.update(&output.textures_delta);
+            let image = raster.draw(&ctx.tessellate(output.shapes, 1.0), (width, height));
+            if let Some(folder) = std::env::var_os("RESTFRAME_VIEW_DIR") {
+                image.save(std::path::Path::new(&folder).join(format!("match_{:04}ms.png", (age * 1e3) as u32))).unwrap();
+            }
+            image
+        };
+        // How much more red than blue there is around a place.
+        let tint = |image: &image::RgbaImage, x: u32, y: u32| {
+            let around = (x - 12..x + 12).flat_map(|x| (y - 12..y + 12).map(move |y| (x, y)));
+            around.map(|(x, y)| image.get_pixel(x, y).0).map(|p| i32::from(p[0]) - i32::from(p[2])).sum::<i32>() / 576
+        };
+        let apart = draw(0.0);
+        assert!([(100, 70), (300, 120)].iter().all(|&(x, y)| tint(&apart, x, y).abs() < 4), "plain at first");
+        draw(0.5);
+        draw(COMPARE + JOIN * 0.5);
+        // Both frames together are 1.25 wide and 284 by 160 each.
+        let done = draw(COMPARE + JOIN + 0.5);
+        assert!(tint(&done, 50, 100) > 30, "only the earlier frame is here");
+        assert!(tint(&done, 350, 100) < -30, "only the later frame is here");
+        for (x, y) in [(130, 60), (200, 150), (270, 60)] {
+            assert!(tint(&done, x, y).abs() < 8, "{x} {y}: {:?}", done.get_pixel(x, y));
+        }
+    }
+
+    #[test]
+    fn a_match_lands_even_if_the_work_has_moved_on() {
+        let (ctx, job) = (egui::Context::default(), Arc::new(Progress::default()));
+        let mut view = JobView::default();
+        view.follow(&ctx, &job);
+        let still = view_pair();
+        job.viewer().insist(Stage::Revisits, Duration::ZERO, || Some(still));
+        view.follow(&ctx, &job);
+        job.viewer().insist(Stage::Optimizing, Duration::ZERO, || {
+            Some(Scene::Frame { image: (*self::view(0.0)).clone(), frame: 0 })
+        });
+        let started = Instant::now();
+        let shows_match = |view: &JobView| matches!(view.shown.as_ref().unwrap().picture.scene, Scene::Matched(_));
+        while shows_match(&view) {
+            view.follow(&ctx, &job);
+            let age = view.shown.as_ref().unwrap().age();
+            assert!(!shows_match(&view) || age < COMPARE + JOIN + BRIEFLY + 0.5, "{age}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let took = started.elapsed().as_secs_f32();
+        assert!((JOIN + BRIEFLY * 1.5..JOIN + BRIEFLY * 2.0 + 0.5).contains(&took), "{took}");
+    }
+
+    fn view_pair() -> Scene {
+        let pair = Pair { earlier: view(0.0), later: view(0.0), frames: (0, 40), warp: Mat3::IDENTITY };
+        assert_eq!(tell(pair.movement()), "The camera shows the same view in both.");
+        Scene::Matched(Box::new(Matched { pair, joins: Vec::new(), agree: (20, 24) }))
+    }
 }

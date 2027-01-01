@@ -20,7 +20,7 @@ use rayon::prelude::*;
 use crate::progress::{Progress, Stage};
 use crate::engine::pipeline::TrackFrame;
 use crate::math::Mat3;
-use crate::viewer::{COMPARISON, FOOTAGE};
+use crate::viewer::FOOTAGE;
 
 use ba::State;
 use geometry::{between, normalize, project, transpose};
@@ -706,21 +706,13 @@ fn schedule(
         }
     }
     // Once a pair of frames has matched, matches are all there is to see.
-    let mut found = false;
-    let show = |graph: &Graph, a: usize, b: usize, first: bool| {
-        let make = || watch::aligned(graph, frames, a, b);
-        if first {
-            progress.viewer().insist(Stage::Revisits, COMPARISON, make);
-        } else {
-            progress.viewer().offer(Stage::Revisits, COMPARISON, make);
-        }
-    };
+    let mut finds = watch::Finds::new(progress, frames);
     let search = |index| progress.viewer().offer(Stage::Revisits, FOOTAGE, || watch::frame(frames, index));
     if solver == TrackSolver::DisKeyframeBa {
         let total = frames.len().div_ceil(5);
         for (done, a) in (0..frames.len()).step_by(5).enumerate() {
             progress.set(Stage::Revisits, done, total);
-            if !found {
+            if finds.none() {
                 search(a);
             }
             let mut reached = None;
@@ -735,10 +727,10 @@ fn schedule(
                 }
             }
             if let Some(b) = reached {
-                show(graph, a, b, !found);
-                found = true;
+                finds.add(graph, a, b);
             }
         }
+        finds.finish(graph);
         return;
     }
 
@@ -753,7 +745,7 @@ fn schedule(
             return;
         }
         progress.set(Stage::Revisits, key_index, keys.len());
-        if !found {
+        if finds.none() {
             search(b);
         }
         // The frame furthest back that this one was newly matched with.
@@ -810,10 +802,10 @@ fn schedule(
             }
         }
         if let Some(a) = furthest {
-            show(graph, a, b, !found);
-            found = true;
+            finds.add(graph, a, b);
         }
     }
+    finds.finish(graph);
 }
 
 #[derive(Clone, Copy)]

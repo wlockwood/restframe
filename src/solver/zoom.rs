@@ -6,7 +6,7 @@
 
 use crate::engine::pipeline::TrackFrame;
 use crate::progress::{Progress, Stage};
-use crate::viewer::COMPARISON;
+use crate::viewer::MATCHED;
 
 use super::{watch, Graph, Matcher, Method, Parts};
 
@@ -98,7 +98,7 @@ pub(super) fn bridge_gaps(
         }
         if let Some((_, a, b, zoom, points)) = best {
             if graph.add_at(a, b, points, 0.25, zoom) {
-                progress.viewer().offer(Stage::Revisits, COMPARISON, || watch::aligned(graph, frames, a, b));
+                progress.viewer().offer(Stage::Revisits, MATCHED, || watch::matched(graph, frames, a, b));
             }
         }
     }

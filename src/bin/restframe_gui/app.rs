@@ -4522,7 +4522,8 @@ mod tests {
     }
 
     /// Draw the window over and over while it works, and return what was said
-    /// about the work. Set RESTFRAME_VIEW_DIR to save each new picture.
+    /// about the work. Set RESTFRAME_VIEW_DIR to save each new picture, and
+    /// RESTFRAME_VIEW_ALL to save all that is drawn.
     fn watch_work(app: &mut RestframeGuiApp, ctx: &egui::Context, raster: &mut crate::raster::Raster, name: &str, busy: impl Fn(&RestframeGuiApp) -> bool) -> Vec<String> {
         let folder = std::env::var_os("RESTFRAME_VIEW_DIR").map(PathBuf::from);
         let mut captions: Vec<String> = Vec::new();
@@ -4534,7 +4535,7 @@ mod tests {
             };
             let output = ctx.run(input, |ctx| app.update_editor(ctx, |_| None));
             raster.update(&output.textures_delta);
-            let mut fresh = false;
+            let mut fresh = std::env::var_os("RESTFRAME_VIEW_ALL").is_some();
             for clipped in &output.shapes {
                 if let egui::Shape::Text(text) = &clipped.shape {
                     let text = &text.galley.job.text;

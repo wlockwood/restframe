@@ -123,7 +123,7 @@ While Restframe prepares a preview, exports or runs a batch, it shows what it is
 |---|---|
 | Decode, Read tracking frames | The frame being read. |
 | Track camera | The frame with the points being followed. Green dots are used, and rose crosses are ignored. Affine LK shows two neighboring frames laid over each other instead. |
-| Match revisits | Two frames of the same place laid over each other. Orange is the earlier frame, blue is the later one, and gray is where they match. |
+| Match revisits | Two frames of the same place beside each other, with lines between the details they share. The earlier frame then moves to where it belongs on the later one. Orange is the earlier frame, blue is the later one, and gray is where they match. An arrow and the caption say how the camera moved between them. |
 | Optimize camera path | The same overlay at full detail as each step lines the frames up. In a wide enough view, a map also shows the path before (dashed) and now (solid). |
 | Build panorama | Each frame landing on the canvas, then the background being refined. |
 | Find loop | Each frame as it will look, then the start of the chosen loop laid over its end. The timeline marks the part that is kept. |

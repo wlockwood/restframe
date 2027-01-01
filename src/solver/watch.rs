@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::ba::State;
 use super::geometry::{apply, project, ray, safe_quad};
@@ -9,7 +10,7 @@ use super::{Coordinates, Graph, Lens, Link, Match};
 use crate::engine::pipeline::TrackFrame;
 use crate::math::{v2, Mat3, Vec2};
 use crate::progress::{Progress, Stage};
-use crate::viewer::{CloseUp, Grey, Mark, Pair, Route, Scene, Solving, COMPARISON, STEADY};
+use crate::viewer::{CloseUp, Grey, Join, Mark, Matched, Pair, Route, Scene, Solving, COMPARISON, MATCHED, STEADY};
 
 type Frames = [Option<Arc<TrackFrame>>];
 
@@ -23,6 +24,16 @@ const WINDOW: f32 = 1.0 / 3.0;
 /// to be wrong than to be put right by the solve.
 const MAX_GAP: f64 = 0.1;
 const OUTLINES: usize = 12;
+/// Lines between matched frames: at most one in each of these parts.
+const JOIN_GRID: (f32, f32) = (6.0, 5.0);
+const MAX_IGNORED: usize = 6;
+/// Frames further apart than this only match if the camera comes back, or
+/// hardly moves.
+const FAR: usize = 30;
+/// The first match that is shown has to be this [`telling`], which takes a move
+/// by about a tenth of the frame, unless none turns up for this long.
+const TELLING: f64 = 0.07;
+const PATIENCE: Duration = Duration::from_millis(900);
 
 /// Solver coordinates to fractions of the frame.
 fn unit(coords: Coordinates) -> Mat3 {
@@ -75,16 +86,99 @@ pub(super) fn tracked(graph: &Graph, frames: &Frames, index: usize) -> Option<Sc
     Some(Scene::Tracked { image: Grey::of_track(frames[index].as_ref()?), frame: index, marks })
 }
 
-/// Two frames that were found to match, laid over each other.
-pub(super) fn aligned(graph: &Graph, frames: &Frames, a: usize, b: usize) -> Option<Scene> {
+/// Two frames that were found to match, and the details that show it.
+pub(super) fn matched(graph: &Graph, frames: &Frames, a: usize, b: usize) -> Option<Scene> {
     let link = &graph.links[*graph.accepted.get(&(a, b))?];
     let unit = unit(graph.coords);
-    Some(Scene::Aligned(Pair {
-        earlier: Arc::new(Grey::of_track(frames[a].as_ref()?)),
-        later: Arc::new(Grey::of_track(frames[b].as_ref()?)),
-        frames: (a, b),
-        warp: unit * link.h.as_ref()?.matrix * unit.inverse(),
-    }))
+    let support = link.support(false);
+    let used: HashSet<usize> = support.iter().copied().collect();
+    let mut taken = HashSet::new();
+    let mut ignored = 0;
+    let joins = link.points.iter().enumerate().filter_map(|(i, p)| {
+        let join = Join {
+            earlier: place(graph.coords, p.0, p.1),
+            later: place(graph.coords, p.2, p.3),
+            used: used.contains(&i),
+        };
+        // One of each kind for each part of the frame, or it is all lines.
+        let cell = |(x, y): (f32, f32)| ((x * JOIN_GRID.0) as i32, (y * JOIN_GRID.1) as i32);
+        if !join.used && ignored == MAX_IGNORED || !taken.insert((join.used, cell(join.later))) {
+            return None;
+        }
+        ignored += usize::from(!join.used);
+        Some(join)
+    }).collect();
+    Some(Scene::Matched(Box::new(Matched {
+        pair: Pair {
+            earlier: Arc::new(Grey::of_track(frames[a].as_ref()?)),
+            later: Arc::new(Grey::of_track(frames[b].as_ref()?)),
+            frames: (a, b),
+            warp: unit * link.h.as_ref()?.matrix * unit.inverse(),
+        },
+        joins,
+        agree: (support.len(), link.points.len()),
+    })))
+}
+
+/// Shows the most telling of the matches that were found since the last picture.
+pub(super) struct Finds<'a> {
+    progress: &'a Progress,
+    frames: &'a Frames,
+    /// Whether the frames are far apart, how much there is to see, and which.
+    best: Option<((bool, f64), (usize, usize))>,
+    shown: bool,
+    since: Instant,
+}
+
+impl<'a> Finds<'a> {
+    pub fn new(progress: &'a Progress, frames: &'a Frames) -> Self {
+        Self { progress, frames, best: None, shown: false, since: Instant::now() }
+    }
+
+    /// Whether there is nothing to see yet.
+    pub fn none(&self) -> bool {
+        !self.shown
+    }
+
+    pub fn add(&mut self, graph: &Graph, a: usize, b: usize) {
+        let telling = (b - a > FAR, telling(graph, a, b));
+        if self.best.is_none_or(|(most, _)| telling > most) {
+            self.best = Some((telling, (a, b)));
+        }
+        if self.shown {
+            let (best, frames) = (&mut self.best, self.frames);
+            self.progress.viewer().offer(Stage::Revisits, MATCHED, || {
+                let (_, (a, b)) = best.take()?;
+                matched(graph, frames, a, b)
+            });
+        } else if telling.1 >= TELLING || self.since.elapsed() > PATIENCE {
+            self.show_first(graph);
+        }
+    }
+
+    fn show_first(&mut self, graph: &Graph) {
+        self.progress.viewer().insist(Stage::Revisits, MATCHED, || {
+            let (_, (a, b)) = self.best.take()?;
+            self.shown = true;
+            matched(graph, self.frames, a, b)
+        });
+    }
+
+    /// A quick search may be over before there was a reason to show anything.
+    pub fn finish(mut self, graph: &Graph) {
+        if !self.shown {
+            self.show_first(graph);
+        }
+    }
+}
+
+/// How well a match shows what matching is for: the view moved by a good part
+/// of the frame, the frames still overlap, and most details agree.
+fn telling(graph: &Graph, a: usize, b: usize) -> f64 {
+    let Some(link) = graph.accepted.get(&(a, b)).map(|&at| &graph.links[at]) else { return 0.0 };
+    let moved = link.h.as_ref().and_then(|fit| project(fit.matrix, 0.0, 0.0))
+        .map_or(0.0, |p| (p.x / graph.coords.extent.0).hypot(p.y / graph.coords.extent.1).min(1.0));
+    moved * (1.0 - moved) * link.support(false).len() as f64 / link.points.len().max(1) as f64
 }
 
 /// The pair of frames that stands for the whole solve.

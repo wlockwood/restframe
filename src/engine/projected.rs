@@ -916,7 +916,16 @@ mod tests {
                     assert!(marks.iter().filter(|m| m.used).count() * 10 > marks.len() * 8);
                     assert!(marks.iter().all(|m| m.trail.iter().all(|p| (0.0..=1.0).contains(&p.0) && (0.0..=1.0).contains(&p.1))));
                 }
-                Scene::Aligned(pair) => assert_lined_up(pair),
+                Scene::Matched(matched) => {
+                    assert_lined_up(&matched.pair);
+                    assert!(matched.agree.0 >= 8 && matched.agree.0 <= matched.agree.1, "{:?}", matched.agree);
+                    let used: Vec<_> = matched.joins.iter().filter(|join| join.used).collect();
+                    assert!((4..=40).contains(&used.len()), "{} lines", used.len());
+                    for join in used {
+                        let (x, y) = matched.pair.place(join.earlier).unwrap();
+                        assert!((x - join.later.0).hypot(y - join.later.1) < 0.02, "{join:?} ends at {x} {y}");
+                    }
+                }
                 Scene::Solving(solving) => solved = Some(solving),
                 Scene::Canvas { state: Painting::Landed { outline, .. }, .. } => {
                     assert!(outline.iter().all(|p| (-0.02..1.02).contains(&p.0) && (-0.02..1.02).contains(&p.1)), "{outline:?}");

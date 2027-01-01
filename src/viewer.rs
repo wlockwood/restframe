@@ -20,6 +20,8 @@ pub const FOOTAGE: Duration = Duration::from_millis(250);
 pub const STEADY: Duration = Duration::from_millis(125);
 /// For comparisons, which take a moment to read.
 pub const COMPARISON: Duration = Duration::from_millis(500);
+/// For two matched frames, which are first compared and then moved together.
+pub const MATCHED: Duration = Duration::from_millis(2600);
 
 /// How long an [announcement](Viewer::announce) waits to be seen. Older ones
 /// would turn up out of nowhere.
@@ -64,6 +66,87 @@ pub struct Pair {
     /// Position in the earlier frame to position in the later one, both as
     /// fractions of the frame.
     pub warp: Mat3,
+}
+
+/// How the view changed between two frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Movement {
+    /// How far the middle of the view moved, in widths and heights of the
+    /// earlier frame.
+    pub right: f64,
+    pub down: f64,
+    /// How far the picture turned, in degrees.
+    pub turn: f64,
+    /// Above 1 if the later frame shows things larger.
+    pub closer: f64,
+}
+
+impl Pair {
+    /// Where a position in the earlier frame belongs on the later one. `None`
+    /// behind the camera, where the warp would give a mirrored ghost.
+    pub fn place(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+        let p = v2(f64::from(x), f64::from(y));
+        in_front(&self.warp, p).then(|| self.warp.transform_point(p)).map(|p| (p.x as f32, p.y as f32))
+    }
+
+    pub fn movement(&self) -> Movement {
+        const STEP: f64 = 1e-3;
+        let (w, h) = (self.later.width as f64, self.later.height as f64);
+        let middle = v2(0.5, 0.5);
+        let from = self.warp.inverse().transform_point(middle);
+        // Around the middle, in pixels, so that a turn is a turn.
+        let at = self.warp.transform_point(middle);
+        let (x, y) = (
+            self.warp.transform_point(v2(0.5 + STEP / w, 0.5)),
+            self.warp.transform_point(v2(0.5, 0.5 + STEP / h)),
+        );
+        let [a, b, c, d] = [(x.x - at.x) * w, (y.x - at.x) * w, (x.y - at.y) * h, (y.y - at.y) * h].map(|v| v / STEP);
+        Movement {
+            right: from.x - 0.5,
+            down: from.y - 0.5,
+            turn: (c - b).atan2(a + d).to_degrees(),
+            closer: (a * d - b * c).abs().sqrt(),
+        }
+    }
+
+    /// Both pictures, with the differences in brightness taken out as in
+    /// [`overlay`].
+    pub fn levelled(&self) -> [Grey; 2] {
+        const STEP: usize = 4;
+        let back = self.warp.inverse();
+        let later = &self.later;
+        let places = (0..later.height).step_by(STEP)
+            .flat_map(|y| (0..later.width).step_by(STEP).map(move |x| (x, y)));
+        let levels = Levels::of(places.filter_map(|(x, y)| {
+            let p = v2((x as f64 + 0.5) / later.width as f64, (y as f64 + 0.5) / later.height as f64);
+            let earlier = in_front(&back, p).then(|| self.earlier.at(back.transform_point(p))).flatten()?;
+            Some((earlier, f32::from(later.luma[y * later.width + x])))
+        }));
+        let change = |image: &Grey, show: &dyn Fn(f32) -> f32| {
+            let table: Vec<u8> = (0..=255).map(|v: u8| show(f32::from(v)).round() as u8).collect();
+            Grey { luma: image.luma.iter().map(|&v| table[usize::from(v)]).collect(), ..*image }
+        };
+        [change(&self.earlier, &|v| levels.earlier(v)), change(&self.later, &|v| levels.later(v))]
+    }
+}
+
+/// Two matched frames, and the details that were matched.
+#[derive(Clone, Debug)]
+pub struct Matched {
+    pub pair: Pair,
+    /// Some of the details, spread over the frame.
+    pub joins: Vec<Join>,
+    /// How many details agree with the warp, and how many were matched.
+    pub agree: (usize, usize),
+}
+
+/// One detail in two frames, in fractions of each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Join {
+    pub earlier: (f32, f32),
+    pub later: (f32, f32),
+    /// Whether it agrees with the warp.
+    pub used: bool,
 }
 
 /// Where the camera looked, one point per frame. `None` where it is unknown.
@@ -111,6 +194,8 @@ pub enum Scene {
     Frame { image: Grey, frame: usize },
     Tracked { image: Grey, frame: usize, marks: Vec<Mark> },
     Aligned(Pair),
+    /// Two frames that are further apart and were found to match.
+    Matched(Box<Matched>),
     Solving(Box<Solving>),
     Canvas { image: Arc<Color>, state: Painting },
     /// The chosen loop. `ends` holds its first frame and the one that would
@@ -320,6 +405,50 @@ impl Grey {
     }
 }
 
+/// Whether a position is in front of the camera after a warp.
+fn in_front(warp: &Mat3, p: Vec2) -> bool {
+    let m = warp.m;
+    (m[2][0] * p.x + m[2][1] * p.y + m[2][2]) / m[2][2] > 1e-6
+}
+
+/// Takes out the overall difference in brightness between two frames, and
+/// brightens dark ones.
+struct Levels {
+    mean: [f64; 2],
+    gain: f64,
+    lift: f32,
+}
+
+impl Levels {
+    /// From the brightness of the same places in the earlier and the later frame.
+    fn of(both: impl Iterator<Item = (f32, f32)>) -> Self {
+        let (mut n, mut sums, mut squares) = (0.0f64, [0.0f64; 2], [0.0f64; 2]);
+        for (a, b) in both {
+            n += 1.0;
+            for (i, v) in [f64::from(a), f64::from(b)].into_iter().enumerate() {
+                sums[i] += v;
+                squares[i] += v * v;
+            }
+        }
+        let mean = sums.map(|s| s / n.max(1.0));
+        let spread = [0, 1].map(|i| (squares[i] / n.max(1.0) - mean[i] * mean[i]).max(1.0).sqrt());
+        Self {
+            mean,
+            gain: (spread[1] / spread[0]).clamp(0.5, 2.0),
+            lift: (45.0 / spread[1]).clamp(1.0, 3.0) as f32,
+        }
+    }
+
+    fn later(&self, v: f32) -> f32 {
+        let mean = self.mean[1] as f32;
+        ((v - mean) * self.lift + mean.max(if self.lift > 1.0 { 70.0 } else { 0.0 })).clamp(0.0, 255.0)
+    }
+
+    fn earlier(&self, v: f32) -> f32 {
+        self.later(((f64::from(v) - self.mean[0]) * self.gain + self.mean[1]).clamp(0.0, 255.0) as f32)
+    }
+}
+
 /// Lay the earlier frame over the later one in two tints that cancel: equal
 /// brightness gives neutral grey. Where only the later frame has a picture, it
 /// is dark. `center` and `zoom` choose the part of the later frame to draw.
@@ -337,35 +466,20 @@ pub fn overlay(pair: &Pair, center: (f32, f32), zoom: f32, size: (usize, usize))
                 f64::from(center.0) + ((x as f64 + 0.5) / w as f64 - 0.5) / f64::from(zoom),
                 f64::from(center.1) + ((y as f64 + 0.5) / h as f64 - 0.5) / f64::from(zoom),
             );
-            let m = back.m;
             // Behind the camera, the warp would show a mirrored ghost.
-            let depth = (m[2][0] * p.x + m[2][1] * p.y + m[2][2]) / m[2][2];
-            let earlier = (depth > 1e-6).then(|| pair.earlier.at(back.transform_point(p))).flatten();
+            let earlier = in_front(&back, p).then(|| pair.earlier.at(back.transform_point(p))).flatten();
             seen.push((earlier, pair.later.at(p)));
         }
     }
-    let (mut n, mut sums, mut squares) = (0.0f64, [0.0f64; 2], [0.0f64; 2]);
-    for (a, b) in seen.iter().filter_map(|&(a, b)| a.zip(b)) {
-        n += 1.0;
-        for (i, v) in [f64::from(a), f64::from(b)].into_iter().enumerate() {
-            sums[i] += v;
-            squares[i] += v * v;
-        }
-    }
-    let mean = sums.map(|s| s / n.max(1.0));
-    let spread = [0, 1].map(|i| (squares[i] / n.max(1.0) - mean[i] * mean[i]).max(1.0).sqrt());
-    let gain = (spread[1] / spread[0]).clamp(0.5, 2.0);
-    let lift = (45.0 / spread[1]).clamp(1.0, 3.0) as f32;
-    let show = |v: f32| (v - mean[1] as f32) * lift + (mean[1] as f32).max(if lift > 1.0 { 70.0 } else { 0.0 });
+    let levels = Levels::of(seen.iter().filter_map(|&(a, b)| a.zip(b)));
     let mut rgba = Vec::with_capacity(w * h * 4);
     for (earlier, later) in seen {
         let color = match (earlier, later) {
             (Some(a), Some(b)) => {
-                let a = ((f64::from(a) - mean[0]) * gain + mean[1]).clamp(0.0, 255.0) as f32;
-                let (a, b) = (show(a).clamp(0.0, 255.0), show(b).clamp(0.0, 255.0));
+                let (a, b) = (levels.earlier(a), levels.later(b));
                 [a, (a + b) * 0.5, b].map(|v| v.round() as u8)
             }
-            (None, Some(b)) => [(show(b) * 0.35) as u8; 3],
+            (None, Some(b)) => [(levels.later(b) * 0.35) as u8; 3],
             _ => [0; 3],
         };
         rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
@@ -455,6 +569,38 @@ mod tests {
         let wrong = overlay(&pair(Mat3::IDENTITY), (0.5, 0.5), 1.0, (96, 64));
         assert!(tint(&right) <= 6, "aligned: {}", tint(&right));
         assert!(tint(&wrong) > 60, "misaligned: {}", tint(&wrong));
+    }
+
+    #[test]
+    fn a_warp_is_told_as_a_movement() {
+        let still = Arc::new(texture(0.0, 1.0));
+        let moved = |warp| Pair { earlier: still.clone(), later: still.clone(), frames: (0, 1), warp }.movement();
+        let close = |a: Movement, b: [f64; 4]| {
+            let a = [a.right, a.down, a.turn, a.closer];
+            assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3), "{a:?} instead of {b:?}");
+        };
+        close(moved(Mat3::IDENTITY), [0.0, 0.0, 0.0, 1.0]);
+        // What was in the middle went to the left, so the camera went right.
+        close(moved(Mat3::translation(-0.25, 0.1)), [0.25, -0.1, 0.0, 1.0]);
+        let middle = Mat3::translation(0.5, 0.5);
+        let (pixels, back) = (Mat3::scale(96.0, 64.0), Mat3::scale(1.0 / 96.0, 1.0 / 64.0));
+        let turn = back * Mat3::rotation(0.2) * Mat3::scale(1.5, 1.5) * pixels;
+        close(moved(middle * turn * middle.inverse()), [0.0, 0.0, 0.2f64.to_degrees(), 1.5]);
+    }
+
+    #[test]
+    fn levelling_takes_out_exposure() {
+        let pair = Pair {
+            earlier: Arc::new(texture(0.0, 1.0)),
+            later: Arc::new(texture(6.0, 0.7)),
+            frames: (0, 1),
+            warp: Mat3::translation(-6.0 / 96.0, 0.0),
+        };
+        let [earlier, later] = pair.levelled();
+        for (x, y) in [(10, 10), (40, 30), (80, 60)] {
+            let (a, b) = (earlier.luma[y * 96 + x + 6], later.luma[y * 96 + x]);
+            assert!(a.abs_diff(b) <= 6, "{a} against {b}");
+        }
     }
 
     #[test]
