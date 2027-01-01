@@ -316,6 +316,10 @@ impl FrameSource for MediaSequence {
         MediaSequence::frame_count(self)
     }
 
+    fn fps(&self) -> f32 {
+        MediaSequence::fps(self)
+    }
+
     /// Only video has a tracking copy; image sequences and the demo generator
     /// fall through to full-resolution frames.
     fn get_track_frame(&self, index: isize) -> Option<Arc<TrackFrame>> {

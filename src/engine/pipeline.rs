@@ -419,6 +419,10 @@ pub trait FrameSource {
     /// canvas that will not change dimensions as the shot pans.
     fn source_len(&self) -> usize;
 
+    fn fps(&self) -> f32 {
+        30.0
+    }
+
     /// A frame at solving resolution, when the source can supply one.
     ///
     /// Defaulted so sources without a tracking copy — image sequences, the demo
@@ -484,6 +488,10 @@ impl<S: FrameSource> FrameSource for Patient<'_, S> {
     fn get_frame(&self, index: isize) -> Option<Arc<FrameBuffer>> {
         self.wait(index)?;
         self.source.get_frame(index)
+    }
+
+    fn fps(&self) -> f32 {
+        self.source.fps()
     }
     fn source_len(&self) -> usize {
         self.source.source_len()

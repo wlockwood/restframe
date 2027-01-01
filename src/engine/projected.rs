@@ -409,6 +409,7 @@ fn prepare(
         shot.unsupported = plan.frames.iter().filter(|frame| frame.is_none()).count();
         shot.anchor = lo + path.to_anchor.iter().position(Option::is_some)?;
         plan.polish = opts.polish;
+        plan.fps = source.fps().max(1.0);
         if opts.mesh {
             plan.meshes = super::mesh::fit(path, size);
         }

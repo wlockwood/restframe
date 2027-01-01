@@ -22,6 +22,8 @@ pub struct ProjectedPlan {
     pub projection: Projection,
     pub scale: f64,
     pub polish: bool,
+    /// Frames per second of the shot.
+    pub fps: f32,
     pub meshes: Vec<Option<crate::engine::mesh::GridWarp>>,
     pub(crate) frames: Vec<Option<ProjectedFrame>>,
     pub(super) bounds: OfxRectI,
@@ -415,6 +417,7 @@ impl ProjectedPlan {
             projection,
             scale,
             polish: false,
+            fps: 30.0,
             meshes: Vec::new(),
             frames,
             bounds,

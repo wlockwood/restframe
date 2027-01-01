@@ -562,6 +562,10 @@ impl FrameSource for VideoSequence {
         VideoSequence::frame_count(self)
     }
 
+    fn fps(&self) -> f32 {
+        self.metadata.fps
+    }
+
     fn get_track_frame(&self, index: isize) -> Option<Arc<TrackFrame>> {
         if index < 0 {
             return None;

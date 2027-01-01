@@ -6,7 +6,7 @@ use rayon::prelude::*;
 use crate::{
     engine::pipeline::FrameBuffer,
     image::{lerp_rgba, store_rgba, Component, ImageView, Rgba, RowWriter},
-    math::Vec2,
+    math::{v2, Vec2},
     ofx::OfxRectI,
     photometric::{Correction, PhotoChain, TransferFn},
     solver::CameraPath,
@@ -18,6 +18,11 @@ use super::{ProjectedPlan, NO_WRITER};
 const TILE: usize = 256;
 const MAX_SAMPLES: usize = 31;
 const SOURCE_CACHE_BYTES: usize = 192 << 20;
+/// Parts of the canvas that are in view only briefly get more samples, so that
+/// a subject who stops there can be told apart from the background.
+const ENOUGH_SAMPLES: usize = 5;
+const MAX_EXTRA: usize = 64;
+const EXTRA_CACHE_BYTES: usize = 192 << 20;
 const MASK_CACHE_BYTES: usize = 96 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,8 +194,8 @@ pub struct PlateFrame {
 
 pub struct CleanPlate {
     pub plan: ProjectedPlan,
-    color: Vec<Rgba>,
-    first_seen: Vec<u32>,
+    pub(super) color: Vec<Rgba>,
+    pub(super) first_seen: Vec<u32>,
     covered: Vec<usize>,
     pub(super) photo: Vec<Correction>,
     pub(super) matte: Vec<Option<ForegroundMask>>,
@@ -213,6 +218,37 @@ const BAND: usize = 32;
 struct Sample {
     color: Rgba,
     p: f32,
+}
+
+/// Part of a frame that is kept for choosing colors.
+pub(super) struct Kept {
+    pub(super) frame: usize,
+    image: Arc<FrameBuffer>,
+    /// The part of the source frame that `image` holds.
+    bounds: OfxRectI,
+    /// The part of the canvas that it is used for.
+    area: OfxRectI,
+}
+
+impl Kept {
+    fn new(frame: usize, image: &Arc<FrameBuffer>, bounds: OfxRectI, area: OfxRectI) -> Self {
+        let image = if bounds == image.rect() {
+            Arc::clone(image)
+        } else {
+            let (x1, x2) = (bounds.x1 as usize * 4, bounds.x2 as usize * 4);
+            let data = image.data.chunks_exact(image.width as usize * 4);
+            let rows = data.skip(bounds.y1 as usize).take(bounds.height() as usize);
+            let data = rows.flat_map(|row| &row[x1..x2]).copied().collect();
+            Arc::new(FrameBuffer::from_rgba8_vec(bounds.width() as u32, bounds.height() as u32, data))
+        };
+        Self { frame, image, bounds, area }
+    }
+
+    pub(super) fn view(&self) -> ImageView<'_, u8> {
+        // The image has exactly the size of `bounds`.
+        unsafe { ImageView::new(self.image.data.as_ptr(), self.image.width as isize * 4, self.bounds) }
+            .expect("a kept part is never empty")
+    }
 }
 
 fn points(table: &[Vec<(f32, f32)>], frame: usize) -> &[(f32, f32)] {
@@ -248,7 +284,7 @@ fn blend(a: Rgba, b: Rgba, strength: f32) -> Rgba {
 }
 
 fn medoid(samples: &[Sample], weighted: bool) -> Rgba {
-    let mut order = [(0.0f32, 0.0f32); MAX_SAMPLES + 1];
+    let mut order = [(0.0f32, 0.0f32); MAX_SAMPLES + MAX_EXTRA];
     let mut target = [0.0; 3];
     let weight = |sample: &Sample| {
         if weighted {
@@ -287,6 +323,123 @@ fn medoid(samples: &[Sample], weighted: bool) -> Rgba {
         .color
 }
 
+impl ProjectedPlan {
+    /// Select more frames where the selected ones show some part of the canvas
+    /// too rarely. Each is the farthest in time from the samples already there.
+    fn sample_brief_views(&self, reachable: &[usize], selected: &mut [Option<(OfxRectI, OfxRectI)>]) {
+        const CELLS: usize = 96;
+        const MAX_FRAMES: usize = 600;
+        /// Room for what `polish` may move a frame later.
+        const MARGIN: f64 = 4.0;
+        let step = self.w.max(self.h).div_ceil(CELLS);
+        let (w, h) = (self.w.div_ceil(step), self.h.div_ceil(step));
+        let stride = reachable.len().div_ceil(MAX_FRAMES).max(1);
+        let frames: Vec<_> = reachable
+            .iter()
+            .enumerate()
+            .filter(|(n, &i)| n % stride == 0 || selected[i].is_some())
+            .map(|(_, &i)| i)
+            .collect();
+        let corner = |x: usize, y: usize| ((x * step).min(self.w - 1), (y * step).min(self.h - 1));
+        let seen: Vec<Vec<u32>> = frames
+            .par_iter()
+            .map(|&i| {
+                let geometry = self.frames[i].expect("only reachable frames are asked for");
+                let r = geometry.rect;
+                let inside = |k: &u32| {
+                    let (x, y) = corner(*k as usize % w, *k as usize / w);
+                    let (x, y) = ((x + step / 2).min(self.w - 1), (y + step / 2).min(self.h - 1));
+                    if (x as i32) < r.x1 || x as i32 >= r.x2 || (y as i32) < r.y1 || y as i32 >= r.y2 {
+                        return false;
+                    }
+                    let p = self.source(i, geometry, x, y);
+                    let b = self.bounds;
+                    p.x >= f64::from(b.x1) && p.x <= f64::from(b.x2) && p.y >= f64::from(b.y1) && p.y <= f64::from(b.y2)
+                };
+                (0..(w * h) as u32).filter(inside).collect()
+            })
+            .collect();
+        // For each cell: how many samples it lacks, and when it has one.
+        let mut lacking = vec![0usize; w * h];
+        let mut times = vec![Vec::new(); w * h];
+        for (&i, cells) in frames.iter().zip(&seen) {
+            for &k in cells {
+                lacking[k as usize] += 1;
+                if selected[i].is_some() {
+                    times[k as usize].push(i);
+                }
+            }
+        }
+        for (lacking, times) in lacking.iter_mut().zip(&times) {
+            *lacking = (*lacking).min(ENOUGH_SAMPLES).saturating_sub(times.len());
+        }
+        let mut room = EXTRA_CACHE_BYTES;
+        for _ in 0..MAX_EXTRA {
+            let gain = |n: usize| -> u64 {
+                let i = frames[n];
+                if selected[i].is_some() {
+                    return 0;
+                }
+                let wanted = seen[n].iter().filter(|&&k| lacking[k as usize] > 0);
+                wanted
+                    .map(|&k| times[k as usize].iter().map(|t| t.abs_diff(i)).min().unwrap_or(slots(reachable)) as u64)
+                    .sum()
+            };
+            let best = (0..frames.len()).into_par_iter().map(|n| (gain(n), std::cmp::Reverse(n))).max();
+            let Some((1.., std::cmp::Reverse(n))) = best else { break };
+            let i = frames[n];
+            let geometry = self.frames[i].unwrap();
+            let wanted: Vec<_> = seen[n].iter().map(|&k| k as usize).filter(|&k| lacking[k] > 0).collect();
+            let (mut from, mut to) = (v2(f64::INFINITY, f64::INFINITY), v2(f64::NEG_INFINITY, f64::NEG_INFINITY));
+            let mut area = [i32::MAX, i32::MAX, 0, 0];
+            for &k in &wanted {
+                let (x, y) = (k % w, k / w);
+                for (u, v) in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
+                    let (u, v) = corner(u, v);
+                    let p = self.source(i, geometry, u, v);
+                    if p.x.is_finite() && p.y.is_finite() {
+                        from = v2(from.x.min(p.x), from.y.min(p.y));
+                        to = v2(to.x.max(p.x), to.y.max(p.y));
+                    }
+                    area[0] = area[0].min(u as i32);
+                    area[1] = area[1].min(v as i32);
+                    area[2] = area[2].max(u as i32 + 1);
+                    area[3] = area[3].max(v as i32 + 1);
+                }
+                lacking[k] -= 1;
+                times[k].push(i);
+            }
+            let (b, r) = (self.bounds, geometry.rect);
+            let part = OfxRectI {
+                x1: ((from.x - MARGIN).floor() as i32).clamp(b.x1, b.x2),
+                y1: ((from.y - MARGIN).floor() as i32).clamp(b.y1, b.y2),
+                x2: ((to.x + MARGIN).ceil() as i32).clamp(b.x1, b.x2),
+                y2: ((to.y + MARGIN).ceil() as i32).clamp(b.y1, b.y2),
+            };
+            let area = OfxRectI {
+                x1: area[0].max(r.x1),
+                y1: area[1].max(r.y1),
+                x2: area[2].min(r.x2),
+                y2: area[3].min(r.y2),
+            };
+            if part.is_empty() || area.is_empty() {
+                continue;
+            }
+            let bytes = part.width() as usize * part.height() as usize * 4;
+            if bytes > room {
+                break;
+            }
+            room -= bytes;
+            selected[i] = Some((part, area));
+        }
+    }
+}
+
+/// Longer than any time between two of these frames.
+fn slots(reachable: &[usize]) -> usize {
+    reachable.last().map_or(0, |last| last + 1)
+}
+
 impl CleanPlate {
     /// Read each reachable frame once. Temporal samples are evenly spaced across
     /// the selected clip, with a bounded raw-frame cache. Reveal timing and the
@@ -318,7 +471,7 @@ impl CleanPlate {
         let frame_bytes = (plan.bounds.width() as usize)
             .saturating_mul(plan.bounds.height() as usize)
             .saturating_mul(4);
-        let mut selected = vec![false; slots];
+        let mut selected = vec![None; slots];
         let reachable: Vec<_> = plan
             .frames
             .iter()
@@ -330,8 +483,10 @@ impl CleanPlate {
                 .min(SOURCE_CACHE_BYTES / frame_bytes.max(1))
                 .min(reachable.len());
             for i in 0..limit {
-                selected[reachable[i * (reachable.len() - 1) / (limit - 1).max(1)]] = true;
+                let frame = reachable[i * (reachable.len() - 1) / (limit - 1).max(1)];
+                selected[frame] = plan.frames[frame].map(|f| (plan.bounds, f.rect));
             }
+            plan.sample_brief_views(&reachable, &mut selected);
         }
         let mut result = Self {
             plan,
@@ -440,8 +595,8 @@ impl CleanPlate {
             covered += new;
             result.covered[i] = covered;
             result.matte[i] = matte.map(|m| m.bounded(mask_limit));
-            if capture {
-                cache.push((i, frame.pixels));
+            if let Some((bounds, area)) = capture {
+                cache.push(Kept::new(i, &frame.pixels, bounds, area));
             }
             watch(&result, PlateStep::Landed(i));
         }
@@ -450,6 +605,10 @@ impl CleanPlate {
             let total = result.plan.h.div_ceil(BAND);
             watch(&result, PlateStep::Cleaning { done: Arc::clone(&done), total });
             result.temporal_tiles(&cache, confidence.as_deref(), masked, cancelled, &done);
+            if let Some(confidence) = confidence.as_ref().filter(|_| mode == CanvasMode::Ml && !cancelled()) {
+                let kept: Vec<_> = cache.iter().filter(|kept| result.ml_matte[kept.frame]).collect();
+                result.fill_scraps(|k| confidence[k] >= 128, &kept);
+            }
             if !cancelled() {
                 watch(&result, PlateStep::Cleaned);
             }
@@ -596,7 +755,7 @@ impl CleanPlate {
 
     fn temporal_tiles(
         &mut self,
-        cache: &[(usize, Arc<FrameBuffer>)],
+        cache: &[Kept],
         confidence: Option<&[u8]>,
         masked: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -608,15 +767,11 @@ impl CleanPlate {
         let first_seen = &self.first_seen;
         let candidates: Vec<_> = cache
             .iter()
-            .map(|(n, image)| {
-                let src = image.view();
-                (
-                    frames[*n].unwrap(),
-                    src,
-                    self.photo[*n].bake_lut(),
-                    self.matte[*n].as_ref(),
-                    *n,
-                )
+            .map(|kept| {
+                let n = kept.frame;
+                let mut geometry = frames[n].unwrap();
+                geometry.rect = kept.area;
+                (geometry, kept.view(), self.photo[n].bake_lut(), self.matte[n].as_ref(), n)
             })
             .collect();
         self.color
@@ -629,21 +784,21 @@ impl CleanPlate {
                     let x1 = (x0 + TILE).min(w);
                     let overlapping: Vec<_> = candidates
                         .iter()
-                        .filter(|(f, _, _, _, _)| {
+                        .filter(|(f, ..)| {
                             (f.rect.x1 as usize) < x1
                                 && (f.rect.x2 as usize) > x0
                                 && (f.rect.y1 as usize) < y1
                                 && (f.rect.y2 as usize) > y0
                         })
                         .collect();
-                    let mut samples = Vec::with_capacity(MAX_SAMPLES + 1);
+                    let mut samples = Vec::with_capacity(MAX_SAMPLES + MAX_EXTRA);
                     for y in y0..y1 {
                         if cancelled() {
                             return;
                         }
                         let active: Vec<_> = overlapping
                             .iter()
-                            .filter(|(f, _, _, _, _)| {
+                            .filter(|(f, ..)| {
                                 y >= f.rect.y1 as usize && y < f.rect.y2 as usize
                             })
                             .collect();
@@ -661,7 +816,7 @@ impl CleanPlate {
                                 let p = plan.source(*frame, *geom, x, y);
                                 if let Some(c) = source_color(src, p) {
                                     let prob = if masked {
-                                        matte.map_or(0.0, |m| m.at(p, src.bounds))
+                                        matte.map_or(0.0, |m| m.at(p, plan.bounds))
                                     } else {
                                         0.0
                                     };
@@ -1051,6 +1206,41 @@ mod tests {
         .unwrap();
         assert_eq!(plate.cell(13, 12, 0), Some(clear.view().pixel(13, 12)));
         assert_eq!(plate.coverage(0), 1.0);
+    }
+
+    #[test]
+    fn a_place_seen_only_briefly_still_gets_enough_samples() {
+        // The camera turns to a new place at the end. The subject stops there
+        // right away, and the mask misses them.
+        const LAST: usize = 400;
+        let path = CameraPath::from_affine(
+            (0..LAST).map(|i| Some(Mat3::translation(if i < LAST - 12 { 0.0 } else { 40.0 }, 0.0))).collect(),
+            (32, 24),
+        );
+        let fg = Arc::new(fg_image(32, 24, 12));
+        let clear = Arc::new(pixel_image(32, 24, [36, 53, 83, 255]));
+        let plan = ProjectedPlan::new(&path, fg.rect(), Projection::Planar, 10_000).unwrap();
+        let (mut kept, reachable) = (vec![None; LAST], (0..LAST).collect::<Vec<_>>());
+        kept[LAST - 1] = plan.frames[LAST - 1].map(|f| (plan.bounds, f.rect));
+        plan.sample_brief_views(&reachable, &mut kept);
+        let late = kept[LAST - 12..].iter().flatten().count();
+        assert!((ENOUGH_SAMPLES..8).contains(&late), "{late}");
+        let plate = CleanPlate::build(plan, &path, CanvasMode::Ml, None, |i| {
+            Ok::<_, ()>(Some(PlateFrame { pixels: if i < LAST - 3 { clear.clone() } else { fg.clone() }, matte: None }))
+        })
+        .unwrap();
+        assert_eq!(plate.cell(40 + 13, 12, LAST), Some(clear.view().pixel(13, 12)));
+    }
+
+    #[test]
+    fn a_kept_part_has_the_pixels_of_the_frame() {
+        let whole = Arc::new(fg_image(32, 24, 12));
+        let bounds = OfxRectI { x1: 10, y1: 6, x2: 20, y2: 14 };
+        let part = Kept::new(0, &whole, bounds, bounds);
+        assert_eq!(part.image.data.len(), 10 * 8 * 4);
+        for (x, y) in [(10, 6), (13, 9), (19, 13)] {
+            assert_eq!(part.view().pixel(x, y), whole.view().pixel(x, y));
+        }
     }
 
     #[test]
