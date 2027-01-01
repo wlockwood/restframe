@@ -76,7 +76,7 @@
       <p>Comparing every frame with every other would take far too long, so Restframe works with a selection:</p>
       <ol>
         <li><strong>Choose key frames.</strong> There is one every 15 frames, or every 8 with the AI models, and more where tracking was difficult.</li>
-        <li><strong>Match each with recent frames,</strong> 5, 15 and 30 frames back and the previous key frame.</li>
+        <li><strong>Match each with recent frames,</strong> 5, 15 and 30 frames back and the previous key frame. With the AI models, those are the previous key frame and the last one more than 30 frames back.</li>
         <li><strong>Look for a return.</strong> Restframe compares a tiny thumbnail of each key frame with those of all earlier ones. It also checks the path so far: does the camera seem to be pointing at the same place again? The three most likely matches are tried.</li>
         <li><strong>Keep a match only if it is convincing.</strong> Enough details have to agree on one movement, just as in <a href="track.html#how">Track camera</a>.</li>
       </ol>

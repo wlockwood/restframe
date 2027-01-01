@@ -330,6 +330,14 @@ impl Graph {
 }
 
 impl Graph {
+    fn parts(&self, count: usize) -> Parts {
+        let mut parts = Parts::new(count);
+        for link in &self.links {
+            parts.join(link.src, link.dst);
+        }
+        parts
+    }
+
     /// The focal length with which turning and zooming explains the widest links
     /// best. A zoom hides the signs that `focal` goes by.
     fn search_focal(&self, zoom: &[f64]) -> f64 {
@@ -464,7 +472,7 @@ impl<'a> Matcher<'a> {
                     if let Some(points) = self
                         .ml
                         .as_mut()
-                        .and_then(|ml| ml.matches(a, b, first, second))
+                        .and_then(|ml| ml.matches((a, 1.0), (b, 1.0), first, second))
                     {
                         if points.len() >= 8 {
                             return coords.convert(points, first, second);
@@ -493,14 +501,16 @@ impl<'a> Matcher<'a> {
             if by > 1.0 { Arc::new(zoom::enlarged(frame, by)) } else { Arc::clone(frame) }
         };
         let (first, second) = (sized(first, by_first), sized(second, by_second));
-        let mut points = Vec::new();
         #[cfg(feature = "ml")]
-        if let (Method::Ml, Some(ml)) = (method, &mut self.ml) {
-            points = ml.matches_once(&first, &second).unwrap_or_default();
-        }
-        if points.len() < 8 {
-            points = sift::matches(&sift::extract(&first), &sift::extract(&second));
-        }
+        let found = match (method, &mut self.ml) {
+            (Method::Ml, Some(ml)) => ml.matches((a, by_first), (b, by_second), &first, &second),
+            _ => None,
+        };
+        #[cfg(not(feature = "ml"))]
+        let found = None;
+        // SIFT seldom finds what the models do not, and takes long to try, so it
+        // is only for when they cannot run.
+        let points = found.unwrap_or_else(|| sift::matches(&sift::extract(&first), &sift::extract(&second)));
         let mut points = coords.convert(points, &first, &second);
         for (x, y, u, v, _) in &mut points {
             (*x, *y, *u, *v) = (*x / by_first, *y / by_first, *u / by_second, *v / by_second);
@@ -568,6 +578,20 @@ fn gap(x: Mat3, y: Mat3) -> f64 {
             _ => f64::INFINITY,
         })
         .fold(0.0, f64::max)
+}
+
+/// The key frames that are at least `spacing` apart, and those that nothing links
+/// to the one before. Where tracking is difficult there are many more, and finding
+/// the points of each takes long.
+fn spaced(graph: &Graph, keys: &[usize], count: usize, spacing: usize) -> Vec<usize> {
+    let mut parts = graph.parts(count);
+    let mut kept: Vec<usize> = Vec::new();
+    for &key in keys {
+        if kept.last().is_none_or(|&last| key - last >= spacing || !parts.joined(last, key)) {
+            kept.push(key);
+        }
+    }
+    kept
 }
 
 fn schedule(
@@ -734,6 +758,10 @@ fn schedule(
         return;
     }
 
+    let all_keys = keys.clone();
+    if solver == TrackSolver::SuperPointLightGlueBa {
+        keys = spaced(graph, &keys, frames.len(), stride);
+    }
     progress.set(Stage::Revisits, 0, keys.len());
     let prediction = initial(graph, frames.len(), keys[0], 1.0, false);
     let thumbnails: Vec<_> = keys
@@ -751,13 +779,19 @@ fn schedule(
         // The frame furthest back that this one was newly matched with.
         let mut furthest: Option<usize> = None;
         let mut tried = HashSet::new();
-        for stride in [5, 15, 30] {
-            if let Some(a) = b.checked_sub(stride) {
-                tried.insert(a);
-                let known = graph.contains(a, b);
-                if matcher.attempt(graph, a, b, feature_method) && !known {
-                    furthest = Some(a);
-                }
+        let nearby: Vec<_> = if solver == TrackSolver::SuperPointLightGlueBa {
+            // Tracking has linked most key frames up to 30 frames apart. This
+            // reaches a little further, and only to key frames: finding the
+            // points of yet another frame takes longer than matching them.
+            keys[..key_index].iter().rfind(|&&a| b - a > 30).copied().into_iter().collect()
+        } else {
+            [5, 15, 30].into_iter().filter_map(|stride| b.checked_sub(stride)).collect()
+        };
+        for a in nearby {
+            tried.insert(a);
+            let known = graph.contains(a, b);
+            if matcher.attempt(graph, a, b, feature_method) && !known {
+                furthest = Some(furthest.map_or(a, |other| other.min(a)));
             }
         }
         if let Some(&a) = key_index.checked_sub(1).and_then(|i| keys.get(i)) {
@@ -803,6 +837,22 @@ fn schedule(
         }
         if let Some(a) = furthest {
             finds.add(graph, a, b);
+        }
+    }
+    if solver == TrackSolver::SuperPointLightGlueBa {
+        // Where the shot is still in parts, as around a flash, more frames are
+        // worth their time.
+        let mut parts = graph.parts(frames.len());
+        for &b in &all_keys {
+            for a in [5, 15, 30].into_iter().filter_map(|stride| b.checked_sub(stride)) {
+                if cancel() {
+                    return;
+                }
+                if !parts.joined(a, b) && matcher.attempt(graph, a, b, feature_method) {
+                    parts.join(a, b);
+                    finds.add(graph, a, b);
+                }
+            }
         }
     }
     finds.finish(graph);
@@ -1203,6 +1253,17 @@ mod tests {
         let pair = coords.convert(vec![(0.0, 0.0, 12.0, 17.0, 1.0)], &small, &small)[0];
         assert_eq!(coords.point(pair.0, pair.1), (1.0, 1.0));
         assert_eq!(coords.point(pair.2, pair.3), (25.0, 35.0));
+    }
+
+    #[test]
+    fn close_key_frames_are_skipped_unless_tracking_broke_between_them() {
+        let mut graph = new_graph();
+        for (a, b) in [(0, 5), (5, 10), (10, 15), (20, 25)] {
+            assert!(graph.add(a, b, matches(Mat3::translation(0.02, 0.0), false), 0.20));
+        }
+        // Nothing links 15 and 20.
+        assert_eq!(spaced(&graph, &[0, 5, 10, 15, 20, 25], 30, 8), [0, 10, 20]);
+        assert_eq!(spaced(&graph, &[0, 15, 20, 25], 30, 8), [0, 15, 20]);
     }
 
     #[test]

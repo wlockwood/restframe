@@ -238,7 +238,7 @@ Restframe downloads the DirectML version by itself. To use the NPU, or another v
   - from `runtimes/win-arm64/native/` in the NuGet package `Qualcomm.ML.OnnxRuntime.QNN` 2.x: `onnxruntime_providers_qnn.dll`, `QnnHtp.dll`, `QnnSystem.dll`, `QnnHtpV73Stub.dll`, `libQnnHtpV73Skel.so` and `libqnnhtpv73.cat`
   - `modnet.onnx` compiled for the chip with `packaging/compile_npu_model.py`, which is set up for the Snapdragon X Elite
 
-`restframe-cli --ml-check` times the tracking models and MODNet on each device, and compares the masks with the CPU's. If the CPU is faster, set `RESTFRAME_ML_DEVICE=cpu`. The NPU path has been checked in Qualcomm's emulator, not yet on a real NPU.
+`restframe-cli --ml-check` times the tracking models and MODNet on each device, and compares the masks with the CPU's. When a model is slow on a graphics processor, Restframe also times it on the CPU and keeps the faster one, separately for each model. `RESTFRAME_ML_DEVICE=cpu` puts everything on the CPU. The NPU path has been checked in Qualcomm's emulator, not yet on a real NPU.
 
 | Variable | Effect |
 |---|---|

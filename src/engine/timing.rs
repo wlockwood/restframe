@@ -117,7 +117,7 @@ fn render_phases(
                 TrackSolver::KltRotationBa => (0.006, 0.045, 11, 0.004),
                 TrackSolver::DisKeyframeBa => (0.045, 0.270, 5, 0.005),
                 TrackSolver::SiftRotationBa => (0.043, 0.050, 15, 0.0017),
-                TrackSolver::SuperPointLightGlueBa => (0.006, 0.085, 7, 0.005),
+                TrackSolver::SuperPointLightGlueBa => (0.006, 0.070, 9, 0.005),
                 TrackSolver::AffineLk => unreachable!(),
             };
             let reading = if work.is_video { 0.0002 } else { 0.006 * pixels };

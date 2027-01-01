@@ -8,12 +8,15 @@ use crate::engine::pipeline::TrackFrame;
 use crate::progress::{Progress, Stage};
 use crate::viewer::MATCHED;
 
-use super::{watch, Graph, Matcher, Method, Parts};
+use super::{watch, Graph, Matcher, Method};
 
 /// How much the second frame may be zoomed in compared with the first.
-const ZOOMS: [f64; 8] = [2.0, 0.5, 1.5, 0.67, 2.8, 0.36, 4.0, 0.25];
+const ZOOMS: [f64; 8] = [2.0, 0.5, 2.8, 0.36, 1.5, 0.67, 4.0, 0.25];
+/// A zoom shows up at one of the first few of these, even if it is not quite that
+/// one. If nothing at all matches there, as at a cut or a flash, it is no zoom.
+const FIRST_LOOK: usize = 4;
 /// How far before and after the gap to look, as those frames can be blurred.
-const REACH: [(usize, usize); 4] = [(0, 0), (2, 2), (0, 5), (5, 0)];
+const REACH: [(usize, usize); 4] = [(2, 2), (0, 0), (0, 5), (5, 0)];
 /// Matches needed to join two parts of a shot, and to stop looking for more.
 const ENOUGH: usize = 20;
 const PLENTY: usize = 60;
@@ -64,10 +67,7 @@ pub(super) fn bridge_gaps(
     progress: &Progress,
 ) {
     let frames = matcher.frames;
-    let mut parts = Parts::new(frames.len());
-    for link in &graph.links {
-        parts.join(link.src, link.dst);
-    }
+    let mut parts = graph.parts(frames.len());
     let gaps: Vec<_> = (1..frames.len())
         .filter(|&i| frames[i - 1].is_some() && frames[i].is_some() && !parts.joined(i - 1, i))
         .collect();
@@ -77,6 +77,7 @@ pub(super) fn bridge_gaps(
     for (done, &gap) in gaps.iter().enumerate() {
         progress.set(Stage::Revisits, done, gaps.len());
         let mut best: Option<(usize, usize, usize, f64, Vec<super::Match>)> = None;
+        let (mut tried, mut any) = (0, false);
         'search: for (before, after) in REACH {
             let (Some(a), b) = ((gap - 1).checked_sub(before), gap + after) else { continue };
             if b >= frames.len() || frames[a].is_none() || frames[b].is_none() {
@@ -91,7 +92,8 @@ pub(super) fn bridge_gaps(
                 if found >= ENOUGH && best.as_ref().is_none_or(|&(most, ..)| found > most) {
                     best = Some((found, a, b, zoom, points));
                 }
-                if found >= PLENTY {
+                (tried, any) = (tried + 1, any || found > 0);
+                if found >= PLENTY || (tried == FIRST_LOOK && !any) {
                     break 'search;
                 }
             }

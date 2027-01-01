@@ -280,27 +280,68 @@ fn device_choice() -> DeviceChoice {
 /// model does not have are ignored.
 type Sizes = Vec<(&'static str, usize)>;
 
+/// Models that were timed on the CPU and on a graphics processor, and whether
+/// the CPU was faster.
+static CPU_IS_FASTER: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+fn cpu_is_faster(path: &Path) -> Option<bool> {
+    let known = CPU_IS_FASTER.lock().unwrap_or_else(|broken| broken.into_inner());
+    known.iter().find(|(model, _)| model == path).map(|&(_, faster)| faster)
+}
+
+/// How long a model takes on the device it was given, in milliseconds.
+#[derive(Default)]
+struct Pace {
+    runs: u32,
+    best: f64,
+}
+
+impl Pace {
+    /// Runs that are timed. The first one also compiles the model.
+    const RUNS: u32 = 3;
+    /// A device this quick is not worth comparing.
+    const QUICK: f64 = 30.0;
+
+    /// Add a run. Returns whether the device is slow enough to try the CPU.
+    fn is_slow(&mut self, started: Instant) -> bool {
+        let took = started.elapsed().as_secs_f64() * 1e3;
+        self.runs = self.runs.saturating_add(1);
+        if self.runs == 1 || self.runs > Self::RUNS {
+            return false;
+        }
+        self.best = if self.runs == 2 { took } else { self.best.min(took) };
+        self.runs == Self::RUNS && self.best > Self::QUICK
+    }
+}
+
 /// A model, and where it runs.
 struct Model {
     session: Session,
     backend: Backend,
     path: PathBuf,
     sizes: Sizes,
+    pace: Pace,
 }
 
 impl Model {
     /// `sizes` only binds devices for which [`Backend::compiles_per_size`] holds.
     fn new(path: PathBuf, sizes: Sizes) -> Option<Self> {
         let (session, backend) = session(&path, &sizes, None)?;
-        Some(Self { session, backend, path, sizes })
+        Some(Self { session, backend, path, sizes, pace: Pace::default() })
     }
 
     /// Run the model once. Some drivers accept a model and then fail to run it, so
     /// a failure moves the model to the next device for good.
     fn run<T>(&mut self, infer: impl Fn(&mut Session) -> ort::Result<T>) -> Option<T> {
         loop {
+            let started = Instant::now();
             let error = match infer(&mut self.session) {
-                Ok(result) => return Some(result),
+                Ok(result) => {
+                    if self.pace.is_slow(started) {
+                        self.try_cpu(&infer);
+                    }
+                    return Some(result);
+                }
                 Err(error) => error,
             };
             let name = self.path.display();
@@ -310,6 +351,33 @@ impl Model {
             }
             eprintln!("{} could not run {name} ({error})", self.backend.label());
             (self.session, self.backend) = session(&self.path, &self.sizes, Some(self.backend))?;
+            self.pace = Pace::default();
+        }
+    }
+
+    /// Move to the CPU if the same work is clearly faster there. Some graphics
+    /// processors, mostly in tablets, are several times slower with some models.
+    fn try_cpu<T>(&mut self, infer: impl Fn(&mut Session) -> ort::Result<T>) {
+        let compared = matches!(self.backend, Backend::DirectMlGpu | Backend::QnnGpu | Backend::QnnHtp);
+        if !compared || device_choice() != DeviceChoice::Auto || cpu_is_faster(&self.path).is_some() {
+            return;
+        }
+        let Ok(mut cpu) = open(&self.path, &self.sizes, Backend::Cpu) else { return };
+        let mut best = f64::INFINITY;
+        for _ in 0..2 {
+            let started = Instant::now();
+            if infer(&mut cpu).is_err() {
+                return;
+            }
+            best = best.min(started.elapsed().as_secs_f64() * 1e3);
+        }
+        // A close call stays where it is, and leaves the CPU to other work.
+        let faster = best < 0.8 * self.pace.best;
+        CPU_IS_FASTER.lock().unwrap_or_else(|broken| broken.into_inner()).push((self.path.clone(), faster));
+        if faster {
+            let name = self.path.file_stem().unwrap_or_default().to_string_lossy();
+            eprintln!("Running {name} on CPU, which is faster here ({best:.0} ms) than {} ({:.0} ms).", self.backend.label(), self.pace.best);
+            (self.session, self.backend) = (cpu, Backend::Cpu);
         }
     }
 }
@@ -361,6 +429,9 @@ fn session(path: &Path, sizes: &Sizes, failed: Option<Backend>) -> Option<(Sessi
     let mut backends = plan_backends(choice, available_eps());
     if matches!(choice, DeviceChoice::Auto | DeviceChoice::Npu | DeviceChoice::QnnHtp) && npu_copy(path).is_some() {
         backends.insert(0, Backend::Npu);
+    }
+    if choice == DeviceChoice::Auto && cpu_is_faster(path) == Some(true) {
+        backends = vec![Backend::Cpu];
     }
     if let Some(failed) = failed {
         let next = backends.iter().position(|&backend| backend == failed).map_or(backends.len() - 1, |at| at + 1);
@@ -774,15 +845,18 @@ fn rows(data: &[f32], width: usize, pad: Option<usize>) -> ort::Result<Tensor<f3
     Tensor::from_array(([1, data.len() / width, width], data))
 }
 
-/// Frames whose points are kept, at half a megabyte each. Enough to still have
+/// Pictures whose points are kept, at half a megabyte each. Enough to still have
 /// the key frames of a typical clip when looking for revisits.
-const CACHED: usize = 64;
+const CACHED: usize = 192;
+
+/// A frame, and how much it was enlarged.
+type Picture = (usize, f64);
 
 pub(super) struct Matcher {
     kind: &'static Detector,
     detector: Model,
     glue: Model,
-    cache: VecDeque<(usize, Features)>,
+    cache: VecDeque<(Picture, Features)>,
 }
 
 impl Matcher {
@@ -823,13 +897,16 @@ impl Matcher {
             scale: 1.0,
         }).collect();
         let [detector, glue] = Self::models(dir, kind, Some(SIZE)).map(|(path, sizes)| {
-            open(&path, &sizes, backend).map(|session| Model { session, backend, path, sizes })
+            open(&path, &sizes, backend).map(|session| {
+                // Nothing may change the device while it is being timed.
+                Model { session, backend, path, sizes, pace: Pace { runs: Pace::RUNS, best: 0.0 } }
+            })
         });
         let error = |e: ort::Error| e.to_string();
         let mut matcher = Self { kind, detector: detector.map_err(error)?, glue: glue.map_err(error)?, cache: VecDeque::new() };
         let mut run = |a: usize, b: usize| {
             let started = Instant::now();
-            let found = matcher.matches(a, b, &frames[a], &frames[b]).map(|found| found.len());
+            let found = matcher.matches((a, 1.0), (b, 1.0), &frames[a], &frames[b]).map(|found| found.len());
             let moved = matcher.detector.backend != backend || matcher.glue.backend != backend;
             match found {
                 Some(found) if !moved => Ok((started.elapsed().as_secs_f64() * 1e3, found)),
@@ -853,8 +930,8 @@ impl Matcher {
 
     pub(super) fn matches(
         &mut self,
-        src: usize,
-        dst: usize,
+        src: Picture,
+        dst: Picture,
         a: &TrackFrame,
         b: &TrackFrame,
     ) -> Option<Vec<super::Match>> {
@@ -878,13 +955,6 @@ impl Matcher {
             ])?;
             Ok(Self::read(&out, a, b))
         })?
-    }
-
-    /// Match two pictures that will not be needed again.
-    pub(super) fn matches_once(&mut self, a: &TrackFrame, b: &TrackFrame) -> Option<Vec<super::Match>> {
-        let keys = (usize::MAX - 1, usize::MAX);
-        self.cache.retain(|(i, _)| *i < keys.0);
-        self.matches(keys.0, keys.1, a, b)
     }
 
     fn read(out: &SessionOutputs, a: &Features, b: &Features) -> Option<Vec<super::Match>> {
@@ -968,6 +1038,42 @@ fn a_model_that_fails_on_the_gpu_moves_to_the_cpu() {
     });
     assert_eq!((result, tries.get(), model.backend), (Some(7), 2, Backend::Cpu));
     assert_eq!(model.run(|_| Err::<(), _>(ort::Error::new("still failing"))), None);
+}
+
+#[test]
+#[ignore = "requires ONNX Runtime and the models"]
+fn a_model_that_is_slow_on_the_gpu_moves_to_the_cpu() {
+    // Timings are kept per file, so this needs one that no other test uses.
+    let folder = std::env::temp_dir().join(format!("restframe-pace-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for (name, slow, expected) in [("slow.onnx", 60, Backend::Cpu), ("quick.onnx", 1, Backend::DirectMlGpu)] {
+        let path = folder.join(name);
+        std::fs::copy(options::models_dir().unwrap().join("modnet.onnx"), &path).unwrap();
+        let mut model = Model { backend: Backend::DirectMlGpu, ..Model::new(path.clone(), Sizes::new()).unwrap() };
+        let runs = std::cell::Cell::new(0);
+        for _ in 0..5 {
+            model.run(|_| {
+                runs.set(runs.get() + 1);
+                // The first three are on the device it started with.
+                std::thread::sleep(std::time::Duration::from_millis(if runs.get() <= 3 { slow } else { 1 }));
+                Ok(())
+            }).unwrap();
+        }
+        assert_eq!(model.backend, expected, "{name}");
+        // The next one starts on the right device.
+        assert_eq!(cpu_is_faster(&path), (slow > 30).then_some(true));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn only_a_steadily_slow_device_is_compared() {
+    let run = |pace: &mut Pace, ms: u64| pace.is_slow(Instant::now() - std::time::Duration::from_millis(ms));
+    // Compiling makes the first run slow on any device.
+    let mut quick = Pace::default();
+    assert!(![900, 5, 400, 5].map(|ms| run(&mut quick, ms)).contains(&true));
+    let mut slow = Pace::default();
+    assert_eq!([900, 400, 300, 300].map(|ms| run(&mut slow, ms)), [false, false, true, false]);
 }
 
 #[test]
