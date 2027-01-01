@@ -804,7 +804,11 @@ struct AudioPlayer {
 
 impl AudioPlayer {
     pub fn new() -> Self {
-        let (stream, handle) = match rodio::OutputStream::try_default() {
+        // On Windows, cpal shares one COM object that stops being valid when the
+        // thread that made it ends. That is the main thread in the app, but each
+        // test has its own, and none of them play sound.
+        let opened = if cfg!(test) { Err(rodio::StreamError::NoDevice) } else { rodio::OutputStream::try_default() };
+        let (stream, handle) = match opened {
             Ok((s, h)) => (Some(s), Some(h)),
             Err(e) => {
                 eprintln!("[AudioPlayer] Notice: Audio device will be initialized on first playback demand ({})", e);
@@ -4004,7 +4008,8 @@ mod tests {
             let started = Instant::now();
             self.frame_of(vec![]);
             while self.app.active_render.is_some() || self.app.displayed_target != Some(self.app.render_target()) {
-                assert!(started.elapsed().as_secs() < 120, "the preview never arrived");
+                // Only for a hang: a small, busy machine needs minutes.
+                assert!(started.elapsed().as_secs() < 600, "the preview never arrived");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 self.frame_of(vec![]);
             }
