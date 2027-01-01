@@ -864,6 +864,7 @@ mod clean;
 mod looping;
 #[cfg(feature = "cli")]
 mod projection;
+#[cfg(feature = "cli")]
 mod scraps;
 #[cfg(feature = "cli")]
 mod subject;
