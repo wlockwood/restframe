@@ -136,10 +136,10 @@ impl Octave {
                     }
                     let sign = v.signum();
                     let mut extremum = true;
-                    'neighborhood: for ds in s - 1..=s + 1 {
+                    'neighborhood: for (ds, dog) in (s - 1..).zip(&self.dogs[s - 1..=s + 1]) {
                         for row in [i - stride, i, i + stride] {
-                            for j in row - 1..=row + 1 {
-                                if (i != j || s != ds) && sign * (v - self.dogs[ds][j]) <= 0.0 {
+                            for (j, &near) in (row - 1..).zip(&dog[row - 1..=row + 1]) {
+                                if (i != j || s != ds) && sign * (v - near) <= 0.0 {
                                     extremum = false;
                                     break 'neighborhood;
                                 }

@@ -203,6 +203,9 @@ pub struct Panorama {
     built: Vec<FrameIx>,
     /// The first-writer preference weight this panorama was accumulated with.
     pub first_writer: f32,
+    /// Every frame of the plan has been offered. The caller sets this, because
+    /// some frames may turn out to be unreadable.
+    pub complete: bool,
 }
 
 impl Panorama {
@@ -212,6 +215,7 @@ impl Panorama {
             cells: Vec::new(),
             built: Vec::new(),
             first_writer: 0.0,
+            complete: false,
         }
     }
 
@@ -239,6 +243,7 @@ impl Panorama {
         self.cells.clear();
         self.cells.resize(plan.cells(), Accum::EMPTY);
         self.built.clear();
+        self.complete = false;
         self.plan = Some(plan);
         true
     }
@@ -246,6 +251,13 @@ impl Panorama {
     pub fn clear(&mut self) {
         self.cells.iter_mut().for_each(|c| *c = Accum::EMPTY);
         self.built.clear();
+        self.complete = false;
+    }
+
+    /// The color of one cell, or `None` if no frame covered it.
+    pub fn cell(&self, x: usize, y: usize) -> Option<Rgba> {
+        let cell = self.cells.get(y * self.plan?.w + x)?;
+        cell.is_filled().then(|| cell.resolved())
     }
 
     /// The order frames should be folded in: outward from the reference.

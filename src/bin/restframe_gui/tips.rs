@@ -229,7 +229,7 @@ pub fn stage_text(stage: Stage) -> &'static str {
         Stage::Decoding => "Unpacks the video into separate pictures in your temp folder, so that any frame can be read right away. They are deleted afterwards.",
         Stage::Reading => "Loads a small gray copy of every frame. That is enough to follow the camera, and much quicker than using the full pictures.",
         Stage::Tracking => "Follows details from frame to frame to work out how the camera moved.",
-        Stage::Revisits => "Looks for moments when the camera sees the same place again and lines them up, so that small errors do not add up over the shot.",
+        Stage::Revisits => "Lines up frames that are further apart, so that small errors do not add up over the shot. Most trackers also look for moments when the camera comes back to the same place.",
         Stage::Optimizing => "Adjusts all the camera positions together until the whole shot fits as well as it can.",
         Stage::Exposure => "Compares the brightness of neighboring frames, so that the panorama does not get lighter and darker patches.",
         Stage::Panorama => "Combines the frames into one still background. The Canvas setting decides how passing people and objects are treated.",

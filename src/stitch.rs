@@ -734,8 +734,6 @@ mod tests {
         assert!(!a.is_filled());
     }
 
-    use super::*;
-
     #[test]
     fn dt_finds_nearest() {
         // 5x5, single native pixel at (2, 2).

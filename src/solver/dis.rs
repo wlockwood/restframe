@@ -122,7 +122,7 @@ fn inverse_search(from: &Level, to: &Level, coarser: Option<&Flow>) -> Flow {
                 }
             }
             if let Some((target, quality)) = template.align(to, seed, if reverse { 5 } else { 8 }) {
-                if quality >= 0.55 && estimates[i].map_or(true, |prev| quality > prev.quality) {
+                if quality >= 0.55 && estimates[i].is_none_or(|prev| quality > prev.quality) {
                     estimates[i] = Some(Estimate {
                         shift: [target[0] - center[0], target[1] - center[1]],
                         quality: quality.min(1.0),

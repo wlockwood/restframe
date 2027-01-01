@@ -5,6 +5,9 @@
 //! Prints `phase,<video>,<stage>,<seconds>,<units>` when a video ends, and a
 //! `trace` line whenever the reported progress changes. `bar` lines hold the
 //! position of the progress bar and the estimated time left, twice a second.
+//!
+//! Set RESTFRAME_WATCH=1 to ask for pictures of the work all the while, as a
+//! window does, and compare the times with a run without it.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +23,9 @@ use restframe::progress::Progress;
 fn choice<T: Copy>(value: &str, options: &[Choice<T>]) -> T {
     options.iter().find(|option| option.1 == value).unwrap_or_else(|| panic!("unknown option {value}")).0
 }
+
+/// The video being worked on, and its progress.
+type Current = Arc<Mutex<Option<(usize, Arc<Progress>)>>>;
 
 fn main() {
     restframe::priority::init_low_priority_rayon_pool();
@@ -37,8 +43,9 @@ fn main() {
     let inputs: Vec<PathBuf> = args[4..].iter().map(PathBuf::from).collect();
     let jobs = batch::plan(&inputs, &settings);
 
+    let watch = std::env::var_os("RESTFRAME_WATCH").is_some();
     let started = Instant::now();
-    let current: Arc<Mutex<Option<(usize, Arc<Progress>)>>> = Arc::default();
+    let current: Current = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
     let timeline = Arc::new(Timeline::default());
     let sampler = {
@@ -53,6 +60,9 @@ fn main() {
                     println!("bar,{:.3},{:.5},{:.2}", started.elapsed().as_secs_f64(), view.position, view.remaining.as_secs_f64());
                 }
                 let now = current.lock().unwrap().clone();
+                if let Some((_, timing)) = now.as_ref().filter(|_| watch) {
+                    timing.viewer().look();
+                }
                 if let Some((video, run)) = now.and_then(|(video, timing)| Some((video, timing.snapshot()?))) {
                     let phase = run.phases.iter().find(|phase| phase.active);
                     let line = phase.map_or("None,0,0".into(), |p| format!("{:?},{},{}", p.stage, p.done, p.total));

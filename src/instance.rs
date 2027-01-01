@@ -9,12 +9,14 @@
 //! a 4K render otherwise churns ~200 MB per frame through the allocator, and
 //! rayon workers contending on `malloc` shows up as a hard ceiling on scaling.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
-use crate::clip::Clip;
+use crate::clip::{Clip, PixelDepth};
 use crate::motion::Pyramid;
 use crate::panorama::Panorama;
-use crate::params::Handles;
+use crate::ofx::OfxRectI;
+use crate::params::{Handles, TransformMode};
 use crate::stitch::Accum;
 use crate::trajectory::Trajectory;
 
@@ -96,6 +98,25 @@ impl Default for Scratch {
     }
 }
 
+/// How the host delivers the source frames.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Footage {
+    pub bounds: OfxRectI,
+    pub depth: PixelDepth,
+    pub scale: (f64, f64),
+}
+
+/// The settings that go into the cells of a panorama.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PanoSettings {
+    pub span: i32,
+    pub first_writer: f32,
+    pub ghost_threshold: f32,
+    pub feather: f32,
+    pub match_exposure: bool,
+    pub transform_mode: TransformMode,
+}
+
 /// State that outlives a single render because it describes the *footage*, not
 /// the frame being produced.
 ///
@@ -112,6 +133,10 @@ pub struct Cache {
     /// Which model the cached links were actually solved under. Links from
     /// different models are not interchangeable, so a change discards them.
     pub track_effective: Option<crate::tracking::TrackModel>,
+    /// What the trajectory and the panorama were measured on.
+    pub footage: Option<Footage>,
+    /// What the panorama was built with.
+    pub pano_settings: Option<PanoSettings>,
 }
 
 impl Cache {
@@ -121,7 +146,15 @@ impl Cache {
             panorama: Panorama::new(),
             auto_track: crate::tracking::AutoSelect::new(),
             track_effective: None,
+            footage: None,
+            pano_settings: None,
         }
+    }
+
+    /// Start over, for footage that may be different altogether.
+    pub fn forget(&mut self) {
+        self.invalidate();
+        self.auto_track.reset();
     }
 
     /// Drop everything derived from the footage. Called when the geometry the
@@ -152,6 +185,9 @@ pub struct Instance {
     /// Always locked *after* `scratch`. Only `render` takes both, and always in
     /// that order, so the pair cannot deadlock.
     pub cache: Mutex<Cache>,
+    /// Set when the host says the footage is different now, while a render is
+    /// running. The next one acts on it, so that the host never has to wait.
+    pub source_changed: AtomicBool,
 }
 
 impl Instance {
@@ -162,6 +198,7 @@ impl Instance {
             params,
             scratch: Mutex::new(Scratch::new()),
             cache: Mutex::new(Cache::new()),
+            source_changed: AtomicBool::new(false),
         }
     }
 }

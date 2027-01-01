@@ -50,6 +50,8 @@ pub const PROP_PLUGIN_DESCRIPTION: &CStr = c"OfxPropPluginDescription";
 pub const PROP_TIME: &CStr = c"OfxPropTime";
 pub const PROP_INSTANCE_DATA: &CStr = c"OfxPropInstanceData";
 pub const PROP_CHANGE_REASON: &CStr = c"OfxPropChangeReason";
+pub const TYPE_CLIP: &CStr = c"OfxTypeClip";
+pub const CHANGE_TIME: &CStr = c"OfxChangeTime";
 pub const PROP_IS_INTERACTIVE: &CStr = c"OfxPropIsInteractive";
 
 // --- Image effect / plugin descriptor properties ----------------------------
@@ -64,12 +66,12 @@ pub const IE_PROP_SUPPORTS_TILES: &CStr = c"OfxImageEffectPropSupportsTiles";
 pub const IE_PROP_SUPPORTS_MULTI_RESOLUTION: &CStr = c"OfxImageEffectPropSupportsMultiResolution";
 pub const IE_PROP_TEMPORAL_CLIP_ACCESS: &CStr = c"OfxImageEffectPropTemporalClipAccess";
 pub const IE_PROP_SUPPORTS_MULTIPLE_CLIP_DEPTHS: &CStr =
-    c"OfxImageEffectPropSupportsMultipleClipDepths";
+    c"OfxImageEffectPropMultipleClipDepths";
 pub const IE_PROP_SUPPORTS_MULTIPLE_CLIP_PARS: &CStr =
     c"OfxImageEffectPropSupportsMultipleClipPARs";
 pub const IE_PROP_FIELD_RENDER_TWICE_ALWAYS: &CStr = c"OfxImageEffectPluginPropFieldRenderTwiceAlways";
 pub const IE_PROP_SEQUENTIAL_RENDER: &CStr = c"OfxImageEffectInstancePropSequentialRender";
-pub const IE_PROP_FRAME_VARYING: &CStr = c"OfxImageEffectInstancePropFrameVarying";
+pub const IE_PROP_FRAME_VARYING: &CStr = c"OfxImageEffectFrameVarying";
 
 // --- Render action properties -----------------------------------------------
 
@@ -114,7 +116,7 @@ pub const CLIP_PROP_CONNECTED: &CStr = c"OfxImageClipPropConnected";
 /// Two doubles on a clip *instance*: the first and last frame the clip can be
 /// asked for. The panorama clamps its span to this so a walk off the end of the
 /// media is not mistaken for a cut.
-pub const CLIP_PROP_FRAME_RANGE: &CStr = c"OfxImageClipPropFrameRange";
+pub const CLIP_PROP_FRAME_RANGE: &CStr = c"OfxImageEffectPropFrameRange";
 pub const CLIP_PROP_CONTINUOUS_SAMPLES: &CStr = c"OfxImageClipPropContinuousSamples";
 pub const CLIP_PROP_UNMAPPED_COMPONENTS: &CStr = c"OfxImageClipPropUnmappedComponents";
 pub const CLIP_PROP_OPTIONAL: &CStr = c"OfxImageClipPropOptional";

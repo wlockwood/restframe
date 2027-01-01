@@ -275,8 +275,10 @@ fn process(
     let last_report = std::cell::Cell::new(Instant::now());
     let expected = Workload::of_video(&video.metadata).frames;
     let report = std::cell::RefCell::new(&mut *on_event);
+    let unpacking = video.temp_dir.clone();
     let warning = video.finish_extraction(&|unpacked| {
         timing.set(Stage::Decoding, unpacked.min(expected), expected);
+        VideoSequence::show_unpacking(timing, &unpacking, unpacked, expected);
         if last_report.get().elapsed() >= Duration::from_millis(250) {
             last_report.set(Instant::now());
             (report.borrow_mut())(BatchEvent::Working { timing: Arc::clone(timing), written: 0, total: 0 });
@@ -307,7 +309,7 @@ fn process(
         params,
     };
     let handle = start_export_timed(
-        Arc::new(MediaSequence::Video(video)), config, Arc::clone(cancel), Arc::clone(timing),
+        Arc::new(MediaSequence::Video(video)), config, Arc::clone(cancel), Arc::clone(timing), None,
     )?;
     let mut written = 0;
     let result = loop {

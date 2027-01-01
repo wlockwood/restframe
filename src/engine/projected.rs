@@ -1,22 +1,24 @@
 //! Cached whole-shot tracking and rendering for Panogif.
 use super::pipeline::{
-    FrameBuffer, FrameSource, GuiParams, PanogifStats, PipelineScratch, SubjectCrop, TrackFrame,
+    FrameBuffer, FrameSource, GuiParams, PanogifStats, PipelineScratch, ReadAhead, SubjectCrop, TrackFrame,
 };
+use rayon::prelude::*;
 use crate::math::Mat3;
 use crate::panogif::{
-    CanvasMode, CleanPlate, Diagnostic, LiveCompositeMode, LoopTrim, PlateFrame, ProjectedPlan,
+    CanvasMode, CleanPlate, Diagnostic, LiveCompositeMode, LoopTrim, PlateFrame, PlateStep, ProjectedPlan,
     Projection, SubjectExtent, PANOGIF_BUDGET_CELLS,
 };
 use crate::ofx::OfxRectI;
 use crate::params::MotionMode;
 use crate::photometric::TransferFn;
-use crate::progress::Stage;
+use crate::progress::{Progress, Stage};
 use crate::solver::{self, CameraPath, TrackSolver};
 use crate::tracking::TrackModel;
+use crate::viewer::{Grey, Painting, Pair, Scene, COMPARISON, FOOTAGE, STEADY};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct SolveKey {
     size: (usize, usize),
     len: usize,
@@ -24,7 +26,7 @@ struct SolveKey {
     affine: Option<(MotionMode, TrackModel, usize, usize)>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct PlateKey {
     projection: Projection,
     canvas: CanvasMode,
@@ -38,18 +40,21 @@ struct PlateKey {
 /// adjusting the crop does not repeat the search.
 const LOOP_ROOM: f32 = 0.25;
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct TrimKey {
     live: LiveCompositeMode,
     show_live: bool,
-    crop: bool,
+    /// The part of the canvas that was compared.
+    area: OfxRectI,
     range: (usize, usize),
 }
 
+/// What has been worked out about a shot. Copies share the large parts.
+#[derive(Clone)]
 pub(super) struct Shot {
     key: SolveKey,
-    path: CameraPath,
-    plate: Option<(PlateKey, CleanPlate)>,
+    path: Arc<CameraPath>,
+    plate: Option<(PlateKey, Arc<CleanPlate>)>,
     /// Where the subject goes on `plate`, once a crop has asked for it.
     subject: Option<Option<SubjectExtent>>,
     /// The loop last found on `plate`.
@@ -59,12 +64,78 @@ pub(super) struct Shot {
     pub stats: Option<PanogifStats>,
 }
 
+impl Shot {
+    fn plate_key(&self, params: &GuiParams) -> PlateKey {
+        let opts = options(params);
+        PlateKey {
+            projection: opts.projection,
+            canvas: opts.canvas,
+            exposure: params.panogif_exposure,
+            mesh: opts.mesh,
+            corrected: self.path.with_correction(opts.lens).lens.is_some(),
+            polish: opts.polish,
+        }
+    }
+
+    /// How many of the steps to a picture with these settings are done: the
+    /// camera path, the panorama, and the search for the subject.
+    fn steps_done(&self, key: &SolveKey, params: &GuiParams) -> usize {
+        if self.key != *key {
+            0
+        } else if self.plate.as_ref().is_none_or(|plate| plate.0 != self.plate_key(params)) {
+            1
+        } else if params.pano.follows_subject() && self.subject.is_none() {
+            2
+        } else {
+            STEPS
+        }
+    }
+
+    /// Which frames to compare in a search for a loop, and what of them. Frames
+    /// are counted from the first of the shot.
+    fn trim_key(&self, params: &GuiParams, range: &RangeInclusive<usize>) -> Option<TrimKey> {
+        let lo = self.stats.as_ref()?.run_lo as usize;
+        let plate = &self.plate.as_ref()?.1;
+        let from = (*range.start()).max(lo) - lo;
+        let to = (*range.end()).checked_sub(lo)?.min(plate.plan.frames.len() - 1);
+        if from > to {
+            return None;
+        }
+        let canvas = (plate.plan.w, plate.plan.h);
+        let subject = self.subject.flatten().filter(|_| params.pano.follows_subject());
+        let area = match (params.pano.crop, subject) {
+            (Some(crop), _) => crop.on(canvas),
+            (None, Some(subject)) => subject.crop(LOOP_ROOM, canvas),
+            (None, None) => whole(canvas),
+        };
+        Some(TrimKey {
+            live: params.pano.live,
+            show_live: params.panogif_show_live,
+            area,
+            range: (from, to),
+        })
+    }
+}
+
+const STEPS: usize = 3;
+
+/// The settings that apply, as some do nothing with the original tracker.
+fn options(params: &GuiParams) -> super::options::PanoOptions {
+    let mut opts = params.pano;
+    if opts.solver == TrackSolver::AffineLk {
+        opts.mesh = false;
+        opts.projection = Projection::Planar;
+    }
+    opts
+}
+
 pub(super) fn legacy(p: &GuiParams) -> bool {
     p.pano.solver == TrackSolver::AffineLk
         && !p.pano.polish
         && p.pano.canvas == CanvasMode::FirstWriter
         && !p.pano.full_canvas
         && !p.pano.crop_subject
+        && p.pano.crop.is_none()
         && !p.pano.trim_loop
         && p.pano.live == LiveCompositeMode::FullBox
         && p.pano.diagnostic == Diagnostic::None
@@ -91,34 +162,58 @@ impl PipelineScratch {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<LoopTrim> {
         let shot = self.shot.as_mut()?;
+        let key = shot.trim_key(params, &range)?;
         let lo = shot.stats.as_ref()?.run_lo as usize;
-        let plate = &shot.plate.as_ref()?.1;
-        let from = (*range.start()).max(lo) - lo;
-        let to = (*range.end()).checked_sub(lo)?.min(plate.plan.frames.len() - 1);
-        if from > to {
-            return None;
-        }
+        let (from, to) = key.range;
         // Without the live frame the output is one still picture.
         if !params.panogif_show_live {
             return Some(LoopTrim { first: from + lo, last: to + lo, seam: 0.0 });
         }
-        let subject = shot.subject.flatten().filter(|_| params.pano.crop_subject);
-        let key = TrimKey {
-            live: params.pano.live,
-            show_live: params.panogif_show_live,
-            crop: subject.is_some(),
-            range: (from, to),
+        let known = |shot: &Shot| shot.trim.as_ref().filter(|t| t.0 == key).map(|t| t.1);
+        let shared = self.shared.clone().filter(|_| known(shot).is_none());
+        let turn = match &shared {
+            Some(shared) => Some(shared.turn(&self.progress, cancelled)?),
+            None => None,
         };
-        if let Some((_, found)) = shot.trim.as_ref().filter(|t| t.0 == key) {
-            self.progress.reuse(&[Stage::Looping]);
-            return *found;
+        // Another render may have searched the same panorama.
+        if let Some(other) = turn.as_ref().and_then(|turn| turn.take()) {
+            let same = |a: &Shot, b: &Shot| a.key == b.key && a.plate.as_ref().map(|p| &p.0) == b.plate.as_ref().map(|p| &p.0);
+            if same(shot, &other) && known(&other).is_some() {
+                shot.trim = other.trim;
+            }
         }
-        let area = subject.map_or_else(
-            || OfxRectI { x1: 0, y1: 0, x2: plate.plan.w as i32, y2: plate.plan.h as i32 },
-            |s| s.crop(LOOP_ROOM, (plate.plan.w, plate.plan.h)),
-        );
-        let progress = &self.progress;
+        if let Some(found) = known(shot) {
+            self.progress.reuse(&[Stage::Looping]);
+            if let Some(turn) = turn {
+                turn.finish(Some(shot));
+            }
+            return found;
+        }
+        let found = Self::search_loop(shot, &self.progress, source, params, &key, lo, fps, cancelled);
+        if !cancelled() {
+            shot.trim = Some((key, found));
+        }
+        if let Some(turn) = turn {
+            turn.finish(Some(shot));
+        }
+        found.filter(|_| !cancelled())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_loop(
+        shot: &Shot,
+        progress: &Arc<Progress>,
+        source: &impl FrameSource,
+        params: &GuiParams,
+        key: &TrimKey,
+        lo: usize,
+        fps: f32,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<LoopTrim> {
+        let plate = &shot.plate.as_ref()?.1;
+        let (area, (from, to)) = (key.area, key.range);
         progress.enter(Stage::Looping);
+        let mut ahead = ReadAhead::default();
         let found = plate
             .find_loop(
                 shot.path.with_correction(params.pano.lens),
@@ -128,17 +223,41 @@ impl PipelineScratch {
                 from..=to,
                 |n| {
                     progress.advance(Stage::Looping);
+                    ahead.before(source, n + lo, to + lo + 1);
                     source.get_frame((n + lo) as isize)
                 },
+                &|n, picture| progress.viewer().offer(Stage::Looping, FOOTAGE, || {
+                    Some(Scene::Finished { image: picture()?, frame: n + lo })
+                }),
                 cancelled,
             )
             .map(|t| LoopTrim { first: t.first + lo, last: t.last + lo, ..t });
         if cancelled() {
             return None;
         }
-        shot.trim = Some((key, found));
+        if let Some(found) = &found {
+            progress.viewer().announce(Stage::Looping, COMPARISON, || {
+                let path = shot.path.with_correction(params.pano.lens);
+                let end = |n: usize| {
+                    let image = source.get_frame(n as isize)?;
+                    let drawn = plate.output(path, area, params.pano.live, n - lo, Some(&image));
+                    Grey::of_rgba(drawn.width as usize, drawn.height as usize, &drawn.data).map(Arc::new)
+                };
+                let ends = Pair {
+                    earlier: end(found.first)?,
+                    later: end(found.last + 1)?,
+                    frames: (found.first, found.last),
+                    warp: Mat3::IDENTITY,
+                };
+                Some(Scene::Looped { ends, seam: found.seam })
+            });
+        }
         found
     }
+}
+
+fn whole((w, h): (usize, usize)) -> OfxRectI {
+    OfxRectI { x1: 0, y1: 0, x2: w as i32, y2: h as i32 }
 }
 
 fn tracking_image(fb: &FrameBuffer) -> TrackFrame {
@@ -169,11 +288,7 @@ pub(super) fn render(
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<FrameBuffer> {
     let size = (current.width as usize, current.height as usize);
-    let mut opts = params.pano;
-    if opts.solver == TrackSolver::AffineLk {
-        opts.mesh = false;
-        opts.projection = Projection::Planar;
-    }
+    let opts = options(params);
     let len = source.source_len();
     let affine = (opts.solver == TrackSolver::AffineLk).then(|| {
         let (lo, hi) = scratch.traj.reach(index as i64);
@@ -191,7 +306,37 @@ pub(super) fn render(
         solver: opts.solver,
         affine,
     };
-    if !scratch.shot.as_ref().is_some_and(|s| s.key == key) {
+    let steps_done = |shot: &Shot| shot.steps_done(&key, params);
+    let own = scratch.shot.as_ref().map_or(0, steps_done);
+    let shared = scratch.shared.clone().filter(|_| own < STEPS);
+    if let Some(shared) = shared {
+        let turn = shared.turn(&scratch.progress, cancelled)?;
+        if let Some(other) = turn.take().filter(|other| steps_done(other) > own) {
+            scratch.shot = Some(other);
+        }
+        let prepared = prepare(source, params, scratch, current, &key, (lo, hi), cancelled);
+        // Even if this was cancelled, some steps may be done.
+        turn.finish(scratch.shot.as_ref());
+        prepared?;
+    } else {
+        prepare(source, params, scratch, current, &key, (lo, hi), cancelled)?;
+    }
+    draw(index, params, scratch, current, (lo, hi))
+}
+
+/// Do the steps for `params` that `scratch` has not done yet.
+fn prepare(
+    source: &impl FrameSource,
+    params: &GuiParams,
+    scratch: &mut PipelineScratch,
+    current: &FrameBuffer,
+    key: &SolveKey,
+    (lo, hi): (usize, usize),
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<()> {
+    let opts = options(params);
+    let SolveKey { size, len, affine, .. } = *key;
+    if !scratch.shot.as_ref().is_some_and(|s| s.key == *key) {
         scratch.shot = None;
         let path = if affine.is_some() {
             let mut poses = vec![Some(Mat3::IDENTITY)];
@@ -204,16 +349,25 @@ pub(super) fn render(
         } else {
             let mut frames = Vec::with_capacity(len);
             scratch.progress.set(Stage::Reading, 0, len);
-            for i in 0..len {
+            while frames.len() < len {
                 if cancelled() {
                     return None;
                 }
-                scratch.progress.set(Stage::Reading, i, len);
-                frames.push(source.get_track_frame(i as isize).or_else(|| {
-                    source
-                        .get_frame(i as isize)
-                        .map(|f| Arc::new(tracking_image(&f)))
-                }));
+                let first = frames.len();
+                scratch.progress.set(Stage::Reading, first, len);
+                if let Some(track) = source.get_track_frame(first as isize) {
+                    frames.push(Some(track));
+                } else {
+                    // Without a small copy, a few frames are shrunk side by side.
+                    let mut ahead = ReadAhead::default();
+                    ahead.before(source, first, len);
+                    let full: Vec<_> = ahead.frames().map(|i| source.get_frame(i as isize)).collect();
+                    frames.par_extend(full.into_par_iter().map(|frame| Some(Arc::new(tracking_image(&*frame?)))));
+                }
+                scratch.progress.viewer().offer(Stage::Reading, FOOTAGE, || {
+                    let image = Grey::of_track(frames[first].as_ref()?);
+                    Some(Scene::Frame { image, frame: first })
+                });
             }
             solver::solve_camera_path(
                 &frames,
@@ -225,8 +379,8 @@ pub(super) fn render(
             )?
         };
         scratch.shot = Some(Shot {
-            key,
-            path,
+            key: key.clone(),
+            path: Arc::new(path),
             plate: None,
             subject: None,
             trim: None,
@@ -238,15 +392,8 @@ pub(super) fn render(
     // The path is solved, whether just now or by an earlier render.
     scratch.progress.reuse(&[Stage::Reading, Stage::Tracking, Stage::Revisits, Stage::Optimizing]);
     let shot = scratch.shot.as_mut()?;
+    let plate_key = shot.plate_key(params);
     let path = shot.path.with_correction(opts.lens);
-    let plate_key = PlateKey {
-        projection: opts.projection,
-        canvas: opts.canvas,
-        exposure: params.panogif_exposure,
-        mesh: opts.mesh,
-        corrected: path.lens.is_some(),
-        polish: opts.polish,
-    };
     if !shot.plate.as_ref().is_some_and(|p| p.0 == plate_key) {
         shot.plate = None;
         shot.subject = None;
@@ -269,17 +416,32 @@ pub(super) fn render(
         let mut matting = (opts.canvas == CanvasMode::Ml)
             .then(|| solver::ml::Matting::new(&super::options::models_dir()?))
             .flatten();
+        let mut ahead = ReadAhead::default();
         let plate = CleanPlate::build_cancellable(
             plan,
             path,
             opts.canvas,
             params.panogif_exposure.then_some(TransferFn::Bt709),
             cancelled,
+            &mut |plate, step| {
+                let viewer = progress.viewer();
+                let scene = |state| Some(Scene::Canvas { image: Arc::new(plate.picture()), state });
+                match step {
+                    PlateStep::Landed(n) => viewer.offer(Stage::Panorama, STEADY, || {
+                        scene(Painting::Landed { frame: n + lo, outline: plate.outline(n) })
+                    }),
+                    PlateStep::Cleaning { done, total } => viewer.insist(Stage::Panorama, STEADY, || {
+                        scene(Painting::Cleaning { done, total })
+                    }),
+                    PlateStep::Cleaned => viewer.insist(Stage::Panorama, COMPARISON, || scene(Painting::Done)),
+                }
+            },
             |n| {
                 if cancelled() {
                     return Err(());
                 }
                 progress.set(Stage::Panorama, n, hi - lo + 1);
+                ahead.before(source, n + lo, hi + 1);
                 let Some(pixels) = source.get_frame((n + lo) as isize) else {
                     return Ok(None);
                 };
@@ -291,15 +453,14 @@ pub(super) fn render(
             },
         )
         .ok()??;
-        shot.plate = Some((plate_key, plate));
+        shot.plate = Some((plate_key, Arc::new(plate)));
     }
     if cancelled() {
         return None;
     }
     scratch.progress.reuse(&[Stage::Panorama]);
     let plate = &shot.plate.as_ref()?.1;
-    let plan = &plate.plan;
-    if opts.crop_subject && shot.subject.is_none() {
+    if opts.follows_subject() && shot.subject.is_none() {
         let progress = &scratch.progress;
         progress.enter(Stage::Subject);
         #[cfg(feature = "ml")]
@@ -324,15 +485,33 @@ pub(super) fn render(
         shot.subject = Some(subject);
     }
     scratch.progress.reuse(&[Stage::Subject]);
+    Some(())
+}
+
+/// Draw one frame once everything is prepared.
+fn draw(
+    index: usize,
+    params: &GuiParams,
+    scratch: &mut PipelineScratch,
+    current: &FrameBuffer,
+    (lo, hi): (usize, usize),
+) -> Option<FrameBuffer> {
+    let opts = options(params);
+    let shot = scratch.shot.as_mut()?;
+    let path = shot.path.with_correction(opts.lens);
+    let plate = &shot.plate.as_ref()?.1;
+    let plan = &plate.plan;
     scratch.progress.enter(Stage::Rendering);
-    let (area, crop) = match shot.subject.flatten().filter(|_| opts.crop_subject) {
+    let canvas = (plan.w, plan.h);
+    let (area, crop) = match shot.subject.flatten().filter(|_| opts.follows_subject()) {
+        _ if opts.crop.is_some() => (opts.crop?.on(canvas), SubjectCrop::Off),
         Some(subject) => {
-            let area = subject.crop(opts.crop_room, (plan.w, plan.h));
+            let area = subject.crop(opts.crop_room, canvas);
             let (w, h) = (area.width() as usize, area.height() as usize);
             (area, SubjectCrop::Cropped { w, h })
         }
         None => (
-            OfxRectI { x1: 0, y1: 0, x2: plan.w as i32, y2: plan.h as i32 },
+            whole(canvas),
             if opts.crop_subject { SubjectCrop::NotFound } else { SubjectCrop::Off },
         ),
     };
@@ -374,6 +553,7 @@ pub(super) fn render(
         missing_pose: plan.frames[n].is_none(),
         projection: plan.projection,
         crop,
+        area,
         lens: path.lens.map(|lens| lens.corner_shift()),
         run_lo: lo as i64,
         run_hi: hi as i64,
@@ -393,7 +573,7 @@ pub(super) fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::super::options::PanoOptions;
+    use super::super::options::{CropArea, PanoOptions};
     use super::super::pipeline::render_frame;
     use super::*;
     use std::cell::Cell;
@@ -422,7 +602,7 @@ mod tests {
     fn scrubbing_and_overlay_changes_reuse_the_plate_and_camera_path() {
         let mut fb = FrameBuffer::new(160, 96);
         let mut seed = 7u32;
-        for pixel in fb.data.chunks_exact_mut(4) {
+        for pixel in fb.data.as_chunks_mut::<4>().0 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             let l = (seed >> 24) as u8;
             pixel.copy_from_slice(&[l, l, l, 255]);
@@ -559,8 +739,26 @@ mod tests {
         let mut scratch = PipelineScratch::default();
         render_frame(0, &Walk, &params, &mut scratch).unwrap();
         assert_eq!(scratch.panogif_stats().unwrap().through, Some(7));
+        *scratch.progress.viewer().record.lock().unwrap() = Some(Vec::new());
         let found = scratch.find_loop(&Walk, &params, 0..=7, 4.0, &|| false).unwrap();
         assert!(found.first < found.last && found.last <= 7, "{found:?}");
+        let seen = scratch.progress.viewer().record.lock().unwrap().take().unwrap();
+        let (last, compared) = seen.split_last().unwrap();
+        // Each frame is shown as it will look, with the square in its place.
+        assert_eq!(compared.len(), 8);
+        for (n, picture) in compared.iter().enumerate() {
+            let Scene::Finished { image, frame } = &picture.scene else { panic!("{picture:?}") };
+            assert_eq!(*frame, n);
+            let drawn = render_frame(n, &Walk, &params, &mut scratch).unwrap();
+            assert_eq!((image.width, image.height), (drawn.width as usize, drawn.height as usize));
+            let off = image.rgba.iter().zip(&drawn.data).filter(|(a, b)| a.abs_diff(**b) > 1).count();
+            assert_eq!(off, 0, "frame {n}");
+        }
+        let Scene::Looped { ends, seam } = &last.scene else { panic!("{last:?}") };
+        assert_eq!((ends.frames, *seam), ((found.first, found.last), found.seam));
+        // The later end is the frame that would have come next.
+        let next = render_frame(found.last + 1, &Walk, &params, &mut scratch).unwrap();
+        assert_eq!(*ends.later, Grey::of_rgba(next.width as usize, next.height as usize, &next.data).unwrap());
         assert_eq!(scratch.find_loop(&Walk, &params, 0..=7, 4.0, &|| false), Some(found));
         params.panogif_show_live = false;
         let still = scratch.find_loop(&Walk, &params, 1..=6, 4.0, &|| false).unwrap();
@@ -592,5 +790,164 @@ mod tests {
         }
         assert!(widths[0] < widths[1] && widths[1] < widths[2], "{widths:?}");
         assert_eq!(widths[2], full.width as usize);
+    }
+
+    #[test]
+    fn cropping_by_hand_shows_that_part_of_the_canvas() {
+        for solver in [TrackSolver::KltRotationBa, TrackSolver::AffineLk] {
+            let mut params = GuiParams::default();
+            params.pano.solver = solver;
+            params.pano.full_canvas = true;
+            let mut scratch = PipelineScratch::default();
+            let full = render_frame(5, &Walk, &params, &mut scratch).unwrap();
+            let canvas = (full.width as usize, full.height as usize);
+            assert_eq!(scratch.panogif_stats().unwrap().area, whole(canvas));
+            let area = OfxRectI { x1: 21, y1: 13, x2: 101, y2: 75 };
+            params.pano.crop = CropArea::new(area, canvas);
+            // The crop made by hand is the one that counts.
+            params.pano.crop_subject = true;
+            let cut = render_frame(5, &Walk, &params, &mut scratch).unwrap();
+            assert_eq!((cut.width, cut.height), (80, 62));
+            let stats = scratch.panogif_stats().unwrap();
+            assert_eq!((stats.area, stats.crop, stats.canvas_w, stats.canvas_h), (area, SubjectCrop::Off, canvas.0, canvas.1));
+            assert!(scratch.shot.as_ref().unwrap().subject.is_none(), "looked for a subject");
+            for y in 0..62 {
+                let from = ((y + 13) * canvas.0 + 21) * 4;
+                assert!(cut.data[y * 320..][..320] == full.data[from..][..320], "row {y} with {solver:?}");
+            }
+            // It is no longer the progressive canvas of the original path.
+            params.pano = PanoOptions { solver: TrackSolver::AffineLk, crop: params.pano.crop, ..PanoOptions::default() };
+            assert!(!legacy(&params));
+        }
+    }
+
+    #[test]
+    fn a_loop_is_judged_by_the_part_that_is_shown() {
+        let mut params = GuiParams::default();
+        params.pano.solver = TrackSolver::KltRotationBa;
+        params.pano.canvas = CanvasMode::Medoid;
+        params.pano.trim_loop = true;
+        let mut scratch = PipelineScratch::default();
+        let full = render_frame(0, &Walk, &params, &mut scratch).unwrap();
+        let canvas = (full.width as usize, full.height as usize);
+        let seen = scratch.find_loop(&Walk, &params, 0..=7, 4.0, &|| false).unwrap();
+        // The square that moves is further down.
+        params.pano.crop = CropArea::new(OfxRectI { x1: 0, y1: 0, x2: canvas.0 as i32, y2: 30 }, canvas);
+        render_frame(0, &Walk, &params, &mut scratch).unwrap();
+        let hidden = scratch.find_loop(&Walk, &params, 0..=7, 4.0, &|| false).unwrap();
+        assert!(hidden.seam < seen.seam * 0.5, "{hidden:?} against {seen:?}");
+    }
+
+    /// A camera that turns away and comes back, over a textured wall.
+    struct Pan(Vec<Arc<FrameBuffer>>);
+
+    impl Pan {
+        fn new(frames: usize) -> Self {
+            Self((0..frames).map(|n| {
+                let turn = (n as f64 / (frames - 1) as f64 * std::f64::consts::PI).sin();
+                let (left, top) = (turn * 150.0, turn * 14.0);
+                let mut fb = FrameBuffer::new(240, 160);
+                for (i, pixel) in fb.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let (x, y) = ((i % 240) as f64 + left, (i / 240) as f64 + top);
+                    let bricks = if (x / 23.0).floor() as i64 * 7 % 5 == (y / 17.0).floor() as i64 * 3 % 5 { 60.0 } else { 0.0 };
+                    let l = 90.0 + bricks + 30.0 * (x * 0.21 + (y * 0.13).sin()).sin() + 25.0 * (y * 0.27 + x * 0.031).cos();
+                    pixel.copy_from_slice(&[l as u8, (l * 0.9) as u8, (l * 0.7) as u8, 255]);
+                }
+                Arc::new(fb)
+            }).collect())
+        }
+    }
+
+    impl FrameSource for Pan {
+        fn source_len(&self) -> usize {
+            self.0.len()
+        }
+        fn get_frame(&self, n: isize) -> Option<Arc<FrameBuffer>> {
+            self.0.get(usize::try_from(n).ok()?).cloned()
+        }
+    }
+
+    /// Render one frame while something looks at the work all the time.
+    fn watched(params: &GuiParams, source: &Pan) -> (FrameBuffer, PipelineScratch, Vec<Arc<crate::viewer::Picture>>) {
+        let mut scratch = PipelineScratch::default();
+        *scratch.progress.viewer().record.lock().unwrap() = Some(Vec::new());
+        let frame = render_frame(source.0.len() / 2, source, params, &mut scratch).unwrap();
+        let seen = scratch.progress.viewer().record.lock().unwrap().take().unwrap();
+        (frame, scratch, seen)
+    }
+
+    /// Mean difference between the two tints where the frames overlap.
+    fn mismatch(pair: &crate::viewer::Pair) -> f64 {
+        let image = crate::viewer::overlay(pair, (0.5, 0.5), 1.0, (pair.later.width, pair.later.height));
+        let both: Vec<_> = image.rgba.as_chunks::<4>().0.iter().filter(|p| p[0] != p[1] || p[1] != p[2]).collect();
+        both.iter().map(|p| f64::from(p[0].abs_diff(p[2]))).sum::<f64>() / both.len().max(1) as f64
+    }
+
+    /// The frames line up with the given warp, and not with the opposite one.
+    fn assert_lined_up(pair: &crate::viewer::Pair) {
+        let wrong = crate::viewer::Pair { warp: pair.warp.inverse(), ..pair.clone() };
+        let (right, wrong) = (mismatch(pair), mismatch(&wrong));
+        assert!(right < 12.0, "{:?} differ by {right}", pair.frames);
+        let moved = pair.warp.m[0][2].abs() * pair.later.width as f64;
+        assert!(moved < 2.0 || right * 2.0 < wrong, "{:?}: {right} against {wrong}", pair.frames);
+    }
+
+    #[test]
+    fn watching_shows_the_real_work_and_changes_nothing() {
+        let source = Pan::new(60);
+        let mut params = GuiParams { panogif: true, ..GuiParams::default() };
+        params.pano.solver = TrackSolver::KltRotationBa;
+        params.pano.canvas = CanvasMode::Medoid;
+        let alone = render_frame(30, &source, &params, &mut PipelineScratch::default()).unwrap();
+        let (frame, scratch, seen) = watched(&params, &source);
+        assert_eq!((frame.width, frame.height), (alone.width, alone.height));
+        assert!(frame.data == alone.data, "watching changed the result");
+
+        for stage in [Stage::Tracking, Stage::Revisits, Stage::Optimizing, Stage::Panorama] {
+            assert!(seen.iter().any(|p| p.stage == stage), "nothing to see of {stage:?}");
+        }
+        assert!(seen.iter().all(|p| p.clip == 60));
+        let mut solved = None;
+        for picture in &seen {
+            match &picture.scene {
+                Scene::Tracked { marks, .. } => {
+                    assert!(marks.len() > 10);
+                    assert!(marks.iter().filter(|m| m.used).count() * 10 > marks.len() * 8);
+                    assert!(marks.iter().all(|m| m.trail.iter().all(|p| (0.0..=1.0).contains(&p.0) && (0.0..=1.0).contains(&p.1))));
+                }
+                Scene::Aligned(pair) => assert_lined_up(pair),
+                Scene::Solving(solving) => solved = Some(solving),
+                Scene::Canvas { state: Painting::Landed { outline, .. }, .. } => {
+                    assert!(outline.iter().all(|p| (-0.02..1.02).contains(&p.0) && (-0.02..1.02).contains(&p.1)), "{outline:?}");
+                }
+                _ => {}
+            }
+        }
+        let solved = solved.unwrap();
+        let close = solved.pair.as_ref().expect("a pair worth showing");
+        assert!(close.gap.1 <= close.gap.0 + 0.1 && close.gap.1 < 1.0, "{:?}", close.gap);
+        assert_lined_up(&close.pair);
+        assert!(solved.now.iter().all(Option::is_some));
+        let last = seen.last().unwrap();
+        let Scene::Canvas { image, state: Painting::Done } = &last.scene else { panic!("ended on {last:?}") };
+        assert_eq!(**image, scratch.shot.as_ref().unwrap().plate.as_ref().unwrap().1.picture());
+    }
+
+    #[test]
+    fn the_affine_tracker_shows_frames_lining_up_in_both_directions() {
+        let source = Pan::new(40);
+        let mut params = GuiParams { panogif: true, ..GuiParams::default() };
+        params.pano.solver = TrackSolver::AffineLk;
+        // Rendering starts in the middle, so tracking goes back and then forward.
+        let (_, _, seen) = watched(&params, &source);
+        let pairs: Vec<_> = seen.iter().filter_map(|p| match &p.scene {
+            Scene::Aligned(pair) => Some(pair),
+            _ => None,
+        }).collect();
+        assert!(!pairs.is_empty());
+        for pair in pairs {
+            assert_eq!(pair.frames.1, pair.frames.0 + 1);
+            assert_lined_up(pair);
+        }
     }
 }

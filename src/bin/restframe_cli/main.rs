@@ -17,17 +17,14 @@ use restframe::engine::timeline::Timeline;
 use restframe::engine::export::{
     save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat, ExportProgress,
 };
-use restframe::engine::pipeline::{
-    ensure_pipeline_panorama, FrameBuffer, GuiParams, PipelineScratch,
-};
+use restframe::engine::pipeline::{render_consensus_panorama, FrameSource, GuiParams, PipelineScratch};
 use restframe::engine::sequence::{ImageSequence, MediaSequence};
 use restframe::engine::video::VideoSequence;
-use restframe::params::{FallbackFill, MotionMode};
+use restframe::params::MotionMode;
 use restframe::tracking::TrackModel;
 use restframe::engine::options::*;
 use restframe::solver::TrackSolver;
 use restframe::panogif::CanvasMode;
-use restframe::warp::{resolve, PanoSource, ResolveParams};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CliMode {
@@ -103,7 +100,7 @@ impl Default for CliArgs {
 }
 
 fn print_help() {
-    println!("Restframe CLI — Panogif & Static Panorama");
+    println!("Restframe CLI — Living panoramas from moving shots (Panogif & Static Panorama)");
     println!();
     println!("USAGE:");
     println!("    restframe-cli [OPTIONS]");
@@ -125,7 +122,7 @@ fn print_help() {
     println!("    --output-file <FILE>     Full destination output path (e.g. out.gif, out.mp4, out.tif)");
     println!("    --output-dir <DIR>       Destination output directory (default: current dir)");
     println!("    --output-name <NAME>     Base output filename (without extension)");
-    println!("    --format <FORMAT>        Export format (default: gif)");
+    println!("    --format <FORMAT>        Export format (default: gif, or png with --mode panorama)");
     println!("                             Choices: gif, mp4, mp4-h265, mov-prores, tiff, png, jpeg");
     println!();
     println!("PROCESSING OPTIONS:");
@@ -150,6 +147,8 @@ fn print_help() {
     println!("    --no-lens-correction     Never correct lens distortion. By default it is corrected in shots");
     println!("                             that show it clearly. Needs a BA solver");
     println!("    --ml-models-dir <DIR>    Directory containing optional ONNX models");
+    #[cfg(feature = "ml")]
+    println!("    --ml-check               Time the ML models on each device here, and exit");
     println!("    --motion-mode <MODE>     Motion alignment mode (default: hybrid). Others select affine-lk");
     println!("                             Choices: hybrid, estimated, analytic");
     println!("    --track-model <MODEL>    Photometric tracking model (default: auto). Others select affine-lk");
@@ -160,7 +159,8 @@ fn print_help() {
     println!("    --no-show-live           Render only accumulated background canvas");
     println!("    --bg-mode <MODE>         Canvas background fill (default: black)");
     println!("                             Choices: black, charcoal, transparent");
-    println!("    --fps <FPS>              Playback framerate for animations (default: 24.0 or from video)");
+    println!("    --fps <FPS>              Frames per second (default: 24, or that of the video). Images play at this");
+    println!("                             rate. A video keeps its speed, and frames are dropped or repeated");
     println!("    --start-frame <N>        Start frame index (0-indexed)");
     println!("    --end-frame <N>          End frame index (0-indexed)");
     println!("    --pano-span <N>          Temporal search span for consensus panorama (default: 48)");
@@ -183,7 +183,10 @@ fn parse_args() -> Result<CliArgs, String> {
         print_help();
         std::process::exit(0);
     }
+    read_args(&raw_args)
+}
 
+fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
     let mut solver_given = false;
     let mut canvas_given = false;
@@ -205,9 +208,13 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--inputs" => {
                 i += 1;
+                let first = i;
                 while i < raw_args.len() && !raw_args[i].starts_with("--") {
                     args.input_files.push(PathBuf::from(&raw_args[i]));
                     i += 1;
+                }
+                if i == first {
+                    return Err("--inputs requires at least one image file".to_string());
                 }
                 continue;
             }
@@ -250,9 +257,10 @@ fn parse_args() -> Result<CliArgs, String> {
                 }
                 let p = PathBuf::from(&raw_args[i]);
                 if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if let Some(fmt) = ExportFormat::from_str_loose(ext) {
-                        args.format = Some(fmt);
-                    }
+                    let known = ExportFormat::from_str_loose(ext);
+                    args.format = Some(known.ok_or_else(|| {
+                        format!("--output-file cannot end in .{ext}. Use .gif, .mp4, .mov, .png, .tif or .jpg")
+                    })?);
                 }
                 args.output_file = Some(p);
             }
@@ -300,6 +308,11 @@ fn parse_args() -> Result<CliArgs, String> {
                     "analytic" => args.motion_mode = MotionMode::Analytic,
                     other => return Err(format!("Unknown motion mode '{}'", other)),
                 }
+            }
+            #[cfg(feature = "ml")]
+            "--ml-check" => {
+                restframe::solver::ml::check();
+                std::process::exit(0);
             }
             "--polish-to-canvas" => args.pano.polish = true,
             "--mesh" => args.pano.mesh = true,
@@ -369,7 +382,8 @@ fn parse_args() -> Result<CliArgs, String> {
                 if i >= raw_args.len() {
                     return Err("--fps requires a number".to_string());
                 }
-                args.fps = Some(raw_args[i].parse().map_err(|_| "Invalid fps".to_string())?);
+                let fps = raw_args[i].parse().ok().filter(|fps| (0.1..=480.0).contains(fps));
+                args.fps = Some(fps.ok_or("--fps must be a number from 0.1 to 480")?);
             }
             "--start-frame" => {
                 i += 1;
@@ -406,6 +420,22 @@ fn parse_args() -> Result<CliArgs, String> {
     }
 
     check_batch_options(&args)?;
+    if let (Some(start), Some(end)) = (args.start_frame, args.end_frame) {
+        if start > end {
+            return Err(format!("--start-frame {start} comes after --end-frame {end}"));
+        }
+    }
+    if args.mode == CliMode::Panorama {
+        if args.format.is_some_and(|format| format.is_video()) {
+            return Err("--mode panorama makes one still picture. Use --format png, tiff or jpeg".into());
+        }
+        if args.motion_mode == MotionMode::Analytic {
+            return Err("--mode panorama has to follow the camera. Use --motion-mode hybrid or estimated".into());
+        }
+        if args.pano_span <= 0 {
+            return Err("--mode panorama needs a --pano-span of at least 1".into());
+        }
+    }
     if args.mode != CliMode::PanoGif && args.pano != PanoOptions::default() {
         return Err("Panogif tracking and canvas options require --mode panogif".into());
     }
@@ -476,6 +506,12 @@ fn check_batch_options(args: &CliArgs) -> Result<(), String> {
 }
 
 fn load_media_sequence(args: &CliArgs) -> Result<Arc<MediaSequence>, String> {
+    let images = |sequence: Option<ImageSequence>, error: String| {
+        let mut sequence = sequence.ok_or(error)?;
+        sequence.fps = args.fps.unwrap_or(sequence.fps);
+        Ok(Arc::new(MediaSequence::ImageSeq(sequence)))
+    };
+
     // 1. Manifest file
     if let Some(manifest_p) = &args.manifest_path {
         let file = fs::File::open(manifest_p)
@@ -492,28 +528,28 @@ fn load_media_sequence(args: &CliArgs) -> Result<Arc<MediaSequence>, String> {
         if paths.is_empty() {
             return Err("Manifest file contains no valid paths".to_string());
         }
-        let seq = ImageSequence::from_files(paths)
-            .ok_or_else(|| "Failed to load image sequence from manifest files".to_string())?;
-        return Ok(Arc::new(MediaSequence::ImageSeq(seq)));
+        return images(ImageSequence::from_files(paths), "Failed to load image sequence from manifest files".into());
     }
 
     // 2. Direct inputs
     if !args.input_files.is_empty() {
-        let seq = ImageSequence::from_files(args.input_files.clone())
-            .ok_or_else(|| "Failed to load image sequence from provided input files".to_string())?;
-        return Ok(Arc::new(MediaSequence::ImageSeq(seq)));
+        return images(
+            ImageSequence::from_files(args.input_files.clone()),
+            "Failed to load image sequence from provided input files".into(),
+        );
     }
 
     // 3. Directory
     if let Some(dir) = &args.input_dir {
-        let seq = ImageSequence::from_directory(dir)
-            .ok_or_else(|| format!("No supported image files found in directory {}", dir.display()))?;
-        return Ok(Arc::new(MediaSequence::ImageSeq(seq)));
+        return images(
+            ImageSequence::from_directory(dir),
+            format!("No supported image files found in directory {}", dir.display()),
+        );
     }
 
     // 4. Video
     if let Some(vid_p) = &args.video_path {
-        let seq = VideoSequence::open(vid_p)
+        let seq = VideoSequence::open_at(vid_p, args.fps)
             .map_err(|e| format!("Failed to open video file {}: {}", vid_p.display(), e))?;
         return Ok(Arc::new(MediaSequence::Video(seq)));
     }
@@ -584,98 +620,44 @@ fn render_static_consensus_panorama(
     sequence: Arc<MediaSequence>,
     output_path: &Path,
     params: &GuiParams,
+    range: (usize, usize),
     json_mode: bool,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let total = sequence.frame_count();
-    if total == 0 {
-        return Err("Media sequence is empty".to_string());
-    }
-
-    let reference_frame_idx = total / 2;
-    emit_progress(json_mode, 0, total, 0.0, "Analyzing motion trajectory", false, None);
-
+    const CANCELLED: &str = "Operation cancelled by host";
+    let cancelled = || cancel_flag.load(Ordering::Relaxed);
     let mut scratch = PipelineScratch::default();
-    let ref_fb = sequence
-        .get_or_load(reference_frame_idx)
-        .ok_or_else(|| "Failed to load reference frame".to_string())?;
-    let win = ref_fb.rect();
-
-    let pano_ready = ensure_pipeline_panorama(
-        sequence.as_ref(),
-        reference_frame_idx as isize,
-        win,
-        &mut scratch,
-        params,
-        Some(&cancel_flag),
-    );
-
-    if cancel_flag.load(Ordering::Relaxed) {
-        return Err("Operation cancelled by host".to_string());
+    emit_share(json_mode, 0.0, 0, 1, 0.0, "Reading the source", false, None);
+    if !sequence.wait_for(None, &scratch.progress, &cancelled) {
+        return Err(CANCELLED.to_string());
+    }
+    if let MediaSequence::Video(video) = sequence.as_ref() {
+        video.check_extraction()?;
+    }
+    let last = sequence.frame_count().checked_sub(1).ok_or("Media sequence is empty")?;
+    let range = range.0..=range.1.min(last);
+    if range.is_empty() {
+        return Err(format!("There is no frame {}. The source has {} frames, counted from 0", range.start(), last + 1));
     }
 
-    if !pano_ready || scratch.panorama.plan.is_none() {
-        return Err("Failed to generate consensus panorama for sequence".to_string());
-    }
-
-    let plan = scratch.panorama.plan.unwrap();
-    let mut dst_fb = FrameBuffer::new(plan.w as u32, plan.h as u32);
-    let src_view = ref_fb.view();
-
-    let w = plan.w;
-    let h = plan.h;
-    scratch.ensure_frame(w, h);
-
-    let PipelineScratch {
-        mask,
-        off,
-        holes,
-        accum,
-        row_start,
-        residual,
-        panorama,
-        traj,
-        ..
-    } = &mut scratch;
-
-    let pano_src = traj
-        .chain(reference_frame_idx as i64, plan.reference)
-        .and_then(|to_ref| {
-            panorama
-                .canvas_to_cells(restframe::math::Mat3::IDENTITY, to_ref.warp)
-                .map(|canvas_to_cells| PanoSource {
-                    pano: panorama,
-                    canvas_to_cells,
-                })
-        });
-
-    let rp = ResolveParams {
-        feather: params.feather,
-        fallback: FallbackFill::Transparent,
-        debug: restframe::params::DebugView::Off,
-        max_layers: 1,
-        pano: pano_src,
-        border_source: 1.0,
+    emit_share(json_mode, 0.1, 0, 1, 0.0, "Building the panorama", false, None);
+    let background = match params.panogif_bg_mode {
+        1 => [0.12, 0.12, 0.14, 1.0],
+        2 => [0.0; 4],
+        _ => [0.0, 0.0, 0.0, 1.0],
     };
-
-    resolve(
-        &dst_fb.writer(),
-        &src_view,
-        restframe::math::Mat3::IDENTITY,
-        dst_fb.rect(),
-        &mask[..w * h],
-        &off[..w * h],
-        &holes[..0],
-        &accum[..0],
-        row_start,
-        &rp,
-        residual,
+    let picture = render_consensus_panorama(
+        range, sequence.as_ref(), params, background, &mut scratch, Some(&cancel_flag),
     );
+    if cancelled() {
+        return Err(CANCELLED.to_string());
+    }
+    let picture = picture.ok_or("Failed to generate consensus panorama for sequence")?;
 
-    emit_progress(json_mode, total, total, 30.0, "Saving panorama to disk", false, None);
-    save_image_to_disk(&dst_fb, output_path)?;
+    emit_share(json_mode, 0.9, 0, 1, 0.0, "Saving panorama to disk", false, None);
+    save_image_to_disk(&picture, output_path)?;
 
-    emit_progress(json_mode, total, total, 30.0, "Done", true, None);
+    emit_progress(json_mode, 1, 1, 0.0, "Done", true, None);
     Ok(())
 }
 
@@ -879,7 +861,10 @@ fn run() -> i32 {
     if is_batch(&args) {
         return run_batch(&args, &cancel_flag);
     }
-    let format = args.format.unwrap_or(ExportFormat::Gif);
+    let format = args.format.unwrap_or(match args.mode {
+        CliMode::PanoGif => ExportFormat::Gif,
+        CliMode::Panorama => ExportFormat::PngSequence,
+    });
     let sequence = match load_media_sequence(&args) {
         Ok(s) => s,
         Err(e) => {
@@ -889,8 +874,9 @@ fn run() -> i32 {
     };
 
     let total_frames = sequence.frame_count();
-    let start_frame = args.start_frame.unwrap_or(0).min(total_frames.saturating_sub(1));
-    let end_frame = args.end_frame.unwrap_or(total_frames.saturating_sub(1)).min(total_frames.saturating_sub(1));
+    let start_frame = args.start_frame.unwrap_or(0);
+    // A video may turn out to be longer than its container says.
+    let end_frame = args.end_frame.unwrap_or(usize::MAX);
 
     // Determine output path & directory
     let (output_dir, filename, final_format) = if let Some(out_p) = &args.output_file {
@@ -919,11 +905,17 @@ fn run() -> i32 {
 
     match args.mode {
         CliMode::Panorama => {
-            let out_file = output_dir.join(format!("{}.{}", filename, final_format.extension()));
+            // The caller will look for the name it asked for, such as .tif.
+            let named = args.output_file.as_ref().filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()).and_then(ExportFormat::from_str_loose) == Some(final_format)
+            });
+            let out_file = named.cloned()
+                .unwrap_or_else(|| output_dir.join(format!("{}.{}", filename, final_format.extension())));
             if let Err(e) = render_static_consensus_panorama(
                 sequence,
                 &out_file,
                 &gui_params,
+                (start_frame, end_frame),
                 args.progress_json,
                 cancel_flag,
             ) {
@@ -994,10 +986,46 @@ fn run() -> i32 {
             handle.wait();
 
             if !args.progress_json {
-                let out_file = output_dir.join(format!("{}.{}", filename, final_format.extension()));
+                let numbered = if final_format.is_video() { "" } else { "_*" };
+                let out_file = output_dir.join(format!("{filename}{numbered}.{}", final_format.extension()));
                 println!("\nPanoGIF successfully exported to: {}", out_file.display());
             }
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(line: &str) -> Result<CliArgs, String> {
+        read_args(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn rejects_what_cannot_be_exported() {
+        for line in [
+            "--dir in --fps nan",
+            "--dir in --output-file scene.exr",
+            "--dir in --fps 0",
+            "--dir in --fps -5",
+            "--dir in --start-frame 10 --end-frame 5",
+            "--inputs --format mp4",
+            "--dir in --mode panorama --format gif",
+            "--dir in --mode panorama --output-file wide.mp4",
+            "--dir in --mode panorama --motion-mode analytic",
+            "--dir in --mode panorama --pano-span 0",
+        ] {
+            assert!(read(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_output_name_and_rate_are_taken_as_given() {
+        let args = read("--dir in --mode panorama --output-file wide.tif").unwrap();
+        assert_eq!(args.format, Some(ExportFormat::TiffSequence));
+        assert_eq!(read("--dir in --fps 12.5").unwrap().fps, Some(12.5));
+        assert!(read("--dir in --start-frame 5 --end-frame 5").is_ok());
+    }
 }

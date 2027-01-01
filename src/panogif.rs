@@ -274,6 +274,16 @@ impl PanoGif {
         self.plan.is_some() && !self.writer.is_empty()
     }
 
+    /// A small copy of the canvas, transparent where nothing has been seen.
+    #[cfg(feature = "cli")]
+    pub(crate) fn picture(&self) -> Option<crate::viewer::Color> {
+        let plan = self.plan?;
+        Some(crate::viewer::Color::sample(plan.w, plan.h, |x, y| {
+            let k = y * plan.w + x;
+            if self.writer[k] == NO_WRITER { [0; 4] } else { self.color[k].map(u8::from_f32) }
+        }))
+    }
+
     /// Highest frame folded in, or `None` when the canvas is empty.
     pub fn through(&self) -> Option<FrameIx> {
         self.through
@@ -857,10 +867,14 @@ mod projection;
 #[cfg(feature = "cli")]
 mod subject;
 #[cfg(feature = "cli")]
+pub(crate) use clean::PlateStep;
+#[cfg(feature = "cli")]
 pub use clean::{CanvasMode, CleanPlate, Diagnostic, ForegroundMask, LiveCompositeMode, PlateFrame};
 #[cfg(feature = "cli")]
 pub use looping::LoopTrim;
 #[cfg(feature = "cli")]
 pub use projection::{ProjectedPlan, Projection};
+#[cfg(feature = "cli")]
+pub(crate) use subject::even_span;
 #[cfg(feature = "cli")]
 pub use subject::{SubjectExtent, SUBJECT_SAMPLES};

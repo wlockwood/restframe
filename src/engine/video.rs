@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::pipeline::{FrameBuffer, FrameSource, TrackFrame};
+use crate::progress::{Progress, Stage};
+use super::ffmpeg::FrameSync;
+use crate::viewer::{Grey, Scene, FOOTAGE};
 
 #[derive(Clone, Debug)]
 pub struct AudioInfo {
     pub codec: String,
     pub sample_rate: u32,
     pub channels: u32,
-    pub copy_path: Option<PathBuf>,
     pub wav_path: Option<PathBuf>,
     pub wav_bytes: Option<Arc<Vec<u8>>>,
 }
@@ -42,14 +44,14 @@ const MAX_IN_MEMORY_WAV_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Single-mutex bounded LRU cache to prevent duplicate order entries and
 /// over-budget growth under concurrent Rayon prefetching.
-struct LruCache<T> {
+pub(super) struct LruCache<T> {
     map: HashMap<usize, Arc<T>>,
     order: VecDeque<usize>,
     max_entries: usize,
 }
 
 impl<T> LruCache<T> {
-    fn new(max_entries: usize) -> Self {
+    pub(super) fn new(max_entries: usize) -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
@@ -57,17 +59,17 @@ impl<T> LruCache<T> {
         }
     }
 
-    fn get(&mut self, key: usize) -> Option<Arc<T>> {
+    pub(super) fn get(&mut self, key: usize) -> Option<Arc<T>> {
         let val = Arc::clone(self.map.get(&key)?);
         self.touch(key);
         Some(val)
     }
 
-    fn contains_key(&self, key: usize) -> bool {
+    pub(super) fn contains_key(&self, key: usize) -> bool {
         self.map.contains_key(&key)
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.map.len()
     }
 
@@ -78,9 +80,9 @@ impl<T> LruCache<T> {
         self.order.push_back(key);
     }
 
-    fn insert(&mut self, key: usize, val: Arc<T>) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, val);
+    pub(super) fn insert(&mut self, key: usize, val: Arc<T>) {
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = val;
             self.touch(key);
             return;
         }
@@ -108,6 +110,8 @@ pub struct VideoSequence {
     /// the whole thing.
     track_cache: Mutex<LruCache<TrackFrame>>,
     extraction_done: Arc<AtomicBool>,
+    /// How many frames there really are. Set before `extraction_done`.
+    extracted: Arc<AtomicUsize>,
     /// Why FFmpeg stopped early. Set before `extraction_done`.
     extraction_error: Arc<Mutex<Option<String>>>,
     child_proc: Arc<Mutex<Option<std::process::Child>>>,
@@ -116,7 +120,17 @@ pub struct VideoSequence {
 impl VideoSequence {
     /// Probe and open a video file, extracting audio and initializing background frame extraction.
     pub fn open(video_path: &Path) -> Result<Self, String> {
-        let meta = probe_video(video_path)?;
+        Self::open_at(video_path, None)
+    }
+
+    /// Like [`open`](Self::open), but drop or repeat frames to reach `fps`. The
+    /// video keeps its speed and length.
+    pub fn open_at(video_path: &Path, fps: Option<f32>) -> Result<Self, String> {
+        let mut meta = probe_video(video_path)?;
+        if let Some(fps) = fps {
+            meta.fps = fps;
+            meta.frame_count = ((meta.duration_secs * f64::from(fps)).round() as usize).max(1);
+        }
 
         // A batch and the preview can open videos in the same millisecond.
         static OPENED: AtomicUsize = AtomicUsize::new(0);
@@ -133,10 +147,15 @@ impl VideoSequence {
         fs::create_dir_all(&temp_dir)
             .map_err(|e| format!("Failed to create temp directory for video: {}", e))?;
 
-        let audio = extract_audio(video_path, &temp_dir);
+        let audio = {
+            let (video, folder) = (video_path.to_path_buf(), temp_dir.clone());
+            thread::spawn(move || extract_audio(&video, &folder))
+        };
+        // `-r` shifts the picture against the sound when it changes the rate. The
+        // filter picks the nearest frames.
+        let resample = fps.map(|fps| format!("fps={fps:.6},")).unwrap_or_default();
         let fps = meta.fps;
         let mut full_meta = meta;
-        full_meta.audio = audio;
 
         // Solve the camera path at exactly the resolution level 0 would have
         // decimated to, so the tracking signal is unchanged and only the decode
@@ -152,6 +171,8 @@ impl VideoSequence {
 
         let extraction_done = Arc::new(AtomicBool::new(false));
         let extraction_flag = Arc::clone(&extraction_done);
+        let extracted = Arc::new(AtomicUsize::new(0));
+        let extracted_slot = Arc::clone(&extracted);
         let extraction_error = Arc::new(Mutex::new(None));
         let error_slot = Arc::clone(&extraction_error);
         let child_proc: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
@@ -167,27 +188,28 @@ impl VideoSequence {
             // One decode, two outputs: lossless fast-compressed delivery frames
             // (`-compression_level 1`), and uncompressed P5 greyscale PGM frames
             // at solving resolution (zero zlib encode/decode overhead).
+            let sync = FrameSync::Constant.args();
             let mut cmd = Command::new("ffmpeg");
             configure_background_command(&mut cmd);
             let spawned = cmd
                 .args(["-y", "-nostdin", "-nostats", "-loglevel", "error"])
                 .arg("-i")
                 .arg(&video_path_buf)
+                .arg("-vf")
+                .arg(format!("{resample}null"))
                 .arg("-r")
                 .arg(format!("{:.6}", fps))
-                .arg("-vsync")
-                .arg("cfr")
+                .args(sync)
                 .arg("-compression_level")
                 .arg("1")
                 .arg("-f")
                 .arg("image2")
                 .arg(&out_pattern)
                 .arg("-vf")
-                .arg(format!("scale={}:-1,format=gray", track_w))
+                .arg(format!("{resample}scale={track_w}:-1,format=gray"))
                 .arg("-r")
                 .arg(format!("{:.6}", fps))
-                .arg("-vsync")
-                .arg("cfr")
+                .args(sync)
                 .arg("-f")
                 .arg("image2")
                 .arg(&track_pattern)
@@ -239,6 +261,7 @@ impl VideoSequence {
                 failure = Some(format!("could not start FFmpeg: {e}"));
             }
             *error_slot.lock().unwrap() = failure;
+            extracted_slot.store(count_extracted(&temp_dir_clone), Ordering::Relaxed);
             extraction_flag.store(true, Ordering::Release);
         });
 
@@ -249,10 +272,11 @@ impl VideoSequence {
             && !extraction_done.load(Ordering::Relaxed)
             && start.elapsed().as_secs_f32() < 2.0
         {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        full_meta.audio = audio.join().unwrap_or_default();
 
-        if !first_frame_path.exists() && extraction_done.load(Ordering::Relaxed) {
+        if extraction_done.load(Ordering::Acquire) && !first_frame_path.exists() {
             let _ = fs::remove_dir_all(&temp_dir);
             let reason = extraction_error.lock().unwrap().take().unwrap_or_else(|| "no frames found".into());
             return Err(format!("FFmpeg could not extract any frames ({reason})"));
@@ -280,6 +304,7 @@ impl VideoSequence {
             max_cached_frames,
             track_cache: Mutex::new(LruCache::new(max_cached_track)),
             extraction_done,
+            extracted,
             extraction_error,
             child_proc,
         })
@@ -304,16 +329,8 @@ impl VideoSequence {
             check(unpacked)?;
             thread::sleep(std::time::Duration::from_millis(50));
         }
-        if let Some(reason) = self.extraction_error.lock().unwrap().take() {
-            return Err(format!("FFmpeg could not decode the whole video ({reason})"));
-        }
-        let track_path = |n: usize| self.temp_dir.join(format!("track_{:06}.pgm", n + 1));
-        let count = (0..)
-            .take_while(|&n| self.frame_path(n).exists() && track_path(n).exists())
-            .count();
-        if count == 0 {
-            return Err("FFmpeg extracted no frames".into());
-        }
+        self.check_extraction()?;
+        let count = self.frame_count();
         let (width, height) = image::image_dimensions(self.frame_path(0))
             .map_err(|e| format!("Could not read the first extracted frame: {e}"))?;
         self.metadata.width = width;
@@ -327,12 +344,51 @@ impl VideoSequence {
         }))
     }
 
+    /// Whether FFmpeg, once it has ended, unpacked the whole video.
+    pub fn check_extraction(&self) -> Result<(), String> {
+        if let Some(reason) = self.extraction_error.lock().unwrap().as_ref() {
+            return Err(format!("FFmpeg could not decode the whole video ({reason})"));
+        }
+        if self.is_extraction_done() && self.extracted.load(Ordering::Relaxed) == 0 {
+            return Err("FFmpeg extracted no frames".into());
+        }
+        Ok(())
+    }
+
+    /// The number of frames: what the container claims while they are being
+    /// unpacked, and after that what was found.
     pub fn frame_count(&self) -> usize {
+        if self.is_extraction_done() {
+            let found = self.extracted.load(Ordering::Relaxed);
+            if found > 0 {
+                return found;
+            }
+        }
         self.metadata.frame_count
     }
 
+    /// Whether a frame is whole. FFmpeg closes each file before it starts the
+    /// next, so the last one is only known to be whole at the end.
+    fn is_ready(&self, index: usize) -> bool {
+        self.is_extraction_done()
+            || (self.frame_path(index + 1).exists() && self.track_path(index + 1).exists())
+    }
+
+    /// Show the latest frame that FFmpeg has unpacked into `folder`, given how
+    /// many there are.
+    pub fn show_unpacking(progress: &Progress, folder: &Path, unpacked: usize, expected: usize) {
+        progress.viewer().set_clip(expected);
+        progress.viewer().offer(Stage::Decoding, FOOTAGE, || {
+            // The newest may still be half written.
+            let frame = unpacked.checked_sub(2)?;
+            let path = folder.join(format!("track_{:06}.pgm", frame + 1));
+            let image = Grey::of_track(&Self::load_track_file(&path, 0)?);
+            Some(Scene::Frame { image, frame })
+        });
+    }
+
     pub fn is_extraction_done(&self) -> bool {
-        self.extraction_done.load(Ordering::Relaxed)
+        self.extraction_done.load(Ordering::Acquire)
     }
 
     pub fn extracted_frame_count(&self) -> usize {
@@ -360,6 +416,23 @@ impl VideoSequence {
 
     fn frame_path(&self, index: usize) -> PathBuf {
         self.temp_dir.join(format!("frame_{:06}.png", index + 1))
+    }
+
+    fn track_path(&self, index: usize) -> PathBuf {
+        self.temp_dir.join(format!("track_{:06}.pgm", index + 1))
+    }
+
+    /// Read a file that FFmpeg may not have finished, giving it `patience`.
+    fn load_when_written<T>(&self, patience: std::time::Duration, load: impl Fn() -> Option<T>) -> Option<T> {
+        let start = std::time::Instant::now();
+        loop {
+            // Asked first, so that a file which was finished since is still read.
+            let last_try = self.is_extraction_done() || start.elapsed() >= patience;
+            match load() {
+                None if !last_try => thread::sleep(std::time::Duration::from_millis(15)),
+                result => return result,
+            }
+        }
     }
 
     fn load_track_file(path: &Path, full_width: u32) -> Option<TrackFrame> {
@@ -390,24 +463,9 @@ impl VideoSequence {
             }
         }
 
-        let path = self.temp_dir.join(format!("track_{:06}.pgm", index + 1));
-        let mut parsed = None;
-        let wait_start = std::time::Instant::now();
-        loop {
-            if path.exists() {
-                if let Some(tf) = Self::load_track_file(&path, self.metadata.width) {
-                    parsed = Some(tf);
-                    break;
-                }
-            }
-            if self.extraction_done.load(Ordering::Relaxed)
-                || wait_start.elapsed().as_millis() >= 2000
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        let fb = Arc::new(parsed?);
+        let path = self.track_path(index);
+        let patience = std::time::Duration::from_secs(2);
+        let fb = Arc::new(self.load_when_written(patience, || Self::load_track_file(&path, self.metadata.width))?);
 
         {
             let mut cache = self.track_cache.lock().unwrap();
@@ -439,19 +497,8 @@ impl VideoSequence {
         }
 
         let frame_p = self.frame_path(index);
-
-        if !frame_p.exists() && !self.extraction_done.load(Ordering::Relaxed) {
-            let start = std::time::Instant::now();
-            while !frame_p.exists()
-                && !self.extraction_done.load(Ordering::Relaxed)
-                && start.elapsed().as_millis() < 800
-            {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
-
-        let fb = Self::load_frame_file(&frame_p)?;
-        let arc_fb = Arc::new(fb);
+        let patience = std::time::Duration::from_millis(800);
+        let arc_fb = Arc::new(self.load_when_written(patience, || Self::load_frame_file(&frame_p))?);
 
         {
             let mut cache = self.cache.lock().unwrap();
@@ -462,19 +509,28 @@ impl VideoSequence {
     }
 
     pub fn prefetch_around(&self, center: usize, radius: usize) {
-        use rayon::prelude::*;
-        let total = self.frame_count();
         let capped_radius = radius.min(self.max_cached_frames.saturating_sub(2) / 2);
-        let start = center.saturating_sub(capped_radius);
-        let end = (center + capped_radius).min(total.saturating_sub(1));
+        self.prefetch_range(center.saturating_sub(capped_radius)..center + capped_radius + 1);
+    }
 
-        (start..=end).into_par_iter().for_each(|idx| {
-            let already_cached = { self.cache.lock().unwrap().contains_key(idx) };
-            if !already_cached {
-                let _ = self.get_or_load(idx);
-            }
+    /// Decode these frames in parallel, except those that FFmpeg still has to write.
+    pub fn prefetch_range(&self, frames: std::ops::Range<usize>) {
+        use rayon::prelude::*;
+        let missing: Vec<usize> = {
+            let cache = self.cache.lock().unwrap();
+            (frames.start..frames.end.min(self.frame_count())).filter(|&index| !cache.contains_key(index)).collect()
+        };
+        missing.into_par_iter().filter(|&index| self.is_ready(index)).for_each(|index| {
+            let _ = self.get_or_load(index);
         });
     }
+}
+
+/// Frames that have both their picture and their tracking copy.
+fn count_extracted(folder: &Path) -> usize {
+    (1..).take_while(|n| {
+        folder.join(format!("frame_{n:06}.png")).exists() && folder.join(format!("track_{n:06}.pgm")).exists()
+    }).count()
 }
 
 impl Drop for VideoSequence {
@@ -520,9 +576,33 @@ impl FrameSource for VideoSequence {
             self.get_or_load(index as usize)
         }
     }
+
+    fn wait_for(&self, index: Option<usize>, progress: &Progress, cancelled: &dyn Fn() -> bool) -> bool {
+        let mut unpacked = 0;
+        loop {
+            if index.map_or_else(|| self.is_extraction_done(), |index| self.is_ready(index)) {
+                return true;
+            }
+            if cancelled() {
+                return false;
+            }
+            if index.is_none() {
+                while self.frame_path(unpacked).exists() {
+                    unpacked += 1;
+                }
+                let expected = self.frame_count().max(unpacked);
+                progress.set(Stage::Decoding, unpacked, expected);
+                Self::show_unpacking(progress, &self.temp_dir, unpacked, expected);
+            }
+            thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
+    fn prefetch(&self, frames: std::ops::Range<usize>) {
+        self.prefetch_range(frames);
+    }
 }
 
-/// Probe video file parameters with ffprobe.
 /// Frames worth of RAM to keep decoded, given the video's resolution.
 ///
 /// Decoded frames are `u8` RGBA (4 bytes/px), so one 1080x1920 frame is 7.9 MB
@@ -691,6 +771,7 @@ fn parse_probe_output(out_str: &str) -> Result<(u32, u32, f32, f64, usize), Stri
     Ok((width, height, fps, duration, nb_frames))
 }
 
+/// Probe video file parameters with ffprobe.
 pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
     let mut cmd = Command::new("ffprobe");
     configure_background_command(&mut cmd);
@@ -735,7 +816,7 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
     })
 }
 
-/// Extract lossless copy and preview WAV of audio stream from video.
+/// Extract the audio of a video as a WAV, for the preview and for exports.
 pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
     let wav_path = temp_dir.join("preview.wav");
     let mut wav_cmd = Command::new("ffmpeg");
@@ -802,36 +883,10 @@ pub fn extract_audio(video_path: &Path, temp_dir: &Path) -> Option<AudioInfo> {
         }
     }
 
-    let copy_ext = match codec.as_str() {
-        "aac" => "aac",
-        "mp3" => "mp3",
-        "opus" => "opus",
-        "flac" => "flac",
-        "pcm_s16le" | "pcm_s24le" => "wav",
-        _ => "m4a",
-    };
-    let copy_path = temp_dir.join(format!("audio_copy.{}", copy_ext));
-    let mut copy_cmd = Command::new("ffmpeg");
-    configure_background_command(&mut copy_cmd);
-    let _ = copy_cmd
-        .arg("-y")
-        .arg("-i")
-        .arg(video_path)
-        .arg("-vn")
-        .arg("-c:a")
-        .arg("copy")
-        .arg(&copy_path)
-        .output();
-
     Some(AudioInfo {
         codec,
         sample_rate,
         channels,
-        copy_path: if copy_path.exists() {
-            Some(copy_path)
-        } else {
-            None
-        },
         wav_path: Some(wav_path),
         wav_bytes,
     })

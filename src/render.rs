@@ -33,14 +33,16 @@
 //! the curves. The composed matrix is what the accumulation kernel gets, so a
 //! historical sample costs exactly one 3x3 transform and one bilinear tap.
 
+use std::sync::atomic::Ordering;
+
 use crate::clip::{Clip, Image, ImageSpec, PixelDepth};
 use crate::image::{Component, ImageView};
 use crate::infill;
 use crate::tracking::{self, TrackModel};
-use crate::instance::{Cache, Instance, Scratch};
+use crate::instance::{Cache, Footage, Instance, PanoSettings, Scratch};
 use crate::math::{v2, Mat3, Vec2};
 use crate::motion::{estimate_affine_with, Pyramid};
-use crate::panorama::{self, DEFAULT_BUDGET_CELLS};
+use crate::panorama::{self, Panorama, DEFAULT_BUDGET_CELLS};
 use crate::trajectory::{frame_index, Chain, FrameIx, Link, Trajectory};
 use crate::ofx::consts::*;
 use crate::ofx::host::effect_suite;
@@ -231,10 +233,19 @@ pub fn render(effect: OfxImageEffectHandle, in_args: Props) -> OfxStatus {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // The panorama is built under one set of geometry parameters; if they have
-    // moved, every cell in it is registered to the wrong place.
-    if cache_is_stale(&cache, &src_spec) {
+    if inst.source_changed.swap(false, Ordering::AcqRel) {
+        cache.forget();
+    }
+    // The camera path and the panorama are measured in pixels of the frames as
+    // delivered, so a proxy of another size needs its own.
+    let footage = Footage {
+        bounds: src_spec.bounds,
+        depth: src_spec.depth,
+        scale: (scale.x, scale.y),
+    };
+    if cache.footage != Some(footage) {
         cache.invalidate();
+        cache.footage = Some(footage);
     }
 
     let (g, c) = (&mut *guard, &mut *cache);
@@ -247,22 +258,6 @@ pub fn render(effect: OfxImageEffectHandle, in_args: Props) -> OfxStatus {
             render_typed::<u16>(&ctx, &src_img, &src_spec, &dst_img, &dst_spec, g, c)
         }
     }
-}
-
-/// True when the cached panorama no longer describes this render.
-///
-/// The trajectory is a property of the *footage* and survives anything the user
-/// does to the controls, so it is deliberately not thrown away here. The
-/// panorama's layout, by contrast, is derived from the source frame rectangle:
-/// a resolution or proxy change moves every cell, and resampling the composite
-/// would be worse than rebuilding it. A span change is handled in
-/// `ensure_panorama` instead, which can tell "narrower because the user asked"
-/// from "narrower because the budget or the clip ran out".
-fn cache_is_stale(cache: &Cache, src_spec: &ImageSpec) -> bool {
-    let Some(plan) = cache.panorama.plan else {
-        return false;
-    };
-    plan.w < src_spec.bounds.width() as usize || plan.h < src_spec.bounds.height() as usize
 }
 
 struct Ctx<'a> {
@@ -454,7 +449,6 @@ fn ensure_links<C: Component>(
                 scratch.roll.prepare_template();
                 have_roll = true;
             }
-            if let Some(from) = dead_from {
             // Only the pair that actually failed is marked unsolvable. The walk
             // stops here because the rolling template cannot step past a break,
             // which says nothing about the pairs beyond it — and marking those
@@ -464,7 +458,9 @@ fn ensure_links<C: Component>(
             // `reach`: no panorama, no temporal fill, and a panogif canvas
             // exactly the size of the frame. They are reachable from an anchor
             // on their own side of the break, so leave them absent to be solved
-            // then.
+            // then. A host that has stopped the render may hand out no more
+            // frames, which says nothing about this pair either.
+            if let Some(from) = dead_from.filter(|_| !ctx.aborted()) {
                 traj.insert(from, Link::UNKNOWN, reference);
             }
         }
@@ -533,7 +529,7 @@ fn ensure_links<C: Component>(
                 scratch.roll.prepare_template();
                 have_roll = true;
             }
-            if let Some(from) = dead_from {
+            if let Some(from) = dead_from.filter(|_| !ctx.aborted()) {
                 // Same reasoning as the backward walk above.
                 traj.insert(from, Link::UNKNOWN, reference);
             }
@@ -560,18 +556,27 @@ fn ensure_panorama<C: Component>(
         return false;
     }
 
-    // Still inside the run we already composited, and built for the span the
-    // user is currently asking for? Then nothing to do.
-    if let Some(plan) = cache.panorama.plan {
-        if cache.panorama.contributors() > 0
-            && plan.span == p.pano_span
-            && cache.panorama.first_writer == p.pano_first_writer
-            && reference >= plan.lo
-            && reference <= plan.hi
-        {
-            return true;
-        }
+    let settings = PanoSettings {
+        span: p.pano_span,
+        first_writer: p.pano_first_writer,
+        ghost_threshold: p.ghost_threshold,
+        feather: p.feather,
+        match_exposure: p.match_exposure,
+        transform_mode: p.transform_mode,
+    };
+    if cache.pano_settings != Some(settings) {
+        cache.panorama = Panorama::new();
+        cache.pano_settings = Some(settings);
     }
+
+    // Still inside the run we already composited? Then nothing to do, unless
+    // the host stopped us half way. That one is carried on with, around the
+    // frame it was started from.
+    let kept = cache.panorama.plan.filter(|plan| (plan.lo..=plan.hi).contains(&reference));
+    if kept.is_some() && cache.panorama.complete {
+        return cache.panorama.contributors() > 0;
+    }
+    let reference = kept.map_or(reference, |plan| plan.reference);
 
     let (clip_lo, clip_hi) = ctx.clip_frame_range();
     let want_lo = (reference - p.pano_span as FrameIx).max(clip_lo);
@@ -586,20 +591,20 @@ fn ensure_panorama<C: Component>(
     let lo = want_lo.max(reach_lo);
     let hi = want_hi.min(reach_hi);
 
-    let Some(plan) = panorama::plan(
-        &cache.trajectory,
-        reference,
-        lo,
-        hi,
-        src_spec.bounds,
-        DEFAULT_BUDGET_CELLS,
-        p.pano_span,
-    ) else {
+    let Some(plan) = kept.or_else(|| {
+        panorama::plan(
+            &cache.trajectory,
+            reference,
+            lo,
+            hi,
+            src_spec.bounds,
+            DEFAULT_BUDGET_CELLS,
+            p.pano_span,
+        )
+    }) else {
         return false;
     };
-    if !cache.panorama.reset_to(plan) && cache.panorama.first_writer != p.pano_first_writer {
-        cache.panorama.clear();
-    }
+    cache.panorama.reset_to(plan);
 
     // Fold outward from the reference so the consensus anchor comes from the
     // frames whose exposure best matches the one being rendered.
@@ -624,7 +629,7 @@ fn ensure_panorama<C: Component>(
 
     for n in cache.panorama.fold_order() {
         if ctx.aborted() {
-            break;
+            return false;
         }
         let Some(chain) = cache.trajectory.chain(n, reference) else {
             continue;
@@ -657,6 +662,10 @@ fn ensure_panorama<C: Component>(
         );
     }
 
+    if ctx.aborted() {
+        return false;
+    }
+    cache.panorama.complete = true;
     cache.panorama.contributors() > 0
 }
 
@@ -717,15 +726,15 @@ fn render_typed<C: Component>(
     }
 
     {
-        let Scratch { mask, holes, .. } = &mut *scratch;
+        let Scratch { mask, holes, row_start, .. } = &mut *scratch;
         build_hole_list(mask, holes);
+        build_row_index(holes, w, h, row_start);
     }
     let n_holes = scratch.holes.len();
     scratch.ensure_holes(n_holes);
 
     if n_holes == 0 {
         let rp = ResolveParams {
-            feather,
             fallback: p.fallback,
             debug: p.debug,
             max_layers: 1,
@@ -757,18 +766,9 @@ fn render_typed<C: Component>(
         return OFX_STAT_OK;
     }
 
-    {
+    if p.fallback.copies_nearest() {
         let Scratch { mask, off, dt, .. } = &mut *scratch;
-        // A `false` return means no native pixel exists to extend from; `off` is
-        // then all sentinel and `resolve` falls back to transparent rather than
-        // treating it as a real offset.
-        let _reachable = distance_transform_with_scratch(mask, w, h, off, dt);
-    }
-    {
-        let Scratch {
-            holes, row_start, ..
-        } = &mut *scratch;
-        build_row_index(holes, w, h, row_start);
+        let _ = distance_transform_with_scratch(mask, w, h, off, dt);
     }
 
     // ---- Camera path ------------------------------------------------------
@@ -788,7 +788,8 @@ fn render_typed<C: Component>(
         m => m,
     };
     if cache.track_effective != Some(model) {
-        cache.trajectory.clear();
+        // The panorama is placed by the path it was built with.
+        cache.invalidate();
         cache.track_effective = Some(model);
     }
 
@@ -959,6 +960,8 @@ fn render_typed<C: Component>(
                         tracking::prepare(&mut cand_t, candidate, &src, None);
                         tracking::prepare(&mut cand_i, candidate, &hist, None);
                         cand_t.prepare_template();
+                        // The cycle check solves the other way round as well.
+                        cand_i.prepare_template();
                         let scored = tracking::solve_and_score(
                             candidate,
                             &cand_t,
@@ -1061,7 +1064,6 @@ fn render_typed<C: Component>(
         &accum[..n_holes],
         row_start,
         &ResolveParams {
-            feather,
             fallback: p.fallback,
             debug: p.debug,
             max_layers,

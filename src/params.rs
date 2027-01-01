@@ -79,6 +79,13 @@ pub enum FallbackFill {
     Diffuse = 3,
 }
 
+impl FallbackFill {
+    /// Needs to know which native pixel is nearest.
+    pub fn copies_nearest(self) -> bool {
+        matches!(self, FallbackFill::Extend | FallbackFill::Mirror)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum DebugView {
     Off = 0,
@@ -537,8 +544,8 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
         common(
             &p,
             c"Seam Feather",
-            c"Width in pixels of the cross-fade at the boundary between native and reconstructed \
-              pixels, and at the edge of each contributing frame.",
+            c"Width in pixels over which each contributing frame fades out towards its edge, so \
+              that one runs into the next without a visible seam.",
             G_BLEND,
         );
         p.set_double(PARAM_PROP_DEFAULT, 0, 12.0);
@@ -603,6 +610,7 @@ pub fn describe(set: OfxParamSetHandle) -> OfxStatus {
             P_TEMPORAL_DECAY,
             P_NEAREST_PRIORITY,
             P_PANO_SPAN,
+            P_PANO_FIRST_WRITER,
             P_BORDER_SOURCE,
             P_GHOST_THRESHOLD,
             P_FEATHER,

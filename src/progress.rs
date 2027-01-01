@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::viewer::Viewer;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Decoding,
@@ -39,7 +41,8 @@ impl Stage {
         }
     }
 
-    fn setup(self) -> bool {
+    /// Whether this comes before the first finished frame.
+    pub fn setup(self) -> bool {
         matches!(
             self,
             Self::Decoding
@@ -72,6 +75,7 @@ impl PhasePlan {
     }
 }
 
+#[derive(Clone)]
 struct Phase {
     plan: PhasePlan,
     done: usize,
@@ -168,7 +172,7 @@ impl Run {
 }
 
 #[derive(Default)]
-pub struct Progress(Mutex<Run>);
+pub struct Progress(Mutex<Run>, Viewer);
 
 pub struct PhaseProgress {
     pub stage: Stage,
@@ -197,7 +201,12 @@ impl Progress {
             start: Some(Instant::now()),
             phases: plan.into_iter().map(Phase::from).collect(),
             ..Run::default()
-        }))
+        }), Viewer::default())
+    }
+
+    /// Pictures of the work, for a window that wants to show them.
+    pub fn viewer(&self) -> &Viewer {
+        &self.1
     }
 
     /// Reports completed units in a setup phase. A zero total denotes an
@@ -249,6 +258,37 @@ impl Progress {
         }
     }
 
+    /// Show the preparation another job is doing as if it were this one's, for a
+    /// job that waits for the result.
+    pub fn follow(&self, other: &Progress) {
+        // Each job unpacks its source, or waits for that, by itself.
+        let shared = |stage: Stage| stage.setup() && stage != Stage::Decoding;
+        let (phases, active) = {
+            let run = other.0.lock().unwrap();
+            let phases: Vec<_> = run.phases.iter()
+                .filter(|p| shared(p.plan.stage) && (p.visited || p.skipped))
+                .cloned().collect();
+            (phases, run.active.map(|(index, since)| (run.phases[index].plan.stage, since)))
+        };
+        let mut run = self.0.lock().unwrap();
+        if run.end.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        run.start.get_or_insert(now);
+        run.first.get_or_insert(now);
+        run.close_phase(now, false);
+        for phase in phases {
+            match run.phases.iter_mut().find(|own| own.plan.stage == phase.plan.stage) {
+                Some(own) => *own = phase,
+                None => run.phases.push(phase),
+            }
+        }
+        if let Some((stage, since)) = active.filter(|active| shared(active.0)) {
+            run.active = run.phases.iter().position(|p| p.plan.stage == stage).map(|index| (index, since));
+        }
+    }
+
     pub fn pause(&self) {
         self.0.lock().unwrap().close_phase(Instant::now(), false);
     }
@@ -272,6 +312,7 @@ impl Progress {
     }
 
     /// The phases as planned so far.
+    #[cfg(feature = "cli")]
     pub(crate) fn plan(&self) -> Vec<PhasePlan> {
         self.0.lock().unwrap().phases.iter().map(|phase| phase.plan).collect()
     }

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" role="img" aria-label="Restframe">
+  <defs>
+    <linearGradient id="rf-logo-indigo" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="640" height="160" rx="20" fill="#0B0D14"/>
+  <rect x="1.5" y="1.5" width="637" height="157" rx="18.5" fill="none" stroke="#1E2433" stroke-width="1.5"/>
+
+  <!-- Geometric mark -->
+  <g transform="translate(56 26)">
+    <!-- Corner registration ticks -->
+    <g stroke="#CBD5E1" stroke-width="2" stroke-linecap="round" opacity="0.85">
+      <line x1="12" y1="14" x2="12" y2="26"/>
+      <line x1="6" y1="20" x2="18" y2="20"/>
+      <line x1="136" y1="14" x2="136" y2="26"/>
+      <line x1="130" y1="20" x2="142" y2="20"/>
+      <line x1="12" y1="82" x2="12" y2="94"/>
+      <line x1="6" y1="88" x2="18" y2="88"/>
+      <line x1="136" y1="82" x2="136" y2="94"/>
+      <line x1="130" y1="88" x2="142" y2="88"/>
+    </g>
+
+    <!-- Stationary rectilinear reference frame -->
+    <rect x="22" y="28" width="104" height="52" fill="none" stroke="#FFFFFF" stroke-width="4.5" stroke-linejoin="miter"/>
+
+    <!-- Tilted moving camera frame -->
+    <g transform="rotate(-7.5 74 54)">
+      <rect x="22" y="28" width="104" height="52" fill="none" stroke="url(#rf-logo-indigo)" stroke-width="4.5" stroke-linejoin="miter"/>
+    </g>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="236" y="101" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="64" font-weight="600" letter-spacing="-1.5">Restframe</text>
+</svg>

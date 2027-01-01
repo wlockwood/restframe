@@ -160,7 +160,7 @@ fn render_phases(
             _ => 0.0015 + 0.0060 * pixels,
         };
         plan.push(PhasePlan::new(Stage::Panorama, background_frames, background_seconds));
-        if projected && params.pano.crop_subject {
+        if projected && params.pano.follows_subject() {
             let samples = source_frames.min(crate::panogif::SUBJECT_SAMPLES);
             plan.push(PhasePlan::new(Stage::Subject, samples, 0.010 * pixels));
         }

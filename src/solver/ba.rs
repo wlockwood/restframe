@@ -163,8 +163,8 @@ impl<const D: usize> System<D> {
 
     fn solve(&mut self, damping: f64, cancel: &dyn Fn() -> bool) -> Vec<[f64; D]> {
         for matrix in &mut self.diag {
-            for i in 0..D {
-                matrix[i][i] += damping * matrix[i][i].max(1e-5);
+            for (i, row) in matrix.iter_mut().enumerate() {
+                row[i] += damping * row[i].max(1e-5);
             }
         }
         let inverse: Vec<_> = self
@@ -347,14 +347,16 @@ pub(super) const MAX_ITERATIONS: usize = 16;
 /// Sparse LM over direct frame poses. Relative reprojections compare each
 /// bearing in the two cameras that actually observed it, so anchor-plane
 /// horizons are irrelevant even on a full-circle pan.
+///
+/// `iteration` gets the state before each step and its cost.
 pub(super) fn optimize<const D: usize>(
     state: &mut State,
     edges: &[Link],
     anchor: usize,
     cutoff: f64,
     cancel: &dyn Fn() -> bool,
-    mut iteration: impl FnMut(usize),
-) -> usize {
+    mut iteration: impl FnMut(usize, &State, f64),
+) -> (usize, f64) {
     let mut damping = 1e-4;
     let mut score = cost(state, edges, cutoff);
     let mut attempted = 0;
@@ -362,7 +364,7 @@ pub(super) fn optimize<const D: usize>(
         if cancel() || !score.is_finite() {
             break;
         }
-        iteration(i);
+        iteration(i, state, score);
         attempted += 1;
         let step = linearize::<D>(state, edges, anchor, cutoff, cancel).solve(damping, cancel);
         let mut trial = state.clone();
@@ -379,10 +381,12 @@ pub(super) fn optimize<const D: usize>(
         if next <= score {
             *state = trial;
             damping = (damping * 0.3).max(1e-10);
-            if score - next < (score * 1e-8).max(1e-15) {
+            let gained = score - next;
+            let enough = (score * 1e-8).max(1e-15);
+            score = next;
+            if gained < enough {
                 break;
             }
-            score = next;
         } else {
             damping *= 10.0;
             if damping > 10.0 {
@@ -390,5 +394,5 @@ pub(super) fn optimize<const D: usize>(
             }
         }
     }
-    attempted
+    (attempted, score)
 }

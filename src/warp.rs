@@ -18,7 +18,7 @@ use crate::panorama::{blend_sources, Panorama};
 use crate::params::{DebugView, FallbackFill};
 use crate::photometric::Correction;
 use crate::stitch::{
-    depth_heat, is_unreachable, seam_blend, Accum, DEBUG_FILLED,
+    depth_heat, seam_blend, Accum, DEBUG_FILLED,
     DEBUG_ORIGIN_BOTH, DEBUG_ORIGIN_NEAREST, DEBUG_ORIGIN_PANORAMA, DEBUG_UNFILLED, HOLE, NATIVE,
 };
 
@@ -49,6 +49,7 @@ fn canvas_centre(win: &OfxRectI, w: usize, i: usize) -> (f64, f64) {
 /// 4 half-spaces of `contains_footprint(px, py, 0.0)`, returning a half-open
 /// column range `[lo, hi)` clipped to `[0, w]`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn clip_affine_row(
     x0: f64,
     y0: f64,
@@ -183,6 +184,7 @@ pub fn mark_coverage<C: Component>(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn t_clamp_mid(
     x0: f64,
     y0: f64,
@@ -330,7 +332,6 @@ pub struct PanoSource<'a> {
 }
 
 pub struct ResolveParams<'a> {
-    pub feather: f32,
     pub fallback: FallbackFill,
     pub debug: DebugView,
     pub max_layers: u32,
@@ -345,6 +346,8 @@ pub struct ResolveParams<'a> {
 /// Native and reconstructed pixels are produced in the same scanline loop:
 /// `row_start` slices the (ascending) hole list per row so the accumulator is
 /// read as a linear stream, and the destination row is touched exactly once.
+///
+/// `off` is read only if the fallback [copies the nearest pixel](FallbackFill::copies_nearest).
 ///
 /// `residual` is set to 1 for every pixel no source could cover, which is what
 /// [`crate::infill::diffuse_into`] then interpolates. It is an output only.
@@ -378,9 +381,10 @@ pub fn resolve<C: Component>(
     let debug_off = p.debug == DebugView::Off;
     let want_depth = p.debug == DebugView::TemporalDepth;
     let need_residual = p.fallback == FallbackFill::Diffuse && debug_off;
+    let nothing_native = holes.len() == w * h;
 
-    // Sample the current frame at a canvas offset — used for the seam
-    // cross-fade, the Extend fallback and the Mirror fallback.
+    // Sample the current frame at a canvas offset, for the Extend and Mirror
+    // fallbacks.
     let native_at = |cx: f64, cy: f64| -> Rgba {
         if is_identity {
             let x = (cx - 0.5) as i32;
@@ -468,8 +472,6 @@ pub fn resolve<C: Component>(
                 &Accum::EMPTY
             };
 
-            let o = off[i];
-
             // Two independent reconstructions of this pixel. The streaming path
             // knows what was here a few frames ago; the panorama knows what is
             // usually here. `border_source` decides which the user wants, and
@@ -497,7 +499,7 @@ pub fn resolve<C: Component>(
 
             let color = if let Some(fill) = merged {
                 fill
-            } else if is_unreachable(o) {
+            } else if nothing_native {
                 // No native pixel exists anywhere in the render window, so there
                 // is nothing to extend, mirror or diffuse from.
                 if let Some(r) = res.as_deref_mut() {
@@ -505,6 +507,7 @@ pub fn resolve<C: Component>(
                 }
                 [0.0, 0.0, 0.0, 0.0]
             } else {
+                let o = if p.fallback.copies_nearest() { off[i] } else { [0, 0] };
                 match p.fallback {
                     FallbackFill::Diffuse => {
                         // Left for the diffusion pass; transparent is only a

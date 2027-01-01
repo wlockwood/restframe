@@ -517,9 +517,9 @@ mod tests {
         let mut path = CameraPath::from_affine(vec![Some(Mat3::IDENTITY); 9], (200, 100));
         path.focal = 180.;
         path.sweep = PI;
-        for i in 0..9 {
+        for (i, rotation) in path.rotations.iter_mut().enumerate().take(9) {
             let (s, c) = (i as f64 * PI / 12.).sin_cos();
-            path.rotations[i] = Some(Mat3 {
+            *rotation = Some(Mat3 {
                 m: [[1., 0., 0.], [0., c, s], [0., -s, c]],
             });
         }

@@ -233,7 +233,6 @@ fn panorama_fills_a_rotated_border_with_the_right_pixels() {
         &accum,
         &row_start,
         &ResolveParams {
-            feather,
             fallback: FallbackFill::Transparent,
             debug: DebugView::Off,
             max_layers: pano.contributors() as u32,
@@ -325,7 +324,6 @@ fn the_same_border_is_empty_with_no_panorama_and_no_neighbours() {
         &accum,
         &row_start,
         &ResolveParams {
-            feather: 2.0,
             fallback: FallbackFill::Transparent,
             debug: DebugView::Off,
             max_layers: 1,

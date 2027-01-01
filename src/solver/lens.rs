@@ -575,7 +575,7 @@ mod tests {
     #[test]
     #[ignore = "a wider sweep of the same cases, for when the thresholds change"]
     fn random_shots_are_judged_correctly() {
-        let runs: Vec<_> = (1..=10u32).flat_map(|seed| [2e-4, 8e-4].map(|noise| (seed * 0x9e37_79b9, noise))).collect();
+        let runs: Vec<_> = (1..=10u32).flat_map(|seed| [2e-4, 8e-4].map(|noise| (seed.wrapping_mul(0x9e37_79b9), noise))).collect();
         let (mut wrong, mut missed) = (Vec::new(), 0);
         let results: Vec<_> = runs.par_iter().flat_map(|&(seed, noise)| {
             undistorted().into_par_iter().map(move |(name, scene)| (name, Scene { seed, noise, ..scene }))
@@ -620,7 +620,7 @@ mod tests {
         let lens = estimate(&graph, SIZE, &|| false).unwrap();
         let mut straight = graph.straightened(lens);
         assert_eq!(straight.links.len(), graph.links.len());
-        let state = super::super::fit_path(&mut straight, Scene::FRAMES, 0, &|| false, &Default::default());
+        let state = super::super::fit_path(&mut straight, Scene::FRAMES, 0, &|| false, &mut |_, _, _, _, _| {});
         assert!(state.rotational);
         assert!((state.focal - 0.8).abs() < 0.004, "{}", state.focal);
         let path = super::super::output(straight, state, SIZE, Some(lens));
@@ -629,5 +629,49 @@ mod tests {
         for &(x, y) in &path.inliers[0] {
             assert!((0.0..1920.0).contains(&x) && (0.0..1080.0).contains(&y));
         }
+    }
+
+    #[test]
+    fn both_solves_can_be_watched() {
+        use crate::engine::pipeline::TrackFrame;
+        use crate::progress::Progress;
+        use crate::viewer::Scene as View;
+        use super::super::{fit_path, watch::Solve};
+        use std::sync::Arc;
+
+        let mut graph = Scene { k: -0.2, ..Scene::default() }.graph();
+        let lens = estimate(&graph, SIZE, &|| false).unwrap();
+        let mut straight = graph.straightened(lens);
+        let (width, height) = (SIZE.0 as u32 / 8, SIZE.1 as u32 / 8);
+        let frames: Vec<_> = (0..Scene::FRAMES).map(|n| {
+            let luma = (0..(width * height) as usize).map(|i| (i * 7 + n * 13) as u8).collect();
+            Some(Arc::new(TrackFrame { width, height, scale: 8.0, luma }))
+        }).collect();
+
+        let progress = Progress::default();
+        progress.viewer().look();
+        let mut done = 0.0;
+        for (turn, (graph, lens)) in [(&mut graph, None), (&mut straight, Some(lens))].into_iter().enumerate() {
+            let mut solve = Solve::new(&progress, &frames, lens, (turn, 2));
+            fit_path(graph, Scene::FRAMES, 0, &|| false, &mut |step, last, graph, state, score| {
+                solve.step(step, last, graph, state, score);
+                let run = progress.snapshot().unwrap();
+                let now = run.phases[0].done as f64 / run.phases[0].total as f64;
+                assert!(now >= done && now < 1.0, "went from {done} to {now}");
+                done = now;
+            });
+            let picture = progress.viewer().look().unwrap();
+            let View::Solving(solving) = &picture.scene else { panic!("{picture:?}") };
+            assert_eq!(solving.lens, lens.is_some());
+            assert_eq!(solving.now.len(), Scene::FRAMES);
+            assert!(!solving.outlines.is_empty());
+            assert!(solving.trend[0] == 1.0 && solving.trend.last().unwrap() <= &1.0);
+            let gap = solving.pair.as_ref().unwrap().gap;
+            assert!(gap.1.is_finite() && gap.1 <= gap.0 + 1.0, "{gap:?}");
+            if lens.is_some() {
+                assert!(gap.1 < 1.5, "{gap:?}");
+            }
+        }
+        assert!(done > 0.9);
     }
 }

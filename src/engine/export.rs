@@ -1,23 +1,25 @@
 //! Batch export worker for saving processed videos and image sequences with retained audio.
 
 use crate::progress::{PhasePlan, Progress, Stage};
-use super::timing::{export_phases, render_plan, Workload};
+use crate::viewer::{Color, Scene, FOOTAGE};
+use super::timing::{export_phases, render_plan, unpack_seconds, Workload};
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
 use super::pipeline::{
-    render_frame_cancellable, FrameBuffer, GuiParams, PipelineScratch, SubjectCrop,
+    render_frame_cancellable, FrameBuffer, FrameSource, GuiParams, PipelineScratch, ReadAhead, SubjectCrop,
 };
 use super::sequence::MediaSequence;
+use super::shared::SharedSetup;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportFormat {
@@ -79,6 +81,7 @@ pub struct ExportConfig {
     pub format: ExportFormat,
     pub retain_audio: bool,
     pub start_frame: usize,
+    /// Inclusive. Anything past the end, such as `usize::MAX`, stands for the end.
     pub end_frame: usize,
     pub params: GuiParams,
 }
@@ -184,19 +187,42 @@ pub fn start_export_cancellable(
     config: ExportConfig,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<ExportHandle, String> {
-    start_export_timed(sequence, config, cancel_flag, Arc::new(Progress::new(Vec::new())))
+    start_export_timed(sequence, config, cancel_flag, Arc::new(Progress::new(Vec::new())), None)
+}
+
+/// Export with the camera path and panorama that a preview of `sequence` has
+/// made or is making, as far as the settings are the same.
+pub fn start_export_shared(
+    sequence: Arc<MediaSequence>,
+    config: ExportConfig,
+    setup: Arc<SharedSetup>,
+) -> Result<ExportHandle, String> {
+    start_export_timed(sequence, config, Arc::default(), Arc::new(Progress::new(Vec::new())), Some(setup))
 }
 
 /// Export as the last part of work that `timing` already covers.
 pub(super) fn start_export_timed(
     sequence: Arc<MediaSequence>,
-    config: ExportConfig,
+    mut config: ExportConfig,
     cancel_flag: Arc<AtomicBool>,
     timing: Arc<Progress>,
+    setup: Option<Arc<SharedSetup>>,
 ) -> Result<ExportHandle, String> {
+    if config.start_frame > config.end_frame {
+        return Err(format!(
+            "There is nothing to export, because the first frame ({}) comes after the last ({})",
+            config.start_frame, config.end_frame,
+        ));
+    }
     if !config.output_dir.exists() {
         fs::create_dir_all(&config.output_dir)
             .map_err(|e| format!("Failed to create output directory: {}", e))?;
+    }
+
+    // Until the video is unpacked, its length is only what the container claims.
+    // Going up to that means going up to the end, wherever it turns out to be.
+    if sequence.extraction_status().is_some_and(|(_, claimed, done)| !done && config.end_frame.saturating_add(1) >= claimed) {
+        config.end_frame = usize::MAX;
     }
 
     let cancel_flag_thread = Arc::clone(&cancel_flag);
@@ -208,7 +234,7 @@ pub(super) fn start_export_timed(
     let worker_frames = encoded_frames.clone();
     let worker = thread::spawn(move || {
         crate::priority::lower_current_thread_priority();
-        let success = run_export(sequence, config, cancel_flag_thread, tx, &worker_timing, worker_frames);
+        let success = run_export(sequence, config, cancel_flag_thread, tx, &worker_timing, worker_frames, setup);
         worker_timing.finish(success);
     });
 
@@ -222,8 +248,14 @@ pub(super) fn start_export_timed(
 }
 
 fn export_plan(sequence: &MediaSequence, config: &ExportConfig) -> Vec<PhasePlan> {
-    let frames = config.end_frame.saturating_sub(config.start_frame) + 1;
-    let mut plan = render_plan(&config.params, sequence, config.start_frame, frames);
+    let end = config.end_frame.min(sequence.frame_count().saturating_sub(1));
+    let frames = end.saturating_sub(config.start_frame) + 1;
+    let mut plan = Vec::new();
+    if let Some((unpacked, expected, false)) = sequence.extraction_status() {
+        let left = expected.saturating_sub(unpacked);
+        plan.push(PhasePlan::new(Stage::Decoding, left, unpack_seconds(Workload::of(sequence).pixels)));
+    }
+    plan.extend(render_plan(&config.params, sequence, config.start_frame, frames));
     plan.extend(export_phases(&config.params, config.format, &Workload::of(sequence), frames));
     plan
 }
@@ -236,67 +268,136 @@ pub fn run_export_thread(
 ) {
     let timing = Arc::new(Progress::new(export_plan(&sequence, &config)));
     let encoded_frames = config.format.is_video().then(|| Arc::new(AtomicUsize::new(0)));
-    let success = run_export(sequence, config, cancel_flag, progress_tx, &timing, encoded_frames);
+    let success = run_export(sequence, config, cancel_flag, progress_tx, &timing, encoded_frames, None);
     timing.finish(success);
 }
 
 fn run_export(
     sequence: Arc<MediaSequence>,
-    mut config: ExportConfig,
+    config: ExportConfig,
     cancel_flag: Arc<AtomicBool>,
     progress_tx: Sender<ExportProgress>,
     timing: &Arc<Progress>,
     encoded_frames: Option<Arc<AtomicUsize>>,
+    setup: Option<Arc<SharedSetup>>,
 ) -> bool {
-    let mut total = (config.end_frame.saturating_sub(config.start_frame) + 1).max(1);
+    let mut report = Report {
+        sender: progress_tx,
+        started: Instant::now(),
+        written: 0,
+        total: config.end_frame.saturating_sub(config.start_frame).saturating_add(1),
+    };
+    let result = export_frames(&sequence, config, &cancel_flag, &mut report, timing, encoded_frames, setup);
+    timing.finish(result.is_ok());
+    let error = result.err().map(|reason| {
+        if cancel_flag.load(Ordering::Relaxed) { "Export cancelled by user".into() } else { reason }
+    });
+    let success = error.is_none();
+    report.send(true, error);
+    success
+}
+
+/// What the window or the command line hears about an export.
+struct Report {
+    sender: Sender<ExportProgress>,
+    started: Instant,
+    written: usize,
+    total: usize,
+}
+
+impl Report {
+    fn send(&self, is_complete: bool, error: Option<String>) {
+        let elapsed = self.started.elapsed().as_secs_f32();
+        let fps = if error.is_none() && elapsed > 0.0 { self.written as f32 / elapsed } else { 0.0 };
+        let _ = self.sender.send(ExportProgress { current: self.written, total: self.total, fps, is_complete, error });
+    }
+}
+
+/// A file that is deleted however the export ends.
+struct TemporaryFile(PathBuf);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Where the sound of a source can be read from, if it has any. The demo clip
+/// only has it in memory, so it is written out for as long as the guard lives.
+fn audio_file(sequence: &MediaSequence) -> Option<(PathBuf, Option<TemporaryFile>)> {
+    let audio = sequence.audio_info()?;
+    if let Some(path) = &audio.wav_path {
+        return Some((path.clone(), None));
+    }
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    let name = format!("restframe_exp_audio_{}_{}.wav", std::process::id(), WRITTEN.fetch_add(1, Ordering::Relaxed));
+    let file = TemporaryFile(std::env::temp_dir().join(name));
+    fs::write(&file.0, audio.wav_bytes.as_ref()?.as_ref()).ok()?;
+    Some((file.0.clone(), Some(file)))
+}
+
+/// An error is only worth its text if the export was not cancelled.
+fn export_frames(
+    sequence: &Arc<MediaSequence>,
+    mut config: ExportConfig,
+    cancel_flag: &Arc<AtomicBool>,
+    report: &mut Report,
+    timing: &Arc<Progress>,
+    encoded_frames: Option<Arc<AtomicUsize>>,
+    setup: Option<Arc<SharedSetup>>,
+) -> Result<(), String> {
+    let cancelled = || cancel_flag.load(Ordering::Relaxed);
+    const CANCELLED: &str = "Export cancelled by user";
+    if !sequence.wait_for(None, timing, &cancelled) {
+        return Err(CANCELLED.into());
+    }
+    if let MediaSequence::Video(video) = sequence.as_ref() {
+        video.check_extraction()?;
+    }
+    let count = sequence.frame_count();
+    if config.start_frame >= count {
+        return Err(format!("There is no frame {}. The source has {count} frames, counted from 0", config.start_frame));
+    }
+    config.end_frame = config.end_frame.min(count - 1);
+    report.total = config.end_frame - config.start_frame + 1;
+
     let mut scratch = PipelineScratch::default();
+    scratch.shared = setup;
     scratch.progress = Arc::clone(timing);
     timing.enter(Stage::Rendering);
-    let start_time = Instant::now();
-    let mut processed = 0;
 
     let is_video = config.format.is_video();
     let mut first = if config.params.panogif {
-        let Some(mut frame) = render_frame_cancellable(config.start_frame, sequence.as_ref(),
-            &config.params, &mut scratch, Some(&cancel_flag)) else {
-            let _ = progress_tx.send(ExportProgress {
-                current: 0, total, fps: 0.0, is_complete: true,
-                error: Some(if cancel_flag.load(Ordering::Relaxed) {
-                    "Export cancelled by user".into()
-                } else { "Could not build the panorama".into() }),
-            });
-            return false;
-        };
+        let mut frame = render_frame_cancellable(config.start_frame, sequence.as_ref(),
+            &config.params, &mut scratch, Some(cancel_flag)).ok_or("Could not build the panorama")?;
         timing.advance(Stage::Rendering);
         if config.params.pano.trim_loop {
             let fps = sequence.fps();
             let found = scratch.find_loop(sequence.as_ref(), &config.params,
-                config.start_frame..=config.end_frame, fps,
-                &|| cancel_flag.load(Ordering::Relaxed));
+                config.start_frame..=config.end_frame, fps, &cancelled);
             match found {
                 Some(found) => {
                     eprintln!("Trim for loop: {}.", found.describe(fps));
                     let moved = found.first != config.start_frame;
                     config.start_frame = found.first;
                     config.end_frame = found.last;
-                    total = found.frames();
+                    let total = found.frames();
+                    report.total = total;
                     // The first frame was already rendered once to size the panorama.
                     for (stage, frames) in [(Stage::Rendering, total + usize::from(moved)), (Stage::Writing, total)] {
-                        if let Some(phase) = export_plan(&sequence, &config).into_iter().find(|p| p.stage == stage) {
+                        if let Some(phase) = export_plan(sequence, &config).into_iter().find(|p| p.stage == stage) {
                             timing.replan(PhasePlan { total: frames, ..phase });
                         }
                     }
                     if moved {
                         timing.enter(Stage::Rendering);
-                        // A failure here is reported by the loop below.
-                        if let Some(next) = render_frame_cancellable(found.first, sequence.as_ref(),
-                            &config.params, &mut scratch, Some(&cancel_flag)) {
-                            frame = next;
-                            timing.advance(Stage::Rendering);
-                        }
+                        frame = render_frame_cancellable(found.first, sequence.as_ref(),
+                            &config.params, &mut scratch, Some(cancel_flag))
+                            .ok_or_else(|| format!("Failed to render frame {}", found.first))?;
+                        timing.advance(Stage::Rendering);
                     }
                 }
-                None if !cancel_flag.load(Ordering::Relaxed) => eprintln!(
+                None if !cancelled() => eprintln!(
                     "Trim for loop: too few frames to choose from. Exporting all of them."),
                 None => {}
             }
@@ -325,24 +426,9 @@ fn run_export(
         || (sequence.width(),sequence.height()), |fb| (fb.width,fb.height));
     let fps = sequence.fps();
 
-    let mut temp_audio_file: Option<PathBuf> = None;
-    let audio_source_path: Option<PathBuf> = if let Some(audio_info) = sequence.audio_info() {
-        if let Some(p) = audio_info.wav_path.as_ref().or(audio_info.copy_path.as_ref()) {
-            Some(p.clone())
-        } else if let Some(bytes) = &audio_info.wav_bytes {
-            let tmp = std::env::temp_dir().join(format!("restframe_exp_audio_{}_{}.wav", std::process::id(), config.start_frame));
-            if fs::write(&tmp, bytes.as_ref()).is_ok() {
-                temp_audio_file = Some(tmp.clone());
-                Some(tmp)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let total = report.total;
+    // Images get the sound in a file beside them. A GIF cannot have any.
+    let audio = (config.retain_audio && config.format != ExportFormat::Gif).then(|| audio_file(sequence)).flatten();
 
     // Declared before the encoder, which has to close the file first.
     let partial = is_video.then(|| PartialFile::new(&config));
@@ -361,18 +447,16 @@ fn run_export(
             .arg("-i")
             .arg("-");
 
-        let has_audio = config.retain_audio && audio_source_path.is_some() && config.format != ExportFormat::Gif;
-        if has_audio {
-            if let Some(audio_path) = &audio_source_path {
-                let start_sec = config.start_frame as f64 / fps as f64;
-                let dur_sec = total as f64 / fps as f64;
-                cmd.arg("-ss")
-                    .arg(format!("{:.6}", start_sec))
-                    .arg("-t")
-                    .arg(format!("{:.6}", dur_sec))
-                    .arg("-i")
-                    .arg(audio_path);
-            }
+        let has_audio = audio.is_some();
+        if let Some((audio_path, _)) = &audio {
+            let start_sec = config.start_frame as f64 / fps as f64;
+            let dur_sec = total as f64 / fps as f64;
+            cmd.arg("-ss")
+                .arg(format!("{:.6}", start_sec))
+                .arg("-t")
+                .arg(format!("{:.6}", dur_sec))
+                .arg("-i")
+                .arg(audio_path);
         }
 
         cmd.arg("-map").arg("0:v:0");
@@ -449,176 +533,138 @@ fn run_export(
         // a clip whose audio ends early must keep the rest of its picture.
         cmd.arg(&partial.path);
         let counter = encoded_frames.expect("video export has an encoder counter");
-        match VideoEncoder::spawn(&mut cmd, counter) {
-            Ok(child) => Some(child),
-            Err(e) => {
-                if let Some(p) = temp_audio_file {
-                    let _ = fs::remove_file(p);
-                }
-                let _ = progress_tx.send(ExportProgress {
-                    current: 0,
-                    total,
-                    fps: 0.0,
-                    is_complete: true,
-                    error: Some(format!("Failed to spawn FFmpeg: {}. Ensure FFmpeg is installed and accessible.", e)),
-                });
-                return false;
-            }
-        }
+        Some(VideoEncoder::spawn(&mut cmd, counter).map_err(|e| {
+            format!("Failed to spawn FFmpeg: {e}. Ensure FFmpeg is installed and accessible.")
+        })?)
     } else {
         None
     };
 
-    if !is_video && config.retain_audio {
-        if let Some(audio_path) = &audio_source_path {
+    if !is_video {
+        if let Some((audio_path, _)) = &audio {
             let companion_audio = config.output_dir.join(format!("{}.wav", config.filename));
             let _ = fs::copy(audio_path, companion_audio);
         }
     }
+    let mut images = (!is_video).then(|| ImageWriter::new(config.format, width as usize * height as usize * 4));
 
+    let mut ahead = ReadAhead::default();
     for frame_idx in config.start_frame..=config.end_frame {
-        if cancel_flag.load(Ordering::Relaxed) {
-            drop(ffmpeg_child.take());
-            let _ = progress_tx.send(ExportProgress {
-                current: processed,
-                total,
-                fps: 0.0,
-                is_complete: true,
-                error: Some("Export cancelled by user".to_string()),
-            });
-            return false;
+        if cancelled() {
+            return Err(CANCELLED.into());
         }
 
         let needs_render = first.is_none();
         if needs_render {
             timing.enter(Stage::Rendering);
         }
-        if !config.params.panogif {
+        if config.params.panogif {
+            ahead.before(sequence.as_ref(), frame_idx, config.end_frame + 1);
+        } else {
             sequence.prefetch_around(frame_idx, config.params.temporal_window as usize + 2);
         }
-        let render_res = first.take().or_else(|| render_frame_cancellable(
-            frame_idx, sequence.as_ref(), &config.params, &mut scratch, Some(&cancel_flag),
-        ));
-
-        let Some(out_fb) = render_res else {
-            drop(ffmpeg_child.take());
-            let _ = progress_tx.send(ExportProgress {
-                current: processed,
-                total,
-                fps: 0.0,
-                is_complete: true,
-                error: Some(if cancel_flag.load(Ordering::Relaxed) {
-                    "Export cancelled by user".into()
-                } else {
-                    format!("Failed to render frame {}", frame_idx)
-                }),
-            });
-            return false;
-        };
+        let out_fb = first.take().or_else(|| render_frame_cancellable(
+            frame_idx, sequence.as_ref(), &config.params, &mut scratch, Some(cancel_flag),
+        )).ok_or_else(|| format!("Failed to render frame {frame_idx}"))?;
 
         if needs_render {
             timing.advance(Stage::Rendering);
             timing.frame_ready();
         }
         timing.enter(Stage::Writing);
-        if let Some(child) = &mut ffmpeg_child {
+        timing.viewer().offer(Stage::Writing, FOOTAGE, || {
+            let image = Color::of_rgba(out_fb.width as usize, out_fb.height as usize, out_fb.as_rgba8())?;
+            Some(Scene::Finished { image, frame: frame_idx })
+        });
+        if let Some(encoder) = &mut ffmpeg_child {
             if (out_fb.width, out_fb.height) != (width, height) {
-                let _ = progress_tx.send(ExportProgress {
-                    current: processed, total, fps: 0.0, is_complete: true,
-                    error: Some(format!("Canvas dimensions changed at frame {frame_idx}. Export each shot separately or use a BA solver.")),
-                });
-                return false;
+                return Err(format!("Canvas dimensions changed at frame {frame_idx}. Export each shot separately or use a BA solver."));
             }
-            if let Err(e) = child.write_frame(out_fb.as_rgba8()) {
-                let _ = progress_tx.send(ExportProgress {
-                    current: processed,
-                    total,
-                    fps: 0.0,
-                    is_complete: true,
-                    error: Some(format!("FFmpeg pipe write failed: {}", e)),
-                });
-                return false;
+            if let Err(e) = encoder.write_frame(out_fb.as_rgba8()) {
+                return Err(encoder.explain(&e));
             }
-        } else {
-            let file_name = format!(
-                "{}_{:05}.{}",
-                config.filename,
-                frame_idx,
-                config.format.extension()
-            );
-            let out_path = config.output_dir.join(file_name);
-
-            if let Err(e) = save_frame_to_disk(&out_fb, &out_path, config.format) {
-                let _ = progress_tx.send(ExportProgress {
-                    current: processed,
-                    total,
-                    fps: 0.0,
-                    is_complete: true,
-                    error: Some(format!("Failed to save frame {}: {}", frame_idx, e)),
-                });
-                return false;
-            }
+        } else if let Some(images) = &mut images {
+            let name = format!("{}_{:05}.{}", config.filename, frame_idx, config.format.extension());
+            images.write(out_fb, config.output_dir.join(name), frame_idx)?;
         }
 
         timing.advance(Stage::Writing);
-        processed += 1;
-        let elapsed = start_time.elapsed().as_secs_f32();
-        let fps = if elapsed > 0.0 {
-            processed as f32 / elapsed
-        } else {
-            0.0
-        };
-
-        let _ = progress_tx.send(ExportProgress {
-            current: processed,
-            total,
-            fps,
-            is_complete: false,
-            error: None,
-        });
+        report.written += 1;
+        report.send(false, None);
     }
 
-    let encoder_result = ffmpeg_child.map(|encoder| {
+    if let Some(images) = images {
+        images.finish()?;
+    }
+    if let Some(encoder) = ffmpeg_child {
         let pixels = (f64::from(width) * f64::from(height) / 921_600.0).max(0.1);
         let seconds_per_frame = match config.format {
             ExportFormat::Gif | ExportFormat::Mp4H265 => 0.015,
             _ => 0.0045,
         };
-        encoder.finish(timing, &cancel_flag, total, seconds_per_frame * pixels)
-    }).map(|result| result.and_then(|()| partial.map_or(Ok(()), PartialFile::commit)));
+        encoder.finish(timing, cancel_flag, total, seconds_per_frame * pixels)?;
+    }
+    partial.map_or(Ok(()), PartialFile::commit)
+}
 
-    if let Some(p) = temp_audio_file {
-        let _ = fs::remove_file(p);
+type ImageJob = (FrameBuffer, PathBuf, usize);
+
+/// Compresses pictures on a few threads of its own, while the next frame is
+/// drawn. `write` waits when they are all busy, which bounds the memory.
+struct ImageWriter {
+    jobs: Option<Sender<ImageJob>>,
+    workers: Vec<thread::JoinHandle<()>>,
+    failure: Arc<Mutex<Option<String>>>,
+}
+
+impl ImageWriter {
+    fn new(format: ExportFormat, frame_bytes: usize) -> Self {
+        const MEMORY: usize = 512 << 20;
+        let cores = thread::available_parallelism().map_or(1, usize::from);
+        let threads = (MEMORY / frame_bytes.max(1)).clamp(1, (cores / 2).clamp(1, 6));
+        let (jobs, queue) = crossbeam_channel::bounded::<ImageJob>(0);
+        let failure = Arc::new(Mutex::new(None));
+        let workers = (0..threads).map(|_| {
+            let (queue, failure) = (queue.clone(), Arc::clone(&failure));
+            thread::spawn(move || {
+                crate::priority::lower_current_thread_priority();
+                for (picture, path, index) in queue {
+                    if let Err(e) = save_frame_to_disk(&picture, &path, format) {
+                        failure.lock().unwrap().get_or_insert(format!("Failed to save frame {index}: {e}"));
+                    }
+                }
+            })
+        }).collect();
+        Self { jobs: Some(jobs), workers, failure }
     }
 
-    if let Some(Err(error)) = encoder_result {
-        timing.finish(false);
-        let _ = progress_tx.send(ExportProgress {
-            current: processed,
-            total,
-            fps: 0.0,
-            is_complete: true,
-            error: Some(error),
-        });
-        return false;
+    fn check(&self) -> Result<(), String> {
+        self.failure.lock().unwrap().clone().map_or(Ok(()), Err)
     }
 
-    let elapsed = start_time.elapsed().as_secs_f32();
-    let final_fps = if elapsed > 0.0 {
-        processed as f32 / elapsed
-    } else {
-        0.0
-    };
+    fn write(&mut self, picture: FrameBuffer, path: PathBuf, index: usize) -> Result<(), String> {
+        self.check()?;
+        let jobs = self.jobs.as_ref().expect("open until it is finished");
+        jobs.send((picture, path, index)).map_err(|_| "The image writer stopped".to_string())
+    }
 
-    timing.finish(true);
-    let _ = progress_tx.send(ExportProgress {
-        current: processed,
-        total,
-        fps: final_fps,
-        is_complete: true,
-        error: None,
-    });
-    true
+    /// Wait for the pictures that are still being written.
+    fn finish(mut self) -> Result<(), String> {
+        self.jobs = None;
+        for worker in self.workers.drain(..) {
+            worker.join().map_err(|_| "The image writer hit an internal error")?;
+        }
+        self.check()
+    }
+}
+
+impl Drop for ImageWriter {
+    fn drop(&mut self) {
+        self.jobs = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct VideoEncoder {
@@ -645,6 +691,29 @@ impl VideoEncoder {
 
     fn write_frame(&mut self, rgba: &[u8]) -> io::Result<()> {
         self.child.stdin.as_mut().expect("encoder stdin remains open until finalizing").write_all(rgba)
+    }
+
+    /// Why FFmpeg stopped taking frames, in its own words if it left any.
+    fn explain(&mut self, error: &io::Error) -> String {
+        drop(self.child.stdin.take());
+        // It is on its way out. Do not wait for one that is stuck.
+        for _ in 0..50 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        let _ = self.child.kill();
+        match self.diagnostics() {
+            said if said.is_empty() => format!("FFmpeg stopped taking frames ({error})"),
+            said => format!("FFmpeg encoding failed: {said}"),
+        }
+    }
+
+    fn diagnostics(&mut self) -> String {
+        let bytes = self.error_reader.take().and_then(|reader| reader.join().ok())
+            .and_then(Result::ok).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).trim().to_string()
     }
 
     fn finish(mut self, timing: &Progress, cancel: &AtomicBool, total: usize, seconds_per_frame: f64) -> Result<(), String> {
@@ -675,10 +744,7 @@ impl VideoEncoder {
                     return Ok(());
                 }
                 Ok(Some(status)) => {
-                    let bytes = self.error_reader.take().and_then(|reader| reader.join().ok())
-                        .and_then(Result::ok).unwrap_or_default();
-                    let message = String::from_utf8_lossy(&bytes);
-                    return Err(format!("FFmpeg encoding failed ({status}): {}", message.trim()));
+                    return Err(format!("FFmpeg encoding failed ({status}): {}", self.diagnostics()));
                 }
                 Ok(None) => thread::sleep(Duration::from_millis(40)),
                 Err(error) => return Err(format!("Failed to wait for FFmpeg: {error}")),
@@ -709,66 +775,40 @@ fn read_encoder_progress(input: impl BufRead, encoded_frames: &AtomicUsize) {
 }
 
 pub fn save_frame_to_disk(fb: &FrameBuffer, path: &Path, format: ExportFormat) -> Result<(), String> {
-    let rgba8 = fb.to_rgba8();
-    let img = image::RgbaImage::from_raw(fb.width, fb.height, rgba8)
-        .ok_or_else(|| "Failed to create image buffer".to_string())?;
-
-    match format {
-        ExportFormat::PngSequence => {
-            img.save_with_format(path, image::ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-        }
-        ExportFormat::JpegSequence => {
-            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-            rgb.save_with_format(path, image::ImageFormat::Jpeg)
-                .map_err(|e| e.to_string())?;
-        }
-        ExportFormat::TiffSequence => {
-            img.save_with_format(path, image::ImageFormat::Tiff)
-                .map_err(|e| e.to_string())?;
-        }
-        _ => {}
-    }
-
-    Ok(())
+    let format = match format {
+        ExportFormat::PngSequence => image::ImageFormat::Png,
+        ExportFormat::JpegSequence => image::ImageFormat::Jpeg,
+        ExportFormat::TiffSequence => image::ImageFormat::Tiff,
+        _ => return Err(format!("{} is not an image format", format.label())),
+    };
+    save_as(fb, path, format)
 }
 
-/// Save a single frame buffer to an arbitrary image file path (PNG, TIFF, JPEG, etc.).
+/// Save a single frame buffer to an image file, in the format its name asks for.
 pub fn save_image_to_disk(fb: &FrameBuffer, path: &Path) -> Result<(), String> {
-    let rgba8 = fb.to_rgba8();
-    let img = image::RgbaImage::from_raw(fb.width, fb.height, rgba8)
-        .ok_or_else(|| "Failed to create image buffer".to_string())?;
-
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
-    match ext.as_str() {
-        "jpg" | "jpeg" => {
-            let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
-            rgb.save_with_format(path, image::ImageFormat::Jpeg)
-                .map_err(|e| e.to_string())?;
-        }
-        "tif" | "tiff" => {
-            img.save_with_format(path, image::ImageFormat::Tiff)
-                .map_err(|e| e.to_string())?;
-        }
-        "bmp" => {
-            img.save_with_format(path, image::ImageFormat::Bmp)
-                .map_err(|e| e.to_string())?;
-        }
-        "exr" => {
-            img.save_with_format(path, image::ImageFormat::OpenExr)
-                .map_err(|e| e.to_string())?;
-        }
-        "webp" => {
-            img.save_with_format(path, image::ImageFormat::WebP)
-                .map_err(|e| e.to_string())?;
-        }
-        _ => {
-            img.save_with_format(path, image::ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-        }
+    use image::ImageFormat::*;
+    match image::ImageFormat::from_path(path) {
+        Ok(format @ (Jpeg | Tiff | Bmp | OpenExr | WebP | Png)) => save_as(fb, path, format),
+        _ => Err(format!("{} does not end in the name of an image format, such as .png or .tif", path.display())),
     }
+}
 
-    Ok(())
+fn save_as(fb: &FrameBuffer, path: &Path, format: image::ImageFormat) -> Result<(), String> {
+    use image::ExtendedColorType::{Rgb8, Rgba32F, Rgba8};
+    let save = |bytes: &[u8], color| image::save_buffer_with_format(path, bytes, fb.width, fb.height, color, format);
+    match format {
+        // Has no alpha.
+        image::ImageFormat::Jpeg => {
+            let rgb: Vec<u8> = fb.data.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+            save(&rgb, Rgb8)
+        }
+        // Only holds floating point numbers.
+        image::ImageFormat::OpenExr => {
+            let floats: Vec<u8> = fb.data.iter().flat_map(|&v| (f32::from(v) / 255.0).to_ne_bytes()).collect();
+            save(&floats, Rgba32F)
+        }
+        _ => save(&fb.data, Rgba8),
+    }.map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -784,6 +824,233 @@ mod tests {
         let log = b"frame=17\nprogress=end\n";
         read_encoder_progress(&log[..], &frames);
         assert_eq!(frames.load(Ordering::Relaxed), 17);
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let folder = std::env::temp_dir().join(format!("restframe-{name}-{}-{stamp}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn demo(frames: usize) -> Arc<MediaSequence> {
+        Arc::new(MediaSequence::Demo(super::super::sequence::ImageSequence::synthetic_demo(96, 64, frames)))
+    }
+
+    fn config(output_dir: &Path, format: ExportFormat, frames: std::ops::RangeInclusive<usize>) -> ExportConfig {
+        ExportConfig {
+            output_dir: output_dir.into(),
+            filename: "shot".into(),
+            format,
+            retain_audio: false,
+            start_frame: *frames.start(),
+            end_frame: *frames.end(),
+            params: GuiParams { panogif: false, rotation_degrees: 5.0, ..GuiParams::default() },
+        }
+    }
+
+    fn last_event(handle: &ExportHandle) -> ExportProgress {
+        loop {
+            let event = handle.progress_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+            if event.is_complete {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn pictures_written_side_by_side_are_the_ones_that_were_drawn() {
+        let (folder, source) = (folder("pictures"), demo(12));
+        // Up to the end, and no further.
+        let config = config(&folder, ExportFormat::PngSequence, 3..=usize::MAX);
+        let params = config.params;
+        let event = last_event(&start_export(Arc::clone(&source), config).unwrap());
+        assert_eq!((event.error, event.current, event.total), (None, 9, 9));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 9);
+        let mut scratch = PipelineScratch::default();
+        for index in 3..12 {
+            let drawn = render_frame_cancellable(index, source.as_ref(), &params, &mut scratch, None).unwrap();
+            let written = image::open(folder.join(format!("shot_{index:05}.png"))).unwrap().to_rgba8();
+            assert!(written.into_raw() == drawn.data, "frame {index}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_export_reuses_what_the_preview_worked_out() {
+        let (folder, source) = (folder("shared"), demo(12));
+        let mut config = config(&folder, ExportFormat::PngSequence, 0..=usize::MAX);
+        config.params = GuiParams::default();
+        config.params.pano.solver = crate::solver::TrackSolver::KltRotationBa;
+        config.params.pano.crop_subject = true;
+        let params = config.params;
+        let setup = Arc::<SharedSetup>::default();
+        let mut preview = PipelineScratch::default();
+        preview.shared = Some(Arc::clone(&setup));
+        render_frame_cancellable(2, source.as_ref(), &params, &mut preview, None).unwrap();
+        let handle = start_export_shared(Arc::clone(&source), config, setup).unwrap();
+        assert_eq!(last_event(&handle).error, None);
+        for phase in handle.timing.snapshot().unwrap().phases {
+            assert_eq!(phase.skipped, phase.stage.setup(), "{:?}", phase.stage);
+        }
+        let mut alone = PipelineScratch::default();
+        for index in 0..12 {
+            let drawn = render_frame_cancellable(index, source.as_ref(), &params, &mut alone, None).unwrap();
+            let written = image::open(folder.join(format!("shot_{index:05}.png"))).unwrap().to_rgba8();
+            assert!(written.into_raw() == drawn.data, "frame {index}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    fn cropped(output_dir: &Path, format: ExportFormat, source: &Arc<MediaSequence>, area: crate::ofx::OfxRectI) -> (ExportConfig, FrameBuffer) {
+        let mut config = config(output_dir, format, 0..=usize::MAX);
+        config.params = GuiParams::default();
+        config.params.pano.full_canvas = true;
+        config.params.pano.solver = crate::solver::TrackSolver::KltRotationBa;
+        let whole = render_frame_cancellable(5, source.as_ref(), &config.params, &mut PipelineScratch::default(), None).unwrap();
+        config.params.pano.crop = super::super::options::CropArea::new(area, (whole.width as usize, whole.height as usize));
+        assert!(config.params.pano.crop.is_some());
+        (config, whole)
+    }
+
+    #[test]
+    fn a_crop_made_by_hand_is_what_gets_exported() {
+        let (folder, source) = (folder("cropped"), demo(12));
+        let area = crate::ofx::OfxRectI { x1: 9, y1: 7, x2: 73, y2: 45 };
+        let (config, whole) = cropped(&folder, ExportFormat::PngSequence, &source, area);
+        assert_eq!(last_event(&start_export(source, config).unwrap()).error, None);
+        let written = image::open(folder.join("shot_00005.png")).unwrap().to_rgba8();
+        assert_eq!(written.dimensions(), (64, 38));
+        for (x, y, pixel) in written.enumerate_pixels() {
+            let at = ((y as usize + 7) * whole.width as usize + x as usize + 9) * 4;
+            assert_eq!(pixel.0, whole.data[at..at + 4], "{x}, {y}");
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 12);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn a_cropped_video_has_the_size_that_was_chosen() {
+        let (folder, source) = (folder("cropped-video"), demo(12));
+        for format in [ExportFormat::Gif, ExportFormat::Mp4H264, ExportFormat::Mp4H265, ExportFormat::MovProRes] {
+            // An odd size grows by a pixel, instead of getting a black line.
+            let area = crate::ofx::OfxRectI { x1: 9, y1: 7, x2: 72, y2: 45 };
+            let (config, _) = cropped(&folder, format, &source, area);
+            assert_eq!(last_event(&start_export(Arc::clone(&source), config).unwrap()).error, None);
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0"])
+                .arg(folder.join(format!("shot.{}", format.extension()))).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "64,38,12", "{format:?}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_export_that_cannot_work_says_why() {
+        let folder = folder("errors");
+        let source = demo(12);
+        let backwards = ExportConfig { end_frame: 2, ..config(&folder, ExportFormat::PngSequence, 8..=11) };
+        assert!(start_export(Arc::clone(&source), backwards).is_err());
+        let beyond = start_export(Arc::clone(&source), config(&folder, ExportFormat::PngSequence, 12..=20)).unwrap();
+        assert!(last_event(&beyond).error.unwrap().contains("12 frames"));
+        // A folder where the first picture should go.
+        fs::create_dir(folder.join("shot_00000.png")).unwrap();
+        let blocked = start_export(source, config(&folder, ExportFormat::PngSequence, 0..=11)).unwrap();
+        assert!(last_event(&blocked).error.unwrap().contains("Failed to save frame 0"));
+        blocked.wait();
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn every_image_format_can_be_written_and_read_back() {
+        let folder = folder("formats");
+        let picture = FrameBuffer::from_rgba8_vec(3, 2, (0..24).map(|i| if i % 4 == 3 { 255 } else { i * 10 }).collect());
+        for extension in ["png", "tif", "tiff", "bmp", "webp", "exr"] {
+            let path = folder.join(format!("picture.{extension}"));
+            save_image_to_disk(&picture, &path).unwrap();
+            assert_eq!(image::open(&path).unwrap().to_rgba8().into_raw(), picture.data, "{extension}");
+        }
+        save_image_to_disk(&picture, &folder.join("picture.jpg")).unwrap();
+        assert!(save_image_to_disk(&picture, &folder.join("picture.gif")).is_err());
+        assert!(save_image_to_disk(&picture, &folder.join("picture")).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Asks for the end of a video while FFmpeg is still unpacking its start.
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn an_export_waits_for_frames_that_are_still_being_unpacked() {
+        use super::super::video::VideoSequence;
+        let folder = folder("unpacking");
+        let video = folder.join("source.mp4");
+        // Every frame lasts twice as long in the second half.
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30:d=10"])
+            .args(["-vf", "setpts='if(lt(N,150),N,2*N-150)/30/TB'", "-pix_fmt", "yuv420p", "-preset", "ultrafast"])
+            .args(crate::engine::ffmpeg::FrameSync::Variable.args())
+            .arg(&video).status().unwrap();
+        assert!(made.success());
+        let open = |fps| Arc::new(MediaSequence::Video(VideoSequence::open_at(&video, fps).unwrap()));
+
+        let source = open(None);
+        let claimed = source.frame_count();
+        let handle = start_export(Arc::clone(&source), config(&folder, ExportFormat::PngSequence, claimed - 2..=claimed - 1)).unwrap();
+        let event = last_event(&handle);
+        assert_eq!(event.error, None);
+        let count = source.frame_count();
+        println!("The container claims {claimed} frames. There are {count}");
+        assert!(count > claimed + 100, "{claimed} claimed, {count} found");
+        // Reaching the claimed end stands for reaching the real one.
+        assert_eq!(event.current, count - claimed + 2);
+        handle.wait();
+
+        let slow = open(Some(5.0));
+        assert!(slow.wait_for(None, &Progress::default(), &|| false));
+        assert_eq!(slow.fps(), 5.0);
+        assert!(slow.frame_count().abs_diff(count / 6) <= 2, "{} frames", slow.frame_count());
+        assert!(!open(None).wait_for(Some(claimed - 1), &Progress::default(), &|| true));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Every frame of the clip is a little brighter than the last, so a picture
+    /// tells when it was taken.
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn another_rate_keeps_the_picture_in_time() {
+        let folder = folder("rate");
+        let clip = folder.join("clip.mkv");
+        let made = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=64x64:r=30:d=3,format=gray,geq=lum=N*2", "-c:v", "ffv1"])
+            .arg(&clip)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for (fps, frames) in [(24.0, 72), (60.0, 180)] {
+            let mut video = super::super::video::VideoSequence::open_at(&clip, Some(fps)).unwrap();
+            video.finish_extraction(&|_| Ok(())).unwrap();
+            assert_eq!(video.frame_count(), frames);
+            for i in 0..frames {
+                let taken = f32::from(video.get_or_load(i).unwrap().data[0]) / 2.0 / 30.0;
+                let shown = i as f32 / fps;
+                assert!((taken - shown).abs() < 0.021, "at {fps} fps, {shown} s shows what was at {taken} s");
+            }
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn the_reason_ffmpeg_stopped_is_reported() {
+        let folder = folder("reason");
+        let mut command = Command::new("ffmpeg");
+        command.args(["-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-i", "-", "-c:v", "no_such_codec"])
+            .arg(folder.join("out.mp4"));
+        let mut encoder = VideoEncoder::spawn(&mut command, Arc::default()).unwrap();
+        let error = (0..10_000).find_map(|_| encoder.write_frame(&[0; 64 * 64 * 4]).err()).expect("FFmpeg gives up");
+        let reason = encoder.explain(&error);
+        assert!(reason.contains("no_such_codec"), "{reason}");
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

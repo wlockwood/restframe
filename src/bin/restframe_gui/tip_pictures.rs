@@ -452,7 +452,7 @@ fn panorama(look: Look) -> Option<Vec<RgbaImage>> {
     (0..SHOT).map(|i| {
         let mut live = (*frames[i]).clone();
         if look.tint {
-            for p in live.data.chunks_exact_mut(4) {
+            for p in live.data.as_chunks_mut::<4>().0 {
                 p[0] = p[0].saturating_add(18);
                 p[2] = p[2].saturating_sub(18);
             }

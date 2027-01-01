@@ -8,6 +8,7 @@ pub mod ml;
 mod patch;
 mod ransac;
 mod sift;
+mod watch;
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use crate::progress::{Progress, Stage};
 use crate::engine::pipeline::TrackFrame;
 use crate::math::Mat3;
+use crate::viewer::{COMPARISON, FOOTAGE};
 
 use ba::State;
 use geometry::{intrinsics, normalize, project, transpose};
@@ -295,7 +297,11 @@ impl<'a> Matcher<'a> {
             frames,
             sift: HashMap::new(),
             #[cfg(feature = "ml")]
-            ml: _models.and_then(ml::Matcher::new),
+            ml: _models.and_then(|models| {
+                let mut sizes = frames.iter().flatten().map(|f| (f.width as usize, f.height as usize));
+                let first = sizes.next()?;
+                ml::Matcher::new(models, sizes.all(|size| size == first).then_some(first))
+            }),
         }
     }
 
@@ -425,7 +431,7 @@ fn schedule(
             observed.clear();
             continue;
         };
-        let mut key = keys.last().map_or(true, |&k| b - k >= stride);
+        let mut key = keys.last().is_none_or(|&k| b - k >= stride);
         if let Some(a) = last {
             let mut accepted = false;
             if b == a + 1 {
@@ -447,7 +453,7 @@ fn schedule(
                         for (i, points) in &observed {
                             let interval = b - i;
                             if (interval != 5 && interval != 15 && interval != 30)
-                                && !(key && interval >= 8 && interval <= 30)
+                                && !(key && (8..=30).contains(&interval))
                             {
                                 continue;
                             }
@@ -510,6 +516,7 @@ fn schedule(
         if tracker.is_none() && need_klt {
             tracker = Some(klt::Tracker::new(frame));
         }
+        progress.viewer().offer(Stage::Tracking, FOOTAGE, || watch::tracked(graph, frames, b));
         while observed.front().is_some_and(|(i, _)| b - i >= 30) {
             observed.pop_front();
         }
@@ -522,10 +529,25 @@ fn schedule(
                 .retain(|&i, _| b - i <= 32 || keys.binary_search(&i).is_ok());
         }
     }
+    // Once a pair of frames has matched, matches are all there is to see.
+    let mut found = false;
+    let show = |graph: &Graph, a: usize, b: usize, first: bool| {
+        let make = || watch::aligned(graph, frames, a, b);
+        if first {
+            progress.viewer().insist(Stage::Revisits, COMPARISON, make);
+        } else {
+            progress.viewer().offer(Stage::Revisits, COMPARISON, make);
+        }
+    };
+    let search = |index| progress.viewer().offer(Stage::Revisits, FOOTAGE, || watch::frame(frames, index));
     if solver == TrackSolver::DisKeyframeBa {
         let total = frames.len().div_ceil(5);
         for (done, a) in (0..frames.len()).step_by(5).enumerate() {
             progress.set(Stage::Revisits, done, total);
+            if !found {
+                search(a);
+            }
+            let mut reached = None;
             for step in [5, 10, 15, 30] {
                 if cancel() {
                     return;
@@ -533,7 +555,12 @@ fn schedule(
                 let b = a + step;
                 if b < frames.len() && frames[a].is_some() && frames[b].is_some() {
                     bridge(graph, matcher, a, b, cancel);
+                    reached = graph.contains(a, b).then_some(b).or(reached);
                 }
+            }
+            if let Some(b) = reached {
+                show(graph, a, b, !found);
+                found = true;
             }
         }
         return;
@@ -550,36 +577,46 @@ fn schedule(
             return;
         }
         progress.set(Stage::Revisits, key_index, keys.len());
+        if !found {
+            search(b);
+        }
+        // The frame furthest back that this one was newly matched with.
+        let mut furthest: Option<usize> = None;
         let mut tried = HashSet::new();
         for stride in [5, 15, 30] {
             if let Some(a) = b.checked_sub(stride) {
                 tried.insert(a);
-                matcher.attempt(graph, a, b, feature_method);
+                let known = graph.contains(a, b);
+                if matcher.attempt(graph, a, b, feature_method) && !known {
+                    furthest = Some(a);
+                }
             }
         }
         if let Some(&a) = key_index.checked_sub(1).and_then(|i| keys.get(i)) {
             if tried.insert(a) {
-                matcher.attempt(graph, a, b, feature_method);
+                let known = graph.contains(a, b);
+                if matcher.attempt(graph, a, b, feature_method) && !known {
+                    furthest = Some(furthest.map_or(a, |other| other.min(a)));
+                }
             }
         }
         let mut shortlist: Vec<_> = keys[..key_index]
             .iter()
             .enumerate()
-            .filter_map(|(i, &a)| {
-                (b - a > 30 && !tried.contains(&a)).then(|| {
-                    let similarity = thumbnails[i]
-                        .iter()
-                        .zip(thumbnails[key_index])
-                        .map(|(x, y)| x * y)
-                        .sum::<f64>();
-                    // A near-identity prediction indicates a revisit even when
-                    // exposure changes spoil the thumbnail. Thumbnails also
-                    // shortlist candidates across disconnected intervals.
-                    let overlap = prediction.relative(a, b).is_some_and(|p| {
-                        geometry::safe_warp(p, graph.coords.extent) && gap(p, Mat3::IDENTITY) < 0.25
-                    });
-                    (similarity + if overlap { 0.25 } else { 0.0 }, a)
-                })
+            .filter(|&(_, &a)| b - a > 30 && !tried.contains(&a))
+            .map(|(i, &a)| {
+                let similarity = thumbnails[i]
+                    .iter()
+                    .zip(thumbnails[key_index])
+                    .map(|(x, y)| x * y)
+                    .sum::<f64>();
+                // A near-identity prediction indicates a revisit even when
+                // exposure changes spoil the thumbnail. Thumbnails also
+                // shortlist candidates across disconnected intervals.
+                let overlap = prediction.relative(a, b).is_some_and(|p| {
+                    geometry::safe_warp(p, graph.coords.extent) && gap(p, Mat3::IDENTITY) < 0.25
+                });
+                (similarity + if overlap { 0.25 } else { 0.0 }, a)
             })
             .filter(|(score, _)| *score > 0.30)
             .collect();
@@ -592,8 +629,13 @@ fn schedule(
                 0.20
             };
             if graph.add(a, b, points, ratio) {
+                furthest = Some(a);
                 break;
             }
+        }
+        if let Some(a) = furthest {
+            show(graph, a, b, !found);
+            found = true;
         }
     }
 }
@@ -706,8 +748,15 @@ fn remove_inconsistent_skips(graph: &mut Graph) {
 
 pub(crate) const OPTIMIZATION_STEPS: usize = ba::MAX_ITERATIONS + 2;
 
-fn fit_path(graph: &mut Graph, count: usize, anchor: usize, cancel: &dyn Fn() -> bool, progress: &Progress) -> State {
-    progress.set(Stage::Optimizing, 0, OPTIMIZATION_STEPS);
+/// `report` gets the number of steps taken, whether that was the last, and the
+/// path with its cost.
+fn fit_path(
+    graph: &mut Graph,
+    count: usize,
+    anchor: usize,
+    cancel: &dyn Fn() -> bool,
+    report: &mut dyn FnMut(usize, bool, &Graph, &State, f64),
+) -> State {
     remove_inconsistent_skips(graph);
     let focal = graph.focal();
     graph.fit_rotations(focal, cancel);
@@ -723,7 +772,7 @@ fn fit_path(graph: &mut Graph, count: usize, anchor: usize, cancel: &dyn Fn() ->
         let Some(h) = &edge.h else { continue };
         if edge.dst == edge.src + 1 {
             tested += 1;
-            if edge.r.as_ref().map_or(true, |r| {
+            if edge.r.as_ref().is_none_or(|r| {
                 (r.indices.len() as f64) < 0.70 * h.indices.len() as f64
                     || r.rms > h.rms * 2.0 + graph.coords.threshold * 0.18
             }) {
@@ -732,17 +781,18 @@ fn fit_path(graph: &mut Graph, count: usize, anchor: usize, cancel: &dyn Fn() ->
         }
     }
     let cutoff = graph.coords.threshold * 0.85;
-    let report = |iteration| progress.set(Stage::Optimizing, iteration + 1, OPTIMIZATION_STEPS);
-    let (state, iterations) = if n_rotation * 100 < n_homography * 95 || mismatches * 3 > tested.max(1) {
+    let graph = &*graph;
+    let each = |step, state: &State, score| report(step, false, graph, state, score);
+    let (state, (steps, score)) = if n_rotation * 100 < n_homography * 95 || mismatches * 3 > tested.max(1) {
         let mut state = homography;
-        let iterations = ba::optimize::<8>(&mut state, &graph.links, anchor, cutoff, cancel, report);
-        (state, iterations)
+        let result = ba::optimize::<8>(&mut state, &graph.links, anchor, cutoff, cancel, each);
+        (state, result)
     } else {
         let mut state = rotation;
-        let iterations = ba::optimize::<3>(&mut state, &graph.links, anchor, cutoff, cancel, report);
-        (state, iterations)
+        let result = ba::optimize::<3>(&mut state, &graph.links, anchor, cutoff, cancel, each);
+        (state, result)
     };
-    progress.set(Stage::Optimizing, iterations + 1, iterations + 2);
+    report(steps, true, graph, &state, score);
     state
 }
 
@@ -880,9 +930,14 @@ pub fn solve_camera_path(
     if cancel() {
         return None;
     }
+    progress.set(Stage::Optimizing, 0, OPTIMIZATION_STEPS);
     // `fit_path` drops links, so the lens and its matches come from before it.
     let straight = lens::estimate(&graph, size, cancel).map(|lens| (lens, graph.straightened(lens)));
-    let state = fit_path(&mut graph, frames.len(), anchor, cancel, progress);
+    let solves = 1 + usize::from(straight.is_some());
+    let mut solve = watch::Solve::new(progress, &frames, None, (0, solves));
+    let state = fit_path(&mut graph, frames.len(), anchor, cancel, &mut |step, last, graph, state, score| {
+        solve.step(step, last, graph, state, score);
+    });
     if cancel() {
         return None;
     }
@@ -890,7 +945,10 @@ pub fn solve_camera_path(
     let Some((lens, mut graph)) = straight else {
         return Some(plain);
     };
-    let state = fit_path(&mut graph, frames.len(), anchor, cancel, &Progress::default());
+    let mut solve = watch::Solve::new(progress, &frames, Some(lens), (1, solves));
+    let state = fit_path(&mut graph, frames.len(), anchor, cancel, &mut |step, last, graph, state, score| {
+        solve.step(step, last, graph, state, score);
+    });
     if cancel() {
         return None;
     }
@@ -1002,7 +1060,7 @@ mod tests {
             let warp = intrinsics(transpose(known[b]) * known[a], focal);
             assert!(graph.add(a, b, matches(warp, true), 0.20));
         }
-        let state = fit_path(&mut graph, known.len(), 0, &|| false, &Progress::default());
+        let state = fit_path(&mut graph, known.len(), 0, &|| false, &mut |_, _, _, _, _| {});
         assert!(state.rotational);
         assert!(
             (state.focal - focal).abs() * (SIZE.0 as f64) < 0.05,
@@ -1033,7 +1091,7 @@ mod tests {
             let pair = Mat3::affine(1.12, 0.01, 0.01, 0.0, 1.12, -0.01);
             assert!(graph.add(i, i + 1, matches(pair, false), 0.20));
         }
-        let state = fit_path(&mut graph, 4, 0, &|| false, &Progress::default());
+        let state = fit_path(&mut graph, 4, 0, &|| false, &mut |_, _, _, _, _| {});
         assert!(!state.rotational);
         let h = state.relative(2, 3).unwrap();
         let expected = Mat3::affine(1.12, 0.01, 0.01, 0.0, 1.12, -0.01);
@@ -1062,7 +1120,7 @@ mod tests {
         let mut state = initial(&graph, 3, 0, 0.95, true);
         ba::optimize::<3>(&mut state, &graph.links, 0, graph.coords.threshold, &|| {
             false
-        }, |_| {});
+        }, |_, _, _| {});
         assert!(
             (state.focal - focal).abs() * (SIZE.0 as f64) < 0.05,
             "{}",

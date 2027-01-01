@@ -23,9 +23,9 @@
 //! pyramid level from the template's steepest-descent images and reused across
 //! iterations, so each iteration costs one warp + one 6-vector accumulation.
 //!
-//! Estimation runs directly between `T` and `T-k` (not chained through the
-//! intermediate frames). Direct alignment avoids compounding drift over a
-//! 30-frame window, and the coarse pyramid level handles the larger baseline.
+//! On its own it is reliable only between neighbouring frames. Distant ones are
+//! reached by chaining those solves (see [`crate::trajectory`]), and the chain
+//! then seeds a direct solve that refines it.
 
 use rayon::prelude::*;
 
@@ -349,11 +349,6 @@ impl Pyramid {
         }
     }
 
-    /// Precompute steepest-descent images and the 6x6 Gauss-Newton Hessian for
-    /// every level. Only the template (frame `T`) needs this.
-    // Indexed loops over the fixed 6x6 Hessian; the triangular access pattern is
-    // the point.
-    #[allow(clippy::needless_range_loop)]
     /// Replace every level with its local contrast, in place.
     ///
     /// Lucas-Kanade assumes a pixel keeps its value between frames. A camera
@@ -423,6 +418,12 @@ impl Pyramid {
         }
     }
 
+    /// Precompute steepest-descent images and the 6x6 Gauss-Newton Hessian for
+    /// every level. Only a template needs this, but the input
+    /// is one too when the solve is checked the other way round.
+    // Indexed loops over the fixed 6x6 Hessian; the triangular access pattern is
+    // the point.
+    #[allow(clippy::needless_range_loop)]
     pub fn prepare_template(&mut self) {
         for lvl in self.levels.iter_mut() {
             let (w, h) = (lvl.w, lvl.h);

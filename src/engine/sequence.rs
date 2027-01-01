@@ -1,12 +1,12 @@
 //! Unified media sequence and video container management.
 
-use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::pipeline::{FrameBuffer, FrameSource, TrackFrame};
-use super::video::{cached_frame_budget, AudioInfo, VideoSequence};
+use super::video::{cached_frame_budget, AudioInfo, LruCache, VideoSequence};
+use crate::progress::Progress;
 
 /// Natural string comparison for filenames with embedded numbers (e.g. `img_2.png` < `img_10.png`).
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -48,60 +48,12 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
         }
     }
 
-    a.len().cmp(&b.len())
-}
-
-struct FrameLru {
-    map: HashMap<usize, Arc<FrameBuffer>>,
-    order: VecDeque<usize>,
-    max_entries: usize,
-}
-
-impl FrameLru {
-    fn new(max_entries: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            max_entries: max_entries.max(1),
-        }
-    }
-
-    fn get(&mut self, key: usize) -> Option<Arc<FrameBuffer>> {
-        let fb = Arc::clone(self.map.get(&key)?);
-        self.touch(key);
-        Some(fb)
-    }
-
-    fn contains_key(&self, key: usize) -> bool {
-        self.map.contains_key(&key)
-    }
-
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    fn touch(&mut self, key: usize) {
-        if let Some(pos) = self.order.iter().position(|&k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key);
-    }
-
-    fn insert(&mut self, key: usize, fb: Arc<FrameBuffer>) {
-        if self.map.contains_key(&key) {
-            self.map.insert(key, fb);
-            self.touch(key);
-            return;
-        }
-        while self.map.len() >= self.max_entries {
-            if let Some(evict) = self.order.pop_front() {
-                self.map.remove(&evict);
-            } else {
-                break;
-            }
-        }
-        self.map.insert(key, fb);
-        self.order.push_back(key);
+    // Whatever is left over decides, and then the spelling, so that only equal
+    // names compare as equal. Sorting needs the order to be a total one.
+    match (a_chars.peek(), b_chars.peek()) {
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
     }
 }
 
@@ -113,7 +65,7 @@ pub struct ImageSequence {
     pub height: u32,
     pub fps: f32,
     pub audio: Option<AudioInfo>,
-    cache: Mutex<FrameLru>,
+    cache: Mutex<LruCache<FrameBuffer>>,
     max_cached_frames: usize,
     pub is_synthetic: bool,
 }
@@ -161,7 +113,7 @@ impl ImageSequence {
         let (w, h) = (first_frame.width, first_frame.height);
 
         let max_cached_frames = cached_frame_budget(w, h);
-        let mut cache = FrameLru::new(max_cached_frames);
+        let mut cache = LruCache::new(max_cached_frames);
         cache.insert(0, Arc::new(first_frame));
 
         let folder_name = file_paths[0]
@@ -187,7 +139,7 @@ impl ImageSequence {
     /// Create a synthetic moving procedural sequence for instant testing without external files.
     pub fn synthetic_demo(width: u32, height: u32, frame_count: usize) -> Self {
         let max_cached_frames = cached_frame_budget(width, height);
-        let mut cache = FrameLru::new(max_cached_frames);
+        let mut cache = LruCache::new(max_cached_frames);
 
         for i in 0..frame_count.min(32).min(max_cached_frames) {
             let fb = generate_synthetic_frame(width, height, i);
@@ -256,17 +208,19 @@ impl ImageSequence {
     }
 
     pub fn prefetch_around(&self, center: usize, radius: usize) {
-        use rayon::prelude::*;
-        let total = self.frame_count();
         let capped_radius = radius.min(self.max_cached_frames.saturating_sub(2) / 2);
-        let start = center.saturating_sub(capped_radius);
-        let end = (center + capped_radius).min(total.saturating_sub(1));
+        self.prefetch_range(center.saturating_sub(capped_radius)..center + capped_radius + 1);
+    }
 
-        (start..=end).into_par_iter().for_each(|idx| {
-            let already_cached = { self.cache.lock().unwrap().contains_key(idx) };
-            if !already_cached {
-                let _ = self.get_or_load(idx);
-            }
+    /// Decode these frames in parallel.
+    pub fn prefetch_range(&self, frames: std::ops::Range<usize>) {
+        use rayon::prelude::*;
+        let missing: Vec<usize> = {
+            let cache = self.cache.lock().unwrap();
+            (frames.start..frames.end.min(self.frame_count())).filter(|&index| !cache.contains_key(index)).collect()
+        };
+        missing.into_par_iter().for_each(|index| {
+            let _ = self.get_or_load(index);
         });
     }
 }
@@ -378,6 +332,20 @@ impl FrameSource for MediaSequence {
             self.get_or_load(index as usize)
         }
     }
+
+    fn wait_for(&self, index: Option<usize>, progress: &Progress, cancelled: &dyn Fn() -> bool) -> bool {
+        match self {
+            Self::Video(v) => v.wait_for(index, progress, cancelled),
+            _ => true,
+        }
+    }
+
+    fn prefetch(&self, frames: std::ops::Range<usize>) {
+        match self {
+            Self::ImageSeq(s) | Self::Demo(s) => s.prefetch_range(frames),
+            Self::Video(v) => v.prefetch_range(frames),
+        }
+    }
 }
 
 fn generate_synthetic_frame(w: u32, h: u32, frame_idx: usize) -> FrameBuffer {
@@ -466,8 +434,25 @@ pub fn generate_synthetic_audio(duration_secs: f32) -> AudioInfo {
         codec: "pcm_s16le".to_string(),
         sample_rate,
         channels: channels as u32,
-        copy_path: None,
         wav_path: None,
         wav_bytes: Some(Arc::new(wav_bytes)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn names_sort_the_way_people_count() {
+        let sorted = ["a", "a1", "a1b", "a2", "a10", "a10b", "b01", "b1", "b1c"];
+        for (i, a) in sorted.iter().enumerate() {
+            for (j, b) in sorted.iter().enumerate() {
+                assert_eq!(natural_cmp(a, b), i.cmp(&j), "{a} and {b}");
+            }
+        }
+        // By length alone, the longer spelling of a smaller name came last.
+        assert_eq!(natural_cmp("x0001", "x1a"), Ordering::Less);
     }
 }

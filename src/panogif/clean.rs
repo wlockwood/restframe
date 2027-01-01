@@ -1,14 +1,16 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use rayon::prelude::*;
 
 use crate::{
     engine::pipeline::FrameBuffer,
-    image::{lerp_rgba, store_rgba, ImageView, Rgba, RowWriter},
+    image::{lerp_rgba, store_rgba, Component, ImageView, Rgba, RowWriter},
     math::Vec2,
     ofx::OfxRectI,
     photometric::{Correction, PhotoChain, TransferFn},
     solver::CameraPath,
+    viewer,
 };
 
 use super::{ProjectedPlan, NO_WRITER};
@@ -195,6 +197,18 @@ pub struct CleanPlate {
     pub(super) ml_matte: Vec<bool>,
 }
 
+/// How far building a plate has come.
+pub(crate) enum PlateStep {
+    /// This frame was just added.
+    Landed(usize),
+    /// Colors are being chosen again, in this many bands.
+    Cleaning { done: Arc<AtomicUsize>, total: usize },
+    Cleaned,
+}
+
+/// Rows whose colors are chosen together.
+const BAND: usize = 32;
+
 #[derive(Clone, Copy)]
 struct Sample {
     color: Rgba,
@@ -284,7 +298,7 @@ impl CleanPlate {
         exposure: Option<TransferFn>,
         read: impl FnMut(usize) -> Result<Option<PlateFrame>, E>,
     ) -> Result<Self, E> {
-        Self::build_cancellable(plan, path, mode, exposure, &|| false, read)
+        Self::build_cancellable(plan, path, mode, exposure, &|| false, &mut |_, _| {}, read)
             .map(|plate| plate.expect("unconditional build cannot be cancelled"))
     }
 
@@ -294,6 +308,7 @@ impl CleanPlate {
         mode: CanvasMode,
         exposure: Option<TransferFn>,
         cancelled: &(dyn Fn() -> bool + Sync),
+        watch: &mut dyn FnMut(&Self, PlateStep),
         mut read: impl FnMut(usize) -> Result<Option<PlateFrame>, E>,
     ) -> Result<Option<Self>, E> {
         let slots = plan.frames.len();
@@ -428,9 +443,16 @@ impl CleanPlate {
             if capture {
                 cache.push((i, frame.pixels));
             }
+            watch(&result, PlateStep::Landed(i));
         }
         if !cache.is_empty() {
-            result.temporal_tiles(&cache, confidence.as_deref(), masked, cancelled);
+            let done = Arc::new(AtomicUsize::new(0));
+            let total = result.plan.h.div_ceil(BAND);
+            watch(&result, PlateStep::Cleaning { done: Arc::clone(&done), total });
+            result.temporal_tiles(&cache, confidence.as_deref(), masked, cancelled, &done);
+            if !cancelled() {
+                watch(&result, PlateStep::Cleaned);
+            }
         }
         Ok((!cancelled()).then_some(result))
     }
@@ -578,6 +600,7 @@ impl CleanPlate {
         confidence: Option<&[u8]>,
         masked: bool,
         cancelled: &(dyn Fn() -> bool + Sync),
+        done: &AtomicUsize,
     ) {
         let w = self.plan.w;
         let frames = &self.plan.frames;
@@ -597,10 +620,10 @@ impl CleanPlate {
             })
             .collect();
         self.color
-            .par_chunks_mut(32 * w)
+            .par_chunks_mut(BAND * w)
             .enumerate()
             .for_each(|(tile_y, band)| {
-                let y0 = tile_y * 32;
+                let y0 = tile_y * BAND;
                 let y1 = y0 + band.len() / w;
                 for x0 in (0..w).step_by(TILE) {
                     let x1 = (x0 + TILE).min(w);
@@ -673,7 +696,32 @@ impl CleanPlate {
                         }
                     }
                 }
+                done.fetch_add(1, Ordering::Relaxed);
             });
+    }
+
+    /// A small copy of the canvas, transparent where nothing has been seen.
+    pub(crate) fn picture(&self) -> viewer::Color {
+        viewer::Color::sample(self.plan.w, self.plan.h, |x, y| {
+            let k = y * self.plan.w + x;
+            if self.first_seen[k] == NO_WRITER { [0; 4] } else { self.color[k].map(u8::from_f32) }
+        })
+    }
+
+    /// The edge of a frame, in fractions of the canvas.
+    pub(crate) fn outline(&self, frame: usize) -> Vec<(f32, f32)> {
+        const STEPS: usize = 8;
+        let Some(place) = self.plan.frames[frame] else { return Vec::new() };
+        let bounds = self.plan.bounds;
+        let (left, top) = (f64::from(bounds.x1), f64::from(bounds.y1));
+        let (width, height) = (f64::from(bounds.width()), f64::from(bounds.height()));
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        (0..4 * STEPS).map(|i| {
+            let ((x, y), (nx, ny)) = (corners[i / STEPS], corners[(i / STEPS + 1) % 4]);
+            let t = (i % STEPS) as f64 / STEPS as f64;
+            let p = place.to_canvas(left + (x + t * (nx - x)) * width, top + (y + t * (ny - y)) * height);
+            ((p.x / self.plan.w as f64) as f32, (p.y / self.plan.h as f64) as f32)
+        }).collect()
     }
 
     pub fn coverage(&self, frame: usize) -> f64 {

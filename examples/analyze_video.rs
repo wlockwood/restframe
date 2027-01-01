@@ -172,10 +172,10 @@ fn main() {
     println!("2. EDGE & CORNER COVERAGE ANALYSIS (contains_footprint)");
     println!("============================================================");
 
-    for deg in [1.0, 3.0, 5.0, 10.0, 20.0, 30.0] {
+    for deg in [1.0f64, 3.0, 5.0, 10.0, 20.0, 30.0] {
         let m = Mat3::similarity(
             v2(w as f64 / 2.0, h as f64 / 2.0),
-            (deg as f64).to_radians(),
+            deg.to_radians(),
             1.0,
             v2(0.0, 0.0),
         );
@@ -236,11 +236,10 @@ fn main() {
 
     for ghost_thresh in [0.05, 0.15, 0.25, 0.40, 1.00] {
         let mut accum = vec![Accum::EMPTY; holes.len()];
-        let mut accepted_frames = 0usize;
 
         for n in 1..=10 {
             let chain = traj.chain(n, 0).unwrap();
-            let filled = accumulate_frame(
+            accumulate_frame(
                 &frames[n as usize].view(),
                 chain.warp,
                 b,
@@ -254,9 +253,6 @@ fn main() {
             &Correction::NONE,
             1.0,
         );
-            if filled > 0 {
-                accepted_frames += 1;
-            }
         }
         let total_filled = accum.iter().filter(|a| a.is_filled()).count();
         let fill_pct = total_filled as f64 / holes.len() as f64 * 100.0;
@@ -299,7 +295,7 @@ fn main() {
 
     let mut off = vec![[0i16; 2]; w * h];
     let mut dt_scratch = DtScratch::default();
-    distance_transform_with_scratch(&mask, w, h, &mut off, &mut dt_scratch);
+    let _ = distance_transform_with_scratch(&mask, w, h, &mut off, &mut dt_scratch);
     let mut row_start = Vec::new();
     build_row_index(&holes, w, h, &mut row_start);
 
@@ -327,7 +323,6 @@ fn main() {
     for fallback in [FallbackFill::Extend, FallbackFill::Mirror, FallbackFill::Transparent] {
         let mut dst = Frame::blank(w, h);
         let rp = ResolveParams {
-            feather: 12.0,
             fallback,
             debug: DebugView::Off,
             max_layers: 16,

@@ -11,7 +11,7 @@ use std::{ops::RangeInclusive, sync::Arc};
 use rayon::prelude::*;
 
 use super::{CleanPlate, Diagnostic, LiveCompositeMode};
-use crate::{engine::pipeline::FrameBuffer, ofx::OfxRectI, solver::CameraPath};
+use crate::{engine::pipeline::FrameBuffer, ofx::OfxRectI, solver::CameraPath, viewer::Color};
 
 /// Most cells a thumbnail has, and the memory all of a shot's thumbnails may use.
 const MAX_CELLS: usize = 8192;
@@ -38,13 +38,18 @@ impl LoopTrim {
         self.last + 1 - self.first
     }
 
-    /// The choice, for showing to the user. Frames count from zero.
-    pub fn describe(&self, fps: f32) -> String {
-        let seam = match self.seam {
+    /// How well the ends match, in words.
+    pub fn verdict(&self) -> &'static str {
+        match self.seam {
             s if s <= 1.5 => "the ends match",
             s if s <= 4.0 => "close match",
             _ => "the jump will be visible",
-        };
+        }
+    }
+
+    /// The choice, for showing to the user. Frames count from zero.
+    pub fn describe(&self, fps: f32) -> String {
+        let seam = self.verdict();
         let seconds = self.frames() as f32 / fps.max(1.0);
         format!("frames {}-{} ({seconds:.1} s), {seam}", self.first, self.last)
     }
@@ -149,7 +154,7 @@ impl Shrink {
                 for y in cy * self.cell..((cy + 1) * self.cell).min(h) {
                     let row = &image.data[y * w * 4..][..w * 4];
                     let end = ((cx + 1) * self.cell).min(w);
-                    for pixel in row[cx * self.cell * 4..end * 4].chunks_exact(4) {
+                    for pixel in row[cx * self.cell * 4..end * 4].as_chunks::<4>().0 {
                         for c in 0..3 {
                             sum[c] += u64::from(pixel[c]);
                         }
@@ -166,10 +171,38 @@ impl Shrink {
 }
 
 impl CleanPlate {
+    /// Part of the output at `frame`, drawn over the finished canvas.
+    pub(crate) fn output(
+        &self,
+        path: &CameraPath,
+        rect: OfxRectI,
+        live: LiveCompositeMode,
+        frame: usize,
+        image: Option<&FrameBuffer>,
+    ) -> FrameBuffer {
+        let mut dst = FrameBuffer::new(rect.width() as u32, rect.height() as u32);
+        let mut writer = dst.writer();
+        writer.bounds = rect;
+        self.render(
+            &writer,
+            frame,
+            self.plan.frames.len() - 1,
+            image.map(FrameBuffer::view).as_ref(),
+            path,
+            live,
+            Diagnostic::None,
+            [0.0, 0.0, 0.0, 1.0],
+            1.0,
+        );
+        dst
+    }
+
     /// Find the loop within `range`, comparing `area` of the output as it is
-    /// drawn over the finished canvas. `read` returns a frame. Returns `None` if
-    /// cancelled, or if no frames are far enough apart to be a loop.
-    #[allow(clippy::too_many_arguments)]
+    /// drawn over the finished canvas. `read` returns a frame. `watch` gets each
+    /// frame as it is looked at, with a way to make a picture of its output.
+    /// Returns `None` if cancelled, or if no frames are far enough apart to be a
+    /// loop.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn find_loop(
         &self,
         path: &CameraPath,
@@ -178,29 +211,16 @@ impl CleanPlate {
         fps: f32,
         range: RangeInclusive<usize>,
         mut read: impl FnMut(usize) -> Option<Arc<FrameBuffer>>,
+        watch: &dyn Fn(usize, &dyn Fn() -> Option<Color>),
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Option<LoopTrim> {
         let (from, to) = (*range.start(), *range.end());
         let shrink = Shrink::new(area, range.count());
-        let draw = |rect: OfxRectI, frame: usize, image: Option<&FrameBuffer>| {
-            let mut dst = FrameBuffer::new(rect.width() as u32, rect.height() as u32);
-            let mut writer = dst.writer();
-            writer.bounds = rect;
-            self.render(
-                &writer,
-                frame,
-                self.plan.frames.len() - 1,
-                image.map(FrameBuffer::view).as_ref(),
-                path,
-                live,
-                Diagnostic::None,
-                [0.0, 0.0, 0.0, 1.0],
-                1.0,
-            );
-            dst
-        };
+        let empty = self.output(path, area, live, from, None);
         let mut still = vec![0; shrink.w * shrink.h * 3];
-        shrink.paste(&draw(area, from, None), area, &mut still);
+        shrink.paste(&empty, area, &mut still);
+        let backdrop = Color::of_rgba(empty.width as usize, empty.height as usize, &empty.data)?;
+        drop(empty);
 
         let mut thumbs = Vec::with_capacity(to + 1 - from);
         for n in from..=to {
@@ -212,7 +232,9 @@ impl CleanPlate {
             let thumb = self.plan.frames.get(n).copied().flatten().zip(read(n)).map(|(g, image)| {
                 let mut rgb = still.clone();
                 if let Some(rect) = shrink.snap(g.rect) {
-                    shrink.paste(&draw(rect, n, Some(&image)), rect, &mut rgb);
+                    let drawn = self.output(path, rect, live, n, Some(&image));
+                    shrink.paste(&drawn, rect, &mut rgb);
+                    watch(n, &|| Some(placed(&backdrop, area, &drawn, rect)));
                 }
                 Thumb::new(shrink.w, rgb)
             });
@@ -221,6 +243,21 @@ impl CleanPlate {
         let found = search(&thumbs, fps, cancelled)?;
         Some(LoopTrim { first: found.first + from, last: found.last + from, ..found })
     }
+}
+
+/// A small picture of `area`: `drawn`, which covers `rect`, over `backdrop`.
+fn placed(backdrop: &Color, area: OfxRectI, drawn: &FrameBuffer, rect: OfxRectI) -> Color {
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    Color::sample(w, h, |x, y| {
+        let (cx, cy) = (x as i32 + area.x1 - rect.x1, y as i32 + area.y1 - rect.y1);
+        let inside = (0..rect.width()).contains(&cx) && (0..rect.height()).contains(&cy);
+        let (pixels, at) = if inside {
+            (&drawn.data, cy as usize * drawn.width as usize + cx as usize)
+        } else {
+            (&backdrop.rgba, y * backdrop.height / h * backdrop.width + x * backdrop.width / w)
+        };
+        pixels.as_chunks::<4>().0[at]
+    })
 }
 
 /// Frames on each side of the seam that must also match, so that the motion
@@ -344,7 +381,7 @@ mod tests {
     fn a_still_or_never_repeating_shot_stays_nearly_whole() {
         let still: Vec<_> = (0..90).map(|_| thumb(8.0)).collect();
         let t = found(&still).unwrap();
-        assert_eq!((length(t), t.seam), (90 - 2 * radius(30.0) - 0 - 1, 0.0));
+        assert_eq!((length(t), t.seam), (90 - 2 * radius(30.0) - 1, 0.0));
 
         let walk: Vec<_> = (0..56).map(|i| thumb(i as f64)).collect();
         let t = found(&walk).unwrap();

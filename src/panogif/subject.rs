@@ -30,6 +30,17 @@ pub struct SubjectExtent {
     size: f64,
 }
 
+/// Widen a span of `limit` pixels by one if its length is odd, where there is
+/// room. Video encoders need even sides, and would add a black line.
+pub(crate) fn even_span(lo: i32, hi: i32, limit: i32) -> (i32, i32) {
+    match (hi - lo) % 2 {
+        0 => (lo, hi),
+        _ if hi < limit => (lo, hi + 1),
+        _ if lo > 0 => (lo - 1, hi),
+        _ => (lo, hi),
+    }
+}
+
 impl SubjectExtent {
     /// The area to show, with `room` times the subject's size on every side.
     /// Its sides are even where the canvas allows, as video encoders require.
@@ -39,12 +50,7 @@ impl SubjectExtent {
             let limit = limit as i32;
             let lo = ((lo - room).floor() as i32).clamp(0, limit - 1);
             let hi = ((hi + room).ceil() as i32).clamp(lo + 1, limit);
-            match (hi - lo) % 2 {
-                0 => (lo, hi),
-                _ if hi < limit => (lo, hi + 1),
-                _ if lo > 0 => (lo - 1, hi),
-                _ => (lo, hi),
-            }
+            even_span(lo, hi, limit)
         };
         let [x1, y1, x2, y2] = self.bounds;
         let (x1, x2) = side(x1, x2, canvas.0);
@@ -111,7 +117,8 @@ impl CleanPlate {
             tile.cells().filter(|c| mask.get(c.0) == Some(&true))
                 .map(|(_, x, y)| y * grid.w + x).collect()
         }).collect();
-        let marks = if grid.trust_people(&people, &motion) { people } else { motion };
+        let seen: Vec<_> = tiles.iter().map(|tile| tile.color.iter().flatten().count()).collect();
+        let marks = if grid.trust_people(&people, &motion, &seen) { people } else { motion };
         let [x1, y1, x2, y2] = grid.extent(&marks)?;
         let kept = |k: &&usize| {
             let (x, y) = (**k % grid.w, **k / grid.w);
@@ -260,24 +267,39 @@ impl Grid {
     }
 
     /// Whether the people mask marks the subject. The model always looks for a
-    /// person, so its mask is arbitrary in a shot of something else.
-    fn trust_people(&self, people: &[Marks], motion: &[Marks]) -> bool {
+    /// person, so its mask is arbitrary in a shot of something else. `seen` is the
+    /// number of cells each frame shows.
+    fn trust_people(&self, people: &[Marks], motion: &[Marks], seen: &[usize]) -> bool {
         let found = people.iter().filter(|m| !m.is_empty()).count();
         if found * 3 < people.len().max(1) {
             return false;
         }
         let (mut moving, mut explained) = (0, 0);
-        for (people, motion) in people.iter().zip(motion) {
+        // Cells in and out of the mask, and how many of them move.
+        let (mut inside, mut outside) = ([0, 0], [0, 0]);
+        for ((people, motion), &seen) in people.iter().zip(motion).zip(seen) {
             let mut near = vec![false; self.w * self.h];
             for &k in people {
                 self.around(k, 3).for_each(|n| near[n] = true);
             }
             moving += motion.len();
             explained += motion.iter().filter(|&&k| near[k]).count();
+            if !motion.is_empty() {
+                let mut masked = vec![false; self.w * self.h];
+                people.iter().for_each(|&k| masked[k] = true);
+                let both = motion.iter().filter(|&&k| masked[k]).count();
+                inside = [inside[0] + people.len(), inside[1] + both];
+                outside = [outside[0] + seen.saturating_sub(people.len()), outside[1] + motion.len() - both];
+            }
         }
         let area: usize = people.iter().map(Vec::len).sum();
+        // Ropes, shadows, parallax and bystanders can move more than the subject
+        // does in total, but not as densely as a mask that follows it.
+        let share = |[cells, moving]: [usize; 2]| moving as f64 / cells.max(1) as f64;
+        let follows = share(inside) >= 3.0 * share(outside)
+            && (share(inside) >= 0.5 || (share(inside) >= 0.25 && explained * 4 >= moving));
         // Little motion means the person is holding still.
-        moving * 10 < area || explained * 2 >= moving
+        moving * 10 < area || explained * 2 >= moving || follows
     }
 
     /// Bounds of the main region the marks cover over time, as inclusive cells.
@@ -403,6 +425,28 @@ mod tests {
     fn motion_overrules_a_mask_of_something_else() {
         let extent = find(walker, Some([90, 80, 130, 98]), None).unwrap();
         assert_near(extent, [40.0, 30.0, 162.0, 60.0]);
+    }
+
+    #[test]
+    fn a_mask_that_follows_the_motion_is_trusted_in_a_busy_scene() {
+        let grid = Grid { w: 100, h: 100 };
+        let block = |x: usize, y: usize, w: usize, h: usize| -> Marks {
+            (y..y + h).flat_map(|y| (x..x + w).map(move |x| y * 100 + x)).collect()
+        };
+        let ropes = || (0..100).step_by(6).flat_map(|y| block(0, y, 100, 1));
+        let seen = [10_000; 4];
+        let person: Vec<_> = (0..4).map(|i| block(5, 10 + 20 * i, 20, 20)).collect();
+        let motion: Vec<Marks> = person.iter().map(|p| {
+            let mut all: Marks = p.iter().copied().chain(ropes()).collect();
+            all.sort_unstable();
+            all.dedup();
+            all
+        }).collect();
+        assert!(motion[0].len() > 4 * person[0].len());
+        assert!(grid.trust_people(&person, &motion, &seen));
+        // The same mask on something that stands still while the rest moves.
+        let motion: Vec<Marks> = (0..4).map(|_| ropes().collect()).collect();
+        assert!(!grid.trust_people(&person, &motion, &seen));
     }
 
     #[test]

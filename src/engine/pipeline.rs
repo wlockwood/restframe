@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::progress::{Progress, Stage};
-use crate::image::{Component, ImageView, RowWriter};
+use rayon::prelude::*;
+
+use crate::image::{lerp_rgba, store_rgba, Component, ImageView, Rgba, RowWriter};
 use crate::math::{v2, Mat3, Vec2};
 use crate::motion::{estimate_affine, Pyramid};
 use crate::infill;
@@ -20,6 +22,7 @@ use crate::photometric::{
 use crate::panorama::{plan, Panorama, DEFAULT_BUDGET_CELLS};
 use crate::params::{DebugView, FallbackFill, MotionMode, TransformMode};
 use crate::tracking::{self, AutoSelect, TrackModel};
+use crate::viewer::{Grey, Pair, Painting, Scene, COMPARISON, STEADY};
 use crate::stitch::{
     build_hole_list, distance_transform_with_scratch, flood_border_holes,
     reject_implausible_detection, Accum, DtScratch,
@@ -157,6 +160,12 @@ impl TrackFrame {
     }
 }
 
+impl Grey {
+    pub(crate) fn of_track(frame: &TrackFrame) -> Self {
+        Self { width: frame.width as usize, height: frame.height as usize, luma: frame.luma.clone() }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct GuiParams {
     pub transform_mode: TransformMode,
@@ -264,6 +273,8 @@ pub struct PipelineScratch {
     pub panorama: Panorama,
     pub panogif: PanoGif,
     pub(super) shot: Option<super::projected::Shot>,
+    /// Where other renders of the same clip look for `shot`, and leave theirs.
+    pub shared: Option<Arc<super::shared::SharedSetup>>,
     panogif_model: Option<TrackModel>,
     pub photo: PhotoTrajectory,
     /// Candidate comparison, while `TrackModel::Auto` is still deciding.
@@ -281,14 +292,47 @@ pub struct PipelineScratch {
 
     pub last_motion_mode: Option<MotionMode>,
     pub last_pano_span: i32,
+    /// Frames in the clip, which may turn out to be more once it is unpacked.
+    pub last_source_len: usize,
     pub last_pano_ghost: f32,
     pub last_pano_transform: Option<TransformMode>,
     pub last_pano_match_exposure: bool,
+    pub last_pano_feather: f32,
 
+    /// The frame whose holes and fill are in the buffers above. `None` while
+    /// they are being replaced, since a cancelled render leaves them mixed.
     pub cached_frame_idx: Option<usize>,
-    pub cached_geom: Option<(TransformMode, i64, i64, i64, i64, i64, i64)>,
-    pub cached_temporal: Option<(i32, bool, i64, i64, bool, i64, TrackModel, MotionMode, bool)>,
+    pub cached_geom: Option<GeometryKey>,
+    pub cached_temporal: Option<TemporalKey>,
     pub cached_n_holes: usize,
+}
+
+/// The settings that decide where the holes are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeometryKey {
+    transform_mode: TransformMode,
+    rotation_degrees: f64,
+    scale: f64,
+    pan: (f64, f64),
+    center: (f64, f64),
+}
+
+/// The settings that decide what neighbouring frames put into them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TemporalKey {
+    window: i32,
+    use_future: bool,
+    decay: f32,
+    feather: f32,
+    ghost_threshold: f32,
+    match_exposure: bool,
+    nearest_priority: f32,
+    track_model: TrackModel,
+    motion_mode: MotionMode,
+    want_nearest: bool,
+    /// Together with the window, how far the camera path has to reach.
+    pano_span: i32,
+    offsets: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -307,6 +351,8 @@ pub struct PanogifStats {
     pub missing_pose: bool,
     pub projection: panogif::Projection,
     pub crop: SubjectCrop,
+    /// The part of the canvas that is shown, however it was chosen.
+    pub area: OfxRectI,
     /// How far lens correction moved the corners, as a fraction of their
     /// distance from the center. `None` if the frames are used as they are.
     pub lens: Option<f64>,
@@ -344,6 +390,7 @@ impl PipelineScratch {
             missing_pose: false,
             projection: panogif::Projection::Planar,
             crop: SubjectCrop::Off,
+            area: plan.rect(),
             lens: None,
         })
     }
@@ -378,6 +425,75 @@ pub trait FrameSource {
     /// generator — keep working on full-resolution frames unchanged.
     fn get_track_frame(&self, _index: isize) -> Option<Arc<TrackFrame>> {
         None
+    }
+
+    /// Wait until frame `index` can be read, or every frame if it is `None`.
+    /// Returns false if cancelled first.
+    ///
+    /// A video is unpacked in the background. A frame that is only late must not
+    /// be taken for one that is missing, because the camera path and the
+    /// panorama are kept, and would keep the gap.
+    fn wait_for(&self, _index: Option<usize>, _progress: &Progress, _cancelled: &dyn Fn() -> bool) -> bool {
+        true
+    }
+
+    /// A hint that these frames are about to be read, one after another.
+    fn prefetch(&self, _frames: std::ops::Range<usize>) {}
+}
+
+/// Asks for the next few frames whenever a pass over a clip runs out of them, so
+/// that they are decoded side by side.
+#[derive(Default)]
+pub struct ReadAhead {
+    /// The frames asked for last.
+    asked: std::ops::Range<usize>,
+}
+
+impl ReadAhead {
+    /// Fits in the smallest cache a source keeps, with room to spare.
+    const FRAMES: usize = 8;
+
+    /// Call before reading `index`, in a pass that stops short of `end`.
+    pub fn before(&mut self, source: &impl FrameSource, index: usize, end: usize) {
+        if !self.asked.contains(&index) {
+            self.asked = index..(index + Self::FRAMES).min(end);
+            source.prefetch(self.asked.clone());
+        }
+    }
+
+    pub fn frames(&self) -> std::ops::Range<usize> {
+        self.asked.clone()
+    }
+}
+
+/// A source whose frames are waited for one by one.
+struct Patient<'a, S> {
+    source: &'a S,
+    progress: Arc<Progress>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<S: FrameSource> Patient<'_, S> {
+    fn wait(&self, index: isize) -> Option<()> {
+        let index = usize::try_from(index).ok().filter(|&index| index < self.source_len())?;
+        self.source.wait_for(Some(index), &self.progress, &|| is_cancelled(self.cancel)).then_some(())
+    }
+}
+
+impl<S: FrameSource> FrameSource for Patient<'_, S> {
+    fn get_frame(&self, index: isize) -> Option<Arc<FrameBuffer>> {
+        self.wait(index)?;
+        self.source.get_frame(index)
+    }
+    fn source_len(&self) -> usize {
+        self.source.source_len()
+    }
+    fn get_track_frame(&self, index: isize) -> Option<Arc<TrackFrame>> {
+        self.wait(index)?;
+        self.source.get_track_frame(index)
+    }
+    fn prefetch(&self, frames: std::ops::Range<usize>) {
+        self.source.prefetch(frames);
     }
 }
 
@@ -442,7 +558,7 @@ fn probe_track_model(
     // footage the choice will actually be used on.
     let mut pairs: Vec<isize> = Vec::new();
     let mut n = reference;
-    while pairs.len() < tracking::PROBE_PAIRS && n < hi - 1 {
+    while pairs.len() < tracking::PROBE_PAIRS && n < hi {
         pairs.push(n);
         n += 1;
     }
@@ -468,6 +584,8 @@ fn probe_track_model(
             let b_rgba = b.to_rgba8();
             (a_rgba, b_rgba, a.rect(), b.rect())
         });
+        // Recorded together, so that a pair cut short by a cancel counts for nothing.
+        let mut scores = Vec::with_capacity(TrackModel::CANDIDATES.len());
         for candidate in TrackModel::CANDIDATES {
             let built = match &track {
                 Some((a, b)) => {
@@ -499,13 +617,16 @@ fn probe_track_model(
                 )
             } else {
                 let (Some(fa), Some(fb)) = (source.get_frame(n), source.get_frame(n + 1)) else {
-                    scratch.auto_track.record(candidate, None);
+                    if is_cancelled(cancel) {
+                        return;
+                    }
+                    scores.push((candidate, None));
                     continue;
                 };
                 let rect = fa.rect();
                 let PipelineScratch { roll, probe, .. } = scratch;
                 if !build_pair(roll, probe, &fa, &fb, candidate, None, true) {
-                    scratch.auto_track.record(candidate, None);
+                    scores.push((candidate, None));
                     continue;
                 }
                 tracking::solve_and_score(
@@ -520,9 +641,10 @@ fn probe_track_model(
                     true,
                 )
             };
-            scratch
-                .auto_track
-                .record(candidate, scored.map(|(_, _, sc)| sc));
+            scores.push((candidate, scored.map(|(_, _, sc)| sc)));
+        }
+        for (candidate, score) in scores {
+            scratch.auto_track.record(candidate, score);
         }
         scratch.auto_track.finish_pair();
         if !scratch.auto_track.is_probing() {
@@ -652,6 +774,29 @@ fn build_track_pair(
     true
 }
 
+/// Show how a frame lines up with the next one. `warp` takes full-size pixels of
+/// frame `n` to frame `n + 1`.
+fn show_link(progress: &Progress, source: &impl FrameSource, n: isize, warp: Mat3) {
+    progress.viewer().offer(Stage::Tracking, COMPARISON, || {
+        let load = |n: isize| {
+            if let Some(track) = source.get_track_frame(n) {
+                let size = (f64::from(track.width) * track.scale, f64::from(track.height) * track.scale);
+                return Some((Arc::new(Grey::of_track(&track)), size));
+            }
+            let frame = source.get_frame(n)?;
+            let small = Grey::of_rgba(frame.width as usize, frame.height as usize, &frame.data)?;
+            Some((Arc::new(small), (f64::from(frame.width), f64::from(frame.height))))
+        };
+        let ((earlier, (w, h)), (later, _)) = (load(n)?, load(n + 1)?);
+        Some(Scene::Aligned(Pair {
+            earlier,
+            later,
+            frames: (n as usize, n as usize + 1),
+            warp: Mat3::scale(1.0 / w, 1.0 / h) * warp * Mat3::scale(w, h),
+        }))
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ensure_pipeline_links(
     source: &impl FrameSource,
@@ -686,6 +831,7 @@ fn ensure_pipeline_links(
         if scratch.track_effective != Some(m) {
             scratch.traj.clear();
             scratch.photo.clear();
+            scratch.panorama = Panorama::new();
             scratch.track_effective = Some(m);
         }
     }
@@ -770,8 +916,10 @@ fn ensure_pipeline_links(
                     },
                     ref_i,
                 );
+                show_link(&scratch.progress, source, n, warp.inverse());
             }
-            if let Some(from) = dead_from {
+            // A frame that was given up on because of a cancel says nothing.
+            if let Some(from) = dead_from.filter(|_| !is_cancelled(cancel)) {
                 scratch.traj.insert(from as i64, Link::UNKNOWN, ref_i);
             }
         }
@@ -846,8 +994,10 @@ fn ensure_pipeline_links(
                     },
                     ref_i,
                 );
+                show_link(&scratch.progress, source, n, warp);
             }
-            if let Some(from) = dead_from {
+            // A frame that was given up on because of a cancel says nothing.
+            if let Some(from) = dead_from.filter(|_| !is_cancelled(cancel)) {
                 scratch.traj.insert(from as i64, Link::UNKNOWN, ref_i);
             }
         }
@@ -867,25 +1017,26 @@ pub fn ensure_pipeline_panorama(
         return false;
     }
 
-    if let Some(p) = scratch.panorama.plan {
-        if scratch.panorama.contributors() > 0
-            && p.span == params.pano_span
+    let kept = scratch.panorama.plan.filter(|p| {
+        p.span == params.pano_span
             && scratch.panorama.first_writer == params.pano_first_writer
-            && reference as i64 >= p.lo
-            && reference as i64 <= p.hi
-        {
-            return true;
-        }
+            && (p.lo..=p.hi).contains(&(reference as i64))
+    });
+    if kept.is_some() && scratch.panorama.complete {
+        return scratch.panorama.contributors() > 0;
     }
 
-    let ref_i = reference as i64;
+    // One that was cancelled half way is carried on with, around the frame it
+    // was started from.
+    let ref_i = kept.map_or(reference as i64, |p| p.reference);
+    let reference = ref_i as isize;
     let (reach_lo, reach_hi) = scratch.traj.reach(ref_i);
     let want_lo = (ref_i - params.pano_span as i64).max(0);
     let want_hi = ref_i + params.pano_span as i64;
     let lo = want_lo.max(reach_lo);
     let hi = want_hi.min(reach_hi);
 
-    let Some(p) = plan(
+    let Some(p) = kept.or_else(|| plan(
         &scratch.traj,
         ref_i,
         lo,
@@ -893,7 +1044,7 @@ pub fn ensure_pipeline_panorama(
         win,
         DEFAULT_BUDGET_CELLS,
         params.pano_span,
-    ) else {
+    )) else {
         return false;
     };
 
@@ -939,7 +1090,46 @@ pub fn ensure_pipeline_panorama(
         );
     }
 
+    // A frame that arrived too late to be read leaves this unfinished.
+    if is_cancelled(cancel) {
+        return false;
+    }
+    scratch.panorama.complete = true;
     scratch.panorama.contributors() > 0
+}
+
+/// Merge the frames around the middle of `range` into one still picture of the
+/// scene. `background` shows where no frame looked. `None` if cancelled, or if
+/// there is nothing to merge.
+pub fn render_consensus_panorama(
+    range: std::ops::RangeInclusive<usize>,
+    source: &impl FrameSource,
+    params: &GuiParams,
+    background: Rgba,
+    scratch: &mut PipelineScratch,
+    cancel: Option<&AtomicBool>,
+) -> Option<FrameBuffer> {
+    if !source.wait_for(None, &scratch.progress, &|| is_cancelled(cancel)) {
+        return None;
+    }
+    let (first, last) = (*range.start() as isize, (*range.end()).min(source.source_len().checked_sub(1)?) as isize);
+    let (center, span) = ((first + last) / 2, params.pano_span as isize);
+    let win = source.get_frame(center)?.rect();
+    let (lo, hi) = ((center - span).max(first), (center + span).min(last));
+    ensure_pipeline_links(source, center, lo, hi, scratch, params.motion_mode, params.track_model, cancel);
+    if !ensure_pipeline_panorama(source, center, win, scratch, params, cancel) {
+        return None;
+    }
+    let panorama = &scratch.panorama;
+    let plan = panorama.plan?;
+    let mut picture = FrameBuffer::new(plan.w as u32, plan.h as u32);
+    picture.data.par_chunks_exact_mut(plan.w * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..plan.w {
+            let color = panorama.cell(x, y).map_or(background, |c| lerp_rgba(&background, &c, c[3].clamp(0.0, 1.0)));
+            store_rgba(row, x, &color);
+        }
+    });
+    Some(picture)
 }
 
 const EXPOSURE_STRIDE: usize = 8;
@@ -1054,6 +1244,11 @@ pub fn render_panogif_frame(
     scratch: &mut PipelineScratch,
     cancel: Option<&AtomicBool>,
 ) -> Option<FrameBuffer> {
+    // The canvas is sized for the whole shot, so all of it has to be there. How
+    // long the shot is may only be known then.
+    if !source.wait_for(None, &scratch.progress, &|| is_cancelled(cancel)) {
+        return None;
+    }
     let total = source.source_len();
     if current_index >= total {
         return None;
@@ -1159,6 +1354,22 @@ pub fn render_panogif_frame(
         scratch
             .panogif
             .fold_under(n, &fb.view(), chain.warp, 0.5, &photo);
+        // While playing, each frame adds only itself. That is not worth showing.
+        if target - start >= 8 {
+            let canvas = &scratch.panogif;
+            scratch.progress.viewer().offer(Stage::Panorama, STEADY, || {
+                let to_canvas = plan.from_anchor() * chain.warp;
+                let (w, h) = (f64::from(fb.width), f64::from(fb.height));
+                let outline = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| {
+                    let p = to_canvas.transform_point(v2(x, y));
+                    ((p.x / plan.w as f64) as f32, (p.y / plan.h as f64) as f32)
+                });
+                Some(Scene::Canvas {
+                    image: Arc::new(canvas.picture()?),
+                    state: Painting::Landed { frame: n as usize, outline: outline.into() },
+                })
+            });
+        }
     }
 
     scratch.progress.enter(Stage::Rendering);
@@ -1206,9 +1417,11 @@ pub fn render_frame_cancellable(
     if is_cancelled(cancel) {
         return None;
     }
+    scratch.progress.viewer().set_clip(source.source_len());
     if params.panogif {
         return render_panogif_frame(current_index, source, params, scratch, cancel);
     }
+    let source = &Patient { source, progress: Arc::clone(&scratch.progress), cancel };
     let current_fb = source.get_frame(current_index as isize)?;
     let w = current_fb.width as usize;
     let h = current_fb.height as usize;
@@ -1227,16 +1440,24 @@ pub fn render_frame_cancellable(
         scratch.cached_frame_idx = None;
     }
 
+    if scratch.last_source_len != source.source_len() {
+        scratch.panorama = Panorama::new();
+        scratch.cached_frame_idx = None;
+        scratch.last_source_len = source.source_len();
+    }
+
     if scratch.last_pano_span != params.pano_span
         || scratch.last_pano_ghost != params.ghost_threshold
         || scratch.last_pano_transform != Some(params.transform_mode)
         || scratch.last_pano_match_exposure != params.match_exposure
+        || scratch.last_pano_feather != params.feather
     {
         scratch.panorama = Panorama::new();
         scratch.last_pano_span = params.pano_span;
         scratch.last_pano_ghost = params.ghost_threshold;
         scratch.last_pano_transform = Some(params.transform_mode);
         scratch.last_pano_match_exposure = params.match_exposure;
+        scratch.last_pano_feather = params.feather;
     }
 
     let pivot = Vec2 {
@@ -1261,26 +1482,27 @@ pub fn render_frame_cancellable(
             || params.debug == DebugView::TemporalDepth);
     let want_nearest = params.border_source < 1.0 || !pano_needed;
 
-    let geom_key = (
-        params.transform_mode,
-        (params.rotation_degrees * 1000.0) as i64,
-        (params.scale * 1000.0) as i64,
-        (params.pan_x * 10.0) as i64,
-        (params.pan_y * 10.0) as i64,
-        (params.center_x * 1000.0) as i64,
-        (params.center_y * 1000.0) as i64,
-    );
-    let temp_key = (
-        params.temporal_window,
-        params.use_future,
-        (params.temporal_decay * 1000.0) as i64,
-        (params.ghost_threshold * 1000.0) as i64,
-        params.match_exposure,
-        (params.nearest_priority * 1000.0) as i64,
-        params.track_model,
-        params.motion_mode,
+    let geom_key = GeometryKey {
+        transform_mode: params.transform_mode,
+        rotation_degrees: params.rotation_degrees,
+        scale: params.scale,
+        pan: (params.pan_x, params.pan_y),
+        center: (params.center_x, params.center_y),
+    };
+    let temp_key = TemporalKey {
+        window: params.temporal_window,
+        use_future: params.use_future,
+        decay: params.temporal_decay,
+        feather: params.feather,
+        ghost_threshold: params.ghost_threshold,
+        match_exposure: params.match_exposure,
+        nearest_priority: params.nearest_priority,
+        track_model: params.track_model,
+        motion_mode: params.motion_mode,
         want_nearest,
-    );
+        pano_span: params.pano_span,
+        offsets: params.fallback.copies_nearest(),
+    };
 
     let can_reuse_accum = scratch.cached_frame_idx == Some(current_index)
         && scratch.cached_geom == Some(geom_key)
@@ -1296,6 +1518,9 @@ pub fn render_frame_cancellable(
         if is_cancelled(cancel) {
             return None;
         }
+
+        // Set again once everything below is in place.
+        scratch.cached_frame_idx = None;
 
         match params.transform_mode {
             TransformMode::ApplyHere => {
@@ -1324,19 +1549,15 @@ pub fn render_frame_cancellable(
 
         let mut pano_ready = false;
         if holes_count > 0 {
-            let PipelineScratch { mask, off, dt, .. } = scratch;
-            let _ = distance_transform_with_scratch(
-                &mask[..w * h],
-                w,
-                h,
-                &mut off[..w * h],
-                dt,
-            );
+            if params.fallback.copies_nearest() {
+                let PipelineScratch { mask, off, dt, .. } = scratch;
+                let _ = distance_transform_with_scratch(&mask[..w * h], w, h, &mut off[..w * h], dt);
+            }
 
             let total_span = params.temporal_window.max(params.pano_span) as isize;
             if total_span > 0 {
                 let lo = (current_index as isize - total_span).max(0);
-                let hi = current_index as isize + total_span;
+                let hi = (current_index as isize + total_span).min(source.source_len() as isize - 1);
                 ensure_pipeline_links(
                     source,
                     current_index as isize,
@@ -1473,7 +1694,6 @@ pub fn render_frame_cancellable(
 
     if n_holes == 0 {
         let rp = ResolveParams {
-            feather: params.feather,
             fallback: params.fallback,
             debug: params.debug,
             max_layers: 1,
@@ -1532,7 +1752,6 @@ pub fn render_frame_cancellable(
     }
 
     let rp = ResolveParams {
-        feather: params.feather,
         fallback: params.fallback,
         debug: params.debug,
         max_layers: (params.temporal_window as u32 * if params.use_future { 2 } else { 1 }).max(1),
@@ -1638,6 +1857,163 @@ mod tests {
         let original = source.get_frame(0).unwrap();
         let output = render_frame(0, &source, &params, &mut PipelineScratch::default()).unwrap();
         assert_eq!(output.data, original.data);
+    }
+
+    /// Sets `stop` after a number of reads, as a user changing their mind would,
+    /// and has no frames from then on, as when they are still being unpacked.
+    struct Impatient<'a> {
+        clip: Clip,
+        reads_left: std::cell::Cell<usize>,
+        stop: &'a AtomicBool,
+    }
+
+    impl FrameSource for Impatient<'_> {
+        fn source_len(&self) -> usize {
+            LEN
+        }
+        fn get_frame(&self, i: isize) -> Option<Arc<FrameBuffer>> {
+            let left = self.reads_left.get();
+            self.reads_left.set(left.saturating_sub(1));
+            if left == 0 {
+                self.stop.store(true, Ordering::Relaxed);
+                return None;
+            }
+            self.clip.get_frame(i)
+        }
+    }
+
+    fn border_fill() -> GuiParams {
+        GuiParams { panogif: false, rotation_degrees: 8.0, track_model: TrackModel::Raw, ..GuiParams::default() }
+    }
+
+    /// Wherever a render is cancelled, the next one must come out as if it never
+    /// happened: no holes of another frame, and no half-built panorama.
+    #[test]
+    fn a_cancelled_render_leaves_nothing_behind() {
+        let params = border_fill();
+        let tilted = GuiParams { rotation_degrees: -20.0, ..params };
+        let clean = Clip::new(false);
+        let want = |index, params| render_frame(index, &clean, params, &mut PipelineScratch::default()).unwrap().data;
+        let (first, other) = (want(4, &params), want(4, &tilted));
+        for reads in [1, 5, 12, 20, 30, 40] {
+            let stop = AtomicBool::new(false);
+            let source = Impatient { clip: Clip::new(false), reads_left: usize::MAX.into(), stop: &stop };
+            let mut scratch = PipelineScratch::default();
+            let draw = |params: &GuiParams, scratch: &mut PipelineScratch| {
+                render_frame_cancellable(4, &source, params, scratch, Some(&stop)).map(|frame| frame.data)
+            };
+            assert!(draw(&params, &mut scratch).unwrap() == first);
+            // Only a new panorama reads enough to be stopped late.
+            scratch.panorama = Panorama::new();
+            source.reads_left.set(reads);
+            let stopped = draw(&tilted, &mut scratch).is_none();
+            assert!(stopped || reads > 12, "read {reads} was never reached");
+            source.reads_left.set(usize::MAX);
+            stop.store(false, Ordering::Relaxed);
+            assert!(draw(&params, &mut scratch).unwrap() == first, "after {reads} reads");
+            assert!(draw(&tilted, &mut scratch).unwrap() == other, "after {reads} reads");
+        }
+    }
+
+    /// The same for the very first render, which also solves the camera path and
+    /// picks the tracking model.
+    #[test]
+    fn a_cancelled_first_render_leaves_nothing_behind() {
+        for track_model in [TrackModel::Raw, TrackModel::Auto] {
+            let params = GuiParams { track_model, ..border_fill() };
+            let want = render_frame(4, &Clip::new(false), &params, &mut PipelineScratch::default()).unwrap().data;
+            for reads in [1, 2, 3, 4, 7, 12, 18, 25] {
+                let stop = AtomicBool::new(false);
+                let source = Impatient { clip: Clip::new(false), reads_left: reads.into(), stop: &stop };
+                let mut scratch = PipelineScratch::default();
+                assert!(render_frame_cancellable(4, &source, &params, &mut scratch, Some(&stop)).is_none());
+                stop.store(false, Ordering::Relaxed);
+                source.reads_left.set(usize::MAX);
+                let next = render_frame_cancellable(4, &source, &params, &mut scratch, Some(&stop)).unwrap();
+                assert!(next.data == want, "{track_model:?}, after {reads} reads");
+            }
+        }
+    }
+
+    /// Some containers claim fewer frames than they hold, which only shows once
+    /// the video is unpacked.
+    #[test]
+    fn frames_found_later_are_used() {
+        struct Growing(Clip, std::cell::Cell<usize>);
+        impl FrameSource for Growing {
+            fn source_len(&self) -> usize {
+                self.1.get()
+            }
+            fn get_frame(&self, i: isize) -> Option<Arc<FrameBuffer>> {
+                self.0.get_frame(i).filter(|_| i < self.1.get() as isize)
+            }
+        }
+        let params = border_fill();
+        let want = render_frame(4, &Clip::new(false), &params, &mut PipelineScratch::default()).unwrap().data;
+        let source = Growing(Clip::new(false), 6.into());
+        let mut scratch = PipelineScratch::default();
+        assert!(render_frame(4, &source, &params, &mut scratch).unwrap().data != want);
+        source.1.set(LEN);
+        assert!(render_frame(4, &source, &params, &mut scratch).unwrap().data == want);
+    }
+
+    /// Changing a setting must give what a fresh start with it would.
+    #[test]
+    fn every_border_fill_setting_reaches_the_picture() {
+        let source = Clip::new(false);
+        // Once with the panorama filling the border, once with an average of the
+        // nearest frames.
+        let nearest =
+            GuiParams { border_source: 0.0, pano_span: 0, temporal_window: 3, nearest_priority: 0.0, ..border_fill() };
+        let short = GuiParams { pano_span: 2, temporal_window: 1, ..border_fill() };
+        for base in [border_fill(), nearest, short] {
+            let mut scratch = PipelineScratch::default();
+            let before = render_frame(4, &source, &base, &mut scratch).unwrap().data;
+            for (name, params) in [
+                ("feather", GuiParams { feather: 40.0, ..base }),
+                ("rotation", GuiParams { rotation_degrees: 8.0004, ..base }),
+                ("pan", GuiParams { pan_x: 0.04, ..base }),
+                ("model", GuiParams { track_model: TrackModel::LocalContrast, ..base }),
+                ("fallback", GuiParams { fallback: FallbackFill::Extend, ..base }),
+                ("shorter span", GuiParams { pano_span: 1, ..base }),
+                ("longer span", GuiParams { pano_span: 7, ..base }),
+            ] {
+                render_frame(4, &source, &base, &mut scratch).unwrap();
+                let kept = render_frame(4, &source, &params, &mut scratch).unwrap().data;
+                let fresh = render_frame(4, &source, &params, &mut PipelineScratch::default()).unwrap().data;
+                assert!(kept == fresh, "{name} was changed, but not everything followed");
+                assert!(name != "feather" || fresh != before);
+            }
+        }
+    }
+
+    /// The last frames have few neighbours, and none of them past the end.
+    #[test]
+    fn the_track_model_is_chosen_from_frames_that_exist() {
+        let source = Clip::new(false);
+        let params = GuiParams { track_model: TrackModel::Auto, ..border_fill() };
+        let mut scratch = PipelineScratch::default();
+        render_frame(LEN - 1, &source, &params, &mut scratch).unwrap();
+        let mut full = PipelineScratch::default();
+        probe_track_model(&source, 0, 0, LEN as isize - 1, &mut full, None);
+        assert_eq!(scratch.auto_track.chosen(), full.auto_track.chosen());
+        assert!(!scratch.traj.has(LEN as i64 - 1), "solved a link to a frame past the end");
+    }
+
+    #[test]
+    fn a_consensus_panorama_is_wider_than_its_frames() {
+        let source = Clip::new(false);
+        let params = GuiParams { panogif: false, ..GuiParams::default() };
+        let draw = |range, background| {
+            render_consensus_panorama(range, &source, &params, background, &mut PipelineScratch::default(), None).unwrap()
+        };
+        let whole = draw(0..=LEN - 1, [0.0; 4]);
+        assert!(whole.width > 160 && whole.height > 240, "{} x {}", whole.width, whole.height);
+        let pixels = whole.data.as_chunks::<4>().0;
+        assert!(pixels.iter().filter(|p| p[3] == 255).count() > 160 * 240);
+        assert!(pixels.iter().any(|p| p[3] == 0));
+        assert!(draw(0..=LEN - 1, [0.0, 0.0, 0.0, 1.0]).data.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        assert_eq!(draw(3..=3, [0.0; 4]).data, source.get_frame(3).unwrap().data);
     }
 
     /// `W(a -> b)` from pyramids built fresh for this pair alone.

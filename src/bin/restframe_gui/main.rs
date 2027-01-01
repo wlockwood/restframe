@@ -5,6 +5,10 @@
 
 mod app;
 mod batch;
+mod crop_tool;
+mod job_view;
+#[cfg(test)]
+mod raster;
 mod tip_pictures;
 mod timeline_bar;
 mod tips;
@@ -12,35 +16,14 @@ mod tips;
 use app::RestframeGuiApp;
 use eframe::egui;
 
-/// The window and taskbar icon, drawn rather than shipped as an asset.
-///
-/// A rotated frame leaving an uncovered corner, which is the problem the
-/// program exists to solve.
+/// The window and taskbar icon, embedded from `assets/restframe-icon.png`.
 fn app_icon() -> egui::IconData {
-    const S: usize = 64;
-    let mut rgba = vec![0u8; S * S * 4];
-    let (cx, cy) = (S as f32 / 2.0, S as f32 / 2.0);
-    let (sin, cos) = (-0.28f32).sin_cos();
-
-    for y in 0..S {
-        for x in 0..S {
-            // Inverse-rotate into the source frame's space; anything landing
-            // outside it is the uncovered wedge.
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let (u, v) = (dx * cos + dy * sin, -dx * sin + dy * cos);
-            let inside = u.abs() < 25.0 && v.abs() < 17.0;
-            let in_disc = dx * dx + dy * dy < 30.0 * 30.0;
-
-            let px = match (in_disc, inside) {
-                (false, _) => [0, 0, 0, 0],
-                (true, true) => [90, 178, 232, 255],
-                (true, false) => [62, 207, 142, 255],
-            };
-            rgba[(y * S + x) * 4..(y * S + x) * 4 + 4].copy_from_slice(&px);
-        }
-    }
-
-    egui::IconData { rgba, width: S as u32, height: S as u32 }
+    let bytes = include_bytes!("../../../assets/restframe-icon.png");
+    let img = image::load_from_memory(bytes)
+        .expect("embedded Restframe icon must be valid PNG")
+        .to_rgba8();
+    let (width, height) = img.dimensions();
+    egui::IconData { rgba: img.into_raw(), width, height }
 }
 
 fn main() -> eframe::Result<()> {

@@ -247,11 +247,10 @@ impl Correction {
             return CorrectionLut::Linear(self.chain.gain);
         }
         let mut table = Box::new([[0.0f32; LUT_SIZE]; 3]);
-        for c in 0..3 {
-            let g = self.chain.gain[c];
-            for i in 0..LUT_SIZE {
+        for (channel, g) in table.iter_mut().zip(self.chain.gain) {
+            for (i, entry) in channel.iter_mut().enumerate() {
                 let x = i as f32 / LUT_MAX_IDX as f32;
-                table[c][i] = self.tf.encode(self.tf.decode(x) * g);
+                *entry = self.tf.encode(self.tf.decode(x) * g);
             }
         }
         CorrectionLut::Lut {
@@ -317,9 +316,9 @@ fn build_ln_decode_lut(tf: TransferFn) -> [f32; LUT_SIZE] {
     // interpolation near 0 remains finite.
     let min_l = tf.decode(0.5 / LUT_MAX_IDX as f32).max(1e-12);
     table[0] = min_l.ln();
-    for i in 1..LUT_SIZE {
+    for (i, entry) in table.iter_mut().enumerate().skip(1) {
         let x = i as f32 / LUT_MAX_IDX as f32;
-        table[i] = tf.decode(x).max(1e-12).ln();
+        *entry = tf.decode(x).max(1e-12).ln();
     }
     table
 }
@@ -883,8 +882,8 @@ mod tests {
         // camera would, then check the estimate is not dragged down by it.
         let mut b = gained(&a, truth, tf);
         for v in b.chunks_mut(4) {
-            for c in 0..3 {
-                v[c] = v[c].min(1.0);
+            for value in &mut v[..3] {
+                *value = value.min(1.0);
             }
         }
 

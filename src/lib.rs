@@ -1,6 +1,6 @@
-//! # Restframe — Temporal Border Fill
+//! # Restframe — Living panoramas from moving shots.
 //!
-//! An OpenFX plugin that removes the black wedges left by an arbitrary rotation
+//! Also includes an OpenFX plugin that removes the black wedges left by an arbitrary rotation
 //! (horizon levelling, a 45-degree dutch, a stabilisation solve) *without*
 //! zooming in and without smearing a blur across the edge. The uncovered pixels
 //! are synthesised from the footage itself: neighbouring frames are registered
@@ -15,7 +15,7 @@
 //!            |   clipGetImage(T+1)    >-- align --> inverse warp --> accumulate
 //!            |   clipGetImage(T-2) --/                                   |
 //!            |            ...                                            v
-//!            +-------------------------------------------> resolve: seam blend,
+//!            +-------------------------------------------> resolve: choose source,
 //!                                                           fallback, single blit
 //! ```
 //!
@@ -57,6 +57,7 @@ pub mod render;
 pub mod stitch;
 pub mod tracking;
 pub mod trajectory;
+pub mod viewer;
 pub mod warp;
 
 #[cfg(feature = "cli")]

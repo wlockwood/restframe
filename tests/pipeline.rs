@@ -184,7 +184,6 @@ fn temporal_fill_reproduces_the_historical_frame_exactly() {
         &accum,
         &row_start,
         &ResolveParams {
-            feather: 0.0,
             fallback: FallbackFill::Extend,
             debug: DebugView::Off,
             max_layers: 1,
@@ -280,7 +279,6 @@ fn reconstruction_is_used_all_the_way_to_the_seam() {
         &accum,
         &row_start,
         &ResolveParams {
-            feather,
             fallback: FallbackFill::Diffuse,
             debug: DebugView::Off,
             max_layers: 1,
@@ -575,7 +573,6 @@ fn temporal_fill_works_on_u8_buffers() {
         &accum,
         &row_start,
         &ResolveParams {
-            feather: 0.0,
             fallback: FallbackFill::Extend,
             debug: DebugView::Off,
             max_layers: 1,

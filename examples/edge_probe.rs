@@ -121,9 +121,9 @@ impl Crop {
     /// Uniform gain on encoded values - the cheap version, kept as a baseline.
     fn gained(&self, g: f32) -> Crop {
         let mut data = self.data.clone();
-        for c in data.chunks_mut(4) {
-            for k in 0..3 {
-                c[k] *= g;
+        for c in data.as_chunks_mut::<4>().0 {
+            for v in &mut c[..3] {
+                *v *= g;
             }
         }
         Crop { data, rect: self.rect }
@@ -222,13 +222,11 @@ fn survey(dir: &Path, stride: usize) {
 struct Score {
     mae: f64,
     psnr: f64,
-    worst: f64,
-    n: usize,
 }
 
 fn score_ring(out: &Frame, truth: &Frame, mask: &[u8]) -> Score {
     let (w, h) = (out.w, out.h);
-    let (mut se, mut ae, mut worst, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+    let (mut se, mut ae, mut n) = (0.0f64, 0.0f64, 0usize);
     for y in 0..h {
         for x in 0..w {
             if mask[y * w + x] != HOLE {
@@ -240,13 +238,12 @@ fn score_ring(out: &Frame, truth: &Frame, mask: &[u8]) -> Score {
                 let d = (a[c] - b[c]) as f64;
                 se += d * d;
                 ae += d.abs();
-                worst = worst.max(d.abs());
             }
             n += 1;
         }
     }
     let m = (n * 3).max(1) as f64;
-    Score { mae: ae / m, psnr: 10.0 * (1.0 / (se / m).max(1e-12)).log10(), worst, n }
+    Score { mae: ae / m, psnr: 10.0 * (1.0 / (se / m).max(1e-12)).log10() }
 }
 
 /// Mean abs error bucketed by distance from the native boundary.
@@ -473,7 +470,6 @@ fn run_case(
     }
 
     let rp = ResolveParams {
-        feather: c.feather,
         fallback: c.fallback,
         debug: DebugView::Off,
         max_layers: 16,
@@ -663,7 +659,7 @@ fn gt(dir: &Path, refn: usize, window: usize, inset: i32) {
         },
         refn, &crops, &warps, truth, canvas, pano.as_ref(),
     );
-    let diffuse = run_case(
+    run_case(
         &Case {
             label: "Diffuse fallback (no temporal)",
             in_kernel_photo: false,
@@ -1222,10 +1218,7 @@ fn reach_probe(dir: &Path, count: usize) {
         // Walk outward from the anchor exactly as ensure_pipeline_links does.
         for dir in [1i64, -1] {
             let mut n = if dir > 0 { anchor } else { anchor - 1 };
-            loop {
-                let Some((k, wm, r)) = inliers.iter().find(|(k, _, _)| *k == n).copied() else {
-                    break;
-                };
+            while let Some((k, wm, r)) = inliers.iter().find(|(k, _, _)| *k == n).copied() {
                 if r < MIN_LINK_INLIERS {
                     if poison_range {
                         // The old behaviour: everything onward is declared dead.
@@ -1836,7 +1829,7 @@ fn main() {
             args[3].parse().unwrap(),
             args[4].parse().unwrap(),
             Path::new(&args[5]),
-            args.get(6).map_or(true, |v| v != "0"),
+            args.get(6).is_none_or(|v| v != "0"),
         ),
         other => eprintln!("unknown mode {other}"),
     }

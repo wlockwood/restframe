@@ -3,7 +3,7 @@ name = "restframe"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "OpenFX plugin that fills rotation/stabilisation borders by back-projecting temporally adjacent frames"
+description = "Living panoramas from moving shots, plus an OpenFX temporal border fill plugin"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -19,7 +19,7 @@ rayon = "1.10"
 version = "=2.0.0-rc.12"
 optional = true
 default-features = false
-features = ["std", "load-dynamic", "preload-dylibs", "api-20"]
+features = ["std", "load-dynamic", "preload-dylibs", "api-22"]
 
 # Checks an ONNX Runtime library before `ort`, which hangs on one it rejects.
 [dependencies.libloading]

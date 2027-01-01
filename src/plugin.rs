@@ -4,6 +4,7 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::Ordering;
 
 use crate::clip::Clip;
 use crate::instance::Instance;
@@ -63,10 +64,31 @@ pub unsafe extern "C" fn main_entry(
         ACTION_GET_CLIP_PREFERENCES => get_clip_preferences(out_args),
         ACTION_IS_IDENTITY => is_identity(effect, in_args, out_args),
         ACTION_RENDER => render::render(effect, in_args),
-        // Everything else (begin/end sequence render, instance changed,
-        // is-identity, ...) takes the host's default behaviour.
+        ACTION_INSTANCE_CHANGED if is_new_footage(in_args) => forget_footage(effect),
+        ACTION_PURGE_CACHES => forget_footage(effect),
+        // Everything else (begin/end sequence render, a parameter changed, ...)
+        // takes the host's default behaviour.
         _ => OFX_STAT_REPLY_DEFAULT,
     })
+}
+
+/// A clip was replaced or edited, as opposed to a parameter being changed or the
+/// playhead being moved.
+fn is_new_footage(in_args: Props) -> bool {
+    in_args.get_string(PROP_TYPE, 0).as_deref() == Some(TYPE_CLIP.to_bytes())
+        && in_args.get_string(PROP_CHANGE_REASON, 0).as_deref() != Some(CHANGE_TIME.to_bytes())
+}
+
+fn forget_footage(effect: OfxImageEffectHandle) -> OfxStatus {
+    if let Some(inst) = render::instance_from(effect) {
+        // A host may be short of memory, so do not leave it to the next render
+        // unless one is running now.
+        match inst.cache.try_lock() {
+            Ok(mut cache) => cache.forget(),
+            Err(_) => inst.source_changed.store(true, Ordering::Release),
+        }
+    }
+    OFX_STAT_OK
 }
 
 fn effect_props(effect: OfxImageEffectHandle) -> Option<Props> {

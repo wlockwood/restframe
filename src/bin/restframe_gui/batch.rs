@@ -15,6 +15,7 @@ use restframe::engine::timeline::Timeline;
 use restframe::progress::Progress;
 use restframe::solver::TrackSolver;
 
+use crate::job_view::{JobView, LiveView};
 use crate::timeline_bar::{new_bar_id, show_timeline};
 use crate::tips::{Tip, WithTip};
 use crate::app::{export_format_combo, reveal_in_file_manager, show_phase_rows, theme, time_text};
@@ -49,6 +50,7 @@ pub struct BatchPanel {
     folder: PathBuf,
     overwrite: bool,
     run: Option<Run>,
+    view: JobView,
 }
 
 impl BatchPanel {
@@ -63,11 +65,17 @@ impl BatchPanel {
             folder,
             overwrite: false,
             run: None,
+            view: JobView::default(),
         }
     }
 
     pub fn is_running(&self) -> bool {
         self.run.is_some()
+    }
+
+    /// The video being worked on.
+    pub fn job(&self) -> Option<&Arc<Progress>> {
+        self.run.as_ref()?.timing.as_ref()
     }
 
     /// Something is running, or finished and not yet dismissed.
@@ -148,6 +156,13 @@ impl BatchPanel {
             });
         });
         self.run = Some(Run { events, cancel, worker, current: 0, timing: None, timeline, bar: new_bar_id() });
+    }
+
+    #[cfg(test)]
+    pub fn start_into(&mut self, folder: &Path, video: PathBuf, params: GuiParams, ctx: &egui::Context) {
+        self.add(&[video]);
+        (self.beside_source, self.folder) = (false, folder.to_path_buf());
+        self.start(self.settings(params, ExportFormat::Mp4H264, false), ctx);
     }
 
     /// Take in what the worker has reported since the last frame.
@@ -247,6 +262,7 @@ impl BatchPanel {
         params: GuiParams,
         format: &mut ExportFormat,
         retain_audio: &mut bool,
+        live: &mut LiveView,
         blocked: Option<&str>,
     ) -> bool {
         let mut close = false;
@@ -270,6 +286,10 @@ impl BatchPanel {
                     .clicked()
                 {
                     run.cancel.store(true, Ordering::Relaxed);
+                }
+                let small = live.controls(ui);
+                if let Some(job) = run.timing.as_ref().filter(|_| small) {
+                    self.view.card(ui, job);
                 }
             }
             ui.separator();

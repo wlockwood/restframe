@@ -107,7 +107,6 @@ fn bench(label: &str, w: i32, h: i32, degrees: f64, frames: usize) {
     let t_acc = t.elapsed().as_secs_f64() / reps as f64;
 
     let rp = ResolveParams {
-        feather: 12.0,
         fallback: FallbackFill::Extend,
         debug: DebugView::Off,
         max_layers: frames as u32,

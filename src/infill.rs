@@ -105,7 +105,9 @@ fn diffuse_fill_with_scratch(
             .zip(base.weight.par_iter_mut())
             .zip(color.par_iter().zip(known.par_iter()))
             .for_each(|((dc, dw), (sc, &k))| {
-                if k != 0 {
+                // A float clip may hold a NaN or an infinity, and one of those
+                // would spread through every level into the whole hole.
+                if k != 0 && sc.iter().all(|c| c.is_finite()) {
                     *dc = *sc;
                     *dw = 1.0;
                 } else {
@@ -385,6 +387,18 @@ mod tests {
             if known[i] != 0 {
                 assert_eq!(c[i], original[i], "known pixel {i} was modified");
             }
+        }
+    }
+
+    #[test]
+    fn one_broken_pixel_does_not_spread() {
+        let (w, h) = (64, 32);
+        let mut c = grid(w, h, |x, _| if x < 32 { [0.5, 0.5, 0.5, 1.0] } else { [0.0; 4] });
+        let known: Vec<u8> = (0..w * h).map(|i| u8::from(i % w < 32)).collect();
+        c[10 * w + 31] = [f32::NAN, f32::INFINITY, 0.5, 1.0];
+        assert!(diffuse_fill(&mut c, &known, w, h));
+        for (i, p) in c.iter().enumerate().filter(|(i, _)| i % w >= 32) {
+            assert!((p[0] - 0.5).abs() < 0.01 && (p[1] - 0.5).abs() < 0.01, "pixel {i} became {p:?}");
         }
     }
 
