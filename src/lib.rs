@@ -1,4 +1,4 @@
-//! # Teffy — Temporal Border Fill
+//! # Restframe — Temporal Border Fill
 //!
 //! An OpenFX plugin that removes the black wedges left by an arbitrary rotation
 //! (horizon levelling, a 45-degree dutch, a stabilisation solve) *without*
@@ -68,7 +68,7 @@ use std::os::raw::{c_char, c_int};
 use ofx::consts::IMAGE_EFFECT_PLUGIN_API;
 use ofx::types::{OfxHost, OfxPlugin};
 
-const PLUGIN_IDENTIFIER: &[u8] = b"com.teffy.TemporalBorderFill\0";
+const PLUGIN_IDENTIFIER: &[u8] = b"com.restframe.TemporalBorderFill\0";
 const PLUGIN_VERSION_MAJOR: u32 = 1;
 const PLUGIN_VERSION_MINOR: u32 = 0;
 

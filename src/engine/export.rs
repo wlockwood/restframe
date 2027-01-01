@@ -118,7 +118,7 @@ impl ExportHandle {
 }
 
 /// Marks files and folders that are still being written.
-pub(super) const PARTIAL_MARK: &str = ".teffy-partial-";
+pub(super) const PARTIAL_MARK: &str = ".restframe-partial-";
 
 /// Rename, waiting out the short locks that virus scanners, players and sync
 /// clients take on new files.
@@ -330,7 +330,7 @@ fn run_export(
         if let Some(p) = audio_info.wav_path.as_ref().or(audio_info.copy_path.as_ref()) {
             Some(p.clone())
         } else if let Some(bytes) = &audio_info.wav_bytes {
-            let tmp = std::env::temp_dir().join(format!("teffy_exp_audio_{}_{}.wav", std::process::id(), config.start_frame));
+            let tmp = std::env::temp_dir().join(format!("restframe_exp_audio_{}_{}.wav", std::process::id(), config.start_frame));
             if fs::write(&tmp, bytes.as_ref()).is_ok() {
                 temp_audio_file = Some(tmp.clone());
                 Some(tmp)
@@ -792,7 +792,7 @@ mod tests {
         use super::super::sequence::ImageSequence;
 
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let folder = std::env::temp_dir().join(format!("teffy-encoder-test-{}-{stamp}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("restframe-encoder-test-{}-{stamp}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         let total = 36;
         let sequence = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(96, 64, total)));

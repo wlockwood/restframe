@@ -1,4 +1,4 @@
-# Teffy tracker comparison
+# Restframe tracker comparison
 
 For long jumps, try two 15-frame DIS registrations with robust homography fitting and affine fallback. Keep the short-link tracker available. This is an experimental comparison, isolated from the GUI, CLI and OFX defaults.
 

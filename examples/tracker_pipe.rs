@@ -1,7 +1,7 @@
 //! Binary pipe for tools/tracker_lab. Each request contains a model byte,
 //! two little-endian u32 dimensions, nine row-major f64 values and two gray8 frames.
 use std::io::{self, Read, Write};
-use teffy::{
+use restframe::{
     image::ImageView,
     math::Mat3,
     motion::{estimate_affine_with, Pyramid},

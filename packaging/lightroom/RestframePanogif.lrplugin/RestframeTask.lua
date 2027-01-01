@@ -1,6 +1,6 @@
 --[[----------------------------------------------------------------------------
-Teffy PanoGIF — Adobe Photoshop Lightroom Classic Plugin
-TeffyTask.lua — Asynchronous Task Execution, RAW Rendering & Catalog Re-Import
+Restframe PanoGIF — Adobe Photoshop Lightroom Classic Plugin
+RestframeTask.lua — Asynchronous Task Execution, RAW Rendering & Catalog Re-Import
 ------------------------------------------------------------------------------]]
 
 local LrApplication = import 'LrApplication'
@@ -12,8 +12,8 @@ local LrPathUtils = import 'LrPathUtils'
 local LrExportSession = import 'LrExportSession'
 local LrBinding = import 'LrBinding'
 
-local TeffyInit = require 'TeffyInit'
-local TeffyDialog = require 'TeffyDialog'
+local RestframeInit = require 'RestframeInit'
+local RestframeDialog = require 'RestframeDialog'
 
 LrTasks.startAsyncTask(function()
     local catalog = LrApplication.activeCatalog()
@@ -21,7 +21,7 @@ LrTasks.startAsyncTask(function()
 
     if #targetPhotos == 0 then
         LrDialogs.message(
-            "Teffy PanoGIF",
+            "Restframe PanoGIF",
             "Please select a sequence of photos (burst shots/panning series) or a video clip in the Library grid.",
             "info"
         )
@@ -31,7 +31,7 @@ LrTasks.startAsyncTask(function()
     local isVideo = (#targetPhotos == 1) and (targetPhotos[1]:getRawMetadata('isVideo') == true)
     if not isVideo and #targetPhotos < 2 then
         local confirm = LrDialogs.confirm(
-            "Teffy PanoGIF",
+            "Restframe PanoGIF",
             "Only 1 photo is selected. For best results, select a multi-frame burst sequence or panning shot. Continue anyway?",
             "Continue", "Cancel"
         )
@@ -54,28 +54,28 @@ LrTasks.startAsyncTask(function()
     propertyTable.add_keywords = true
 
     -- Show Dialog
-    local action = TeffyDialog.show(propertyTable, isVideo)
+    local action = RestframeDialog.show(propertyTable, isVideo)
     if action ~= "ok" then
         return
     end
 
-    -- Locate teffy-cli executable
-    local cliPath = TeffyInit.findExecutable()
+    -- Locate restframe-cli executable
+    local cliPath = RestframeInit.findExecutable()
     if not cliPath then
         LrDialogs.message(
-            "Teffy PanoGIF Error",
-            "Could not locate the 'teffy-cli.exe' executable. Please ensure it is compiled in the plugin's bin directory or on PATH.",
+            "Restframe PanoGIF Error",
+            "Could not locate the 'restframe-cli.exe' executable. Please ensure it is compiled in the plugin's bin directory or on PATH.",
             "critical"
         )
         return
     end
 
     local progress = LrProgressScope {
-        title = "Teffy: Preparing Media...",
+        title = "Restframe: Preparing Media...",
         caption = "Exporting frames and analyzing motion...",
     }
 
-    local tempDir = TeffyInit.getTempDir(propertyTable.mode)
+    local tempDir = RestframeInit.getTempDir(propertyTable.mode)
     local cancelFile = LrPathUtils.child(tempDir, "cancel.token")
 
     -- Determine Output Directory and Filename
@@ -147,7 +147,7 @@ LrTasks.startAsyncTask(function()
         if #exportedFiles == 0 then
             progress:done()
             LrFileUtils.delete(tempDir)
-            LrDialogs.message("Teffy PanoGIF", "Failed to render source photos for processing.", "critical")
+            LrDialogs.message("Restframe PanoGIF", "Failed to render source photos for processing.", "critical")
             return
         end
 
@@ -190,7 +190,7 @@ LrTasks.startAsyncTask(function()
         cmd = cmd .. " --no-show-live"
     end
 
-    progress:setCaption(string.format("Processing %s with Teffy...", propertyTable.mode:upper()))
+    progress:setCaption(string.format("Processing %s with Restframe...", propertyTable.mode:upper()))
 
     -- Execute CLI process
     local exitCode = LrTasks.execute(cmd)
@@ -208,8 +208,8 @@ LrTasks.startAsyncTask(function()
 
     if exitCode ~= 0 or not LrFileUtils.exists(outputPath) then
         LrDialogs.message(
-            "Teffy PanoGIF Error",
-            string.format("Teffy engine returned exit code %d. Ensure FFmpeg is installed if exporting video/GIF.", exitCode),
+            "Restframe PanoGIF Error",
+            string.format("Restframe engine returned exit code %d. Ensure FFmpeg is installed if exporting video/GIF.", exitCode),
             "critical"
         )
         return
@@ -217,17 +217,17 @@ LrTasks.startAsyncTask(function()
 
     -- Re-import into Lightroom Catalog
     if propertyTable.add_to_catalog then
-        catalog:withWriteAccessDo("Add Teffy Output to Catalog", function()
+        catalog:withWriteAccessDo("Add Restframe Output to Catalog", function()
             local newPhoto = catalog:addPhoto(outputPath)
             if newPhoto then
                 -- Keyword Tagging
                 if propertyTable.add_keywords then
-                    local kwTeffy = catalog:createKeyword("Teffy", {}, true, nil, true)
+                    local kwRestframe = catalog:createKeyword("Restframe", {}, true, nil, true)
                     local kwPano = catalog:createKeyword(
                         (propertyTable.mode == "panorama") and "Consensus Panorama" or "PanoGIF",
                         {}, true, nil, true
                     )
-                    newPhoto:addKeyword(kwTeffy)
+                    newPhoto:addKeyword(kwRestframe)
                     newPhoto:addKeyword(kwPano)
                 end
 
@@ -245,7 +245,7 @@ LrTasks.startAsyncTask(function()
 
     LrDialogs.showBeep()
     LrDialogs.message(
-        "Teffy PanoGIF",
+        "Restframe PanoGIF",
         string.format("Successfully created %s:\n%s", propertyTable.mode:upper(), outputPath),
         "info"
     )

@@ -4,16 +4,16 @@
 //! matrices standing in for a solve — because the bug they pin was precisely
 //! that the estimator returned a confident wrong answer.
 
-use teffy::image::{ImageView, RowWriter};
-use teffy::math::{v2, Mat3};
-use teffy::motion::{estimate_affine, Pyramid};
-use teffy::ofx::OfxRectI;
-use teffy::photometric::Correction;
-use teffy::panorama::{plan, Panorama, DEFAULT_BUDGET_CELLS};
-use teffy::params::{DebugView, FallbackFill};
-use teffy::stitch::{build_hole_list, distance_transform, Accum, HOLE};
-use teffy::trajectory::{Link, Trajectory};
-use teffy::warp::{build_row_index, mark_coverage, resolve, PanoSource, ResolveParams};
+use restframe::image::{ImageView, RowWriter};
+use restframe::math::{v2, Mat3};
+use restframe::motion::{estimate_affine, Pyramid};
+use restframe::ofx::OfxRectI;
+use restframe::photometric::Correction;
+use restframe::panorama::{plan, Panorama, DEFAULT_BUDGET_CELLS};
+use restframe::params::{DebugView, FallbackFill};
+use restframe::stitch::{build_hole_list, distance_transform, Accum, HOLE};
+use restframe::trajectory::{Link, Trajectory};
+use restframe::warp::{build_row_index, mark_coverage, resolve, PanoSource, ResolveParams};
 
 /// Aperiodic, gradient-rich texture. Deliberately *not* a sum of a few sines:
 /// a periodic pattern lets Lucas-Kanade lock onto the wrong cycle, which would

@@ -1,19 +1,19 @@
 --[[----------------------------------------------------------------------------
-Teffy PanoGIF — Adobe Photoshop Lightroom Classic Plugin
-TeffyDialog.lua — Native Lightroom Parameter Modal Dialog
+Restframe PanoGIF — Adobe Photoshop Lightroom Classic Plugin
+RestframeDialog.lua — Native Lightroom Parameter Modal Dialog
 ------------------------------------------------------------------------------]]
 
 local LrView = import 'LrView'
 local LrDialogs = import 'LrDialogs'
 local LrBinding = import 'LrBinding'
 
-local TeffyDialog = {}
+local RestframeDialog = {}
 
 --- Present the configuration dialog to the user.
 -- @param propertyTable Observable property table storing settings
 -- @param isVideo Boolean indicating if the selected item is a video clip
 -- @return "ok" if user clicked Create/Render, "cancel" otherwise
-function TeffyDialog.show(propertyTable, isVideo)
+function RestframeDialog.show(propertyTable, isVideo)
     local f = LrView.osFactory()
 
     local contents = f:column {
@@ -175,7 +175,7 @@ function TeffyDialog.show(propertyTable, isVideo)
             f:row {
                 f:spacer { width = LrView.share 'label_width' },
                 f:checkbox {
-                    title = "Tag with keywords ('Teffy', 'PanoGIF')",
+                    title = "Tag with keywords ('Restframe', 'PanoGIF')",
                     value = LrView.bind 'add_keywords',
                 },
             },
@@ -183,7 +183,7 @@ function TeffyDialog.show(propertyTable, isVideo)
     }
 
     local action = LrDialogs.presentModalDialog {
-        title = "Teffy — PanoGIF & Panorama Generator",
+        title = "Restframe — PanoGIF & Panorama Generator",
         contents = contents,
         actionVerb = "Create",
         cancelVerb = "Cancel",
@@ -192,4 +192,4 @@ function TeffyDialog.show(propertyTable, isVideo)
     return action
 end
 
-return TeffyDialog
+return RestframeDialog

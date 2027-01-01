@@ -90,7 +90,7 @@ pub fn chosen_ml_cores() -> Option<usize> {
 }
 
 pub fn models_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("TEFFY_MODELS_DIR") {
+    if let Some(dir) = std::env::var_os("RESTFRAME_MODELS_DIR") {
         return Some(dir.into());
     }
     #[cfg(windows)]
@@ -101,7 +101,7 @@ pub fn models_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
-    Some(base.join("teffy/models"))
+    Some(base.join("restframe/models"))
 }
 
 #[cfg(feature = "ml")]

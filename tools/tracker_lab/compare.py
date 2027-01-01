@@ -1,4 +1,4 @@
-"""Compare Teffy's Rust solver with experimental OpenCV trackers."""
+"""Compare Restframe's Rust solver with experimental OpenCV trackers."""
 import argparse
 import csv
 import os
@@ -18,7 +18,7 @@ INDEX = np.linalg.inv(CENTER)
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class Teffy:
+class Restframe:
     def __init__(self):
         exe = "tracker_pipe.exe" if os.name == "nt" else "tracker_pipe"
         self.proc = subprocess.Popen([ROOT / "target/release/examples" / exe],
@@ -231,7 +231,7 @@ if __name__ == "__main__":
     cv2.setNumThreads(1)
     cv2.setRNGSeed(13)
     os.environ["RAYON_NUM_THREADS"] = "1"
-    lk = Teffy()
+    lk = Restframe()
     try:
         with args.output.open("w", newline="") as out:
             writer = csv.writer(out)

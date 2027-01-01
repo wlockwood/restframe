@@ -1,4 +1,4 @@
-//! Standalone execution harness for the Teffy engine.
+//! Standalone execution harness for the Restframe engine.
 //!
 //! Invokes pure-Rust algorithms (`warp`, `stitch`, `motion`) on generic `f32`
 //! RGBA buffers without needing OpenFX or DaVinci Resolve.
@@ -1573,7 +1573,7 @@ pub fn render_frame_cancellable(
     Some(dst_fb)
 }
 
-/// Render a single frame using the Teffy pipeline (non-cancellable wrapper).
+/// Render a single frame using the Restframe pipeline (non-cancellable wrapper).
 pub fn render_frame(
     current_index: usize,
     source: &impl FrameSource,

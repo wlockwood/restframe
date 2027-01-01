@@ -1,6 +1,6 @@
 --[[----------------------------------------------------------------------------
-Teffy PanoGIF — Adobe Photoshop Lightroom Classic Plugin
-TeffyExportServiceProvider.lua — Export Dialog Integration
+Restframe PanoGIF — Adobe Photoshop Lightroom Classic Plugin
+RestframeExportServiceProvider.lua — Export Dialog Integration
 ------------------------------------------------------------------------------]]
 
 local LrView = import 'LrView'
@@ -10,35 +10,35 @@ local LrPathUtils = import 'LrPathUtils'
 local LrTasks = import 'LrTasks'
 local LrProgressScope = import 'LrProgressScope'
 
-local TeffyInit = require 'TeffyInit'
+local RestframeInit = require 'RestframeInit'
 
 local exportServiceProvider = {}
 
 exportServiceProvider.exportPresetProperties = {
-    teffy_mode = "panogif",
-    teffy_format = "gif",
-    teffy_motion_mode = "hybrid",
-    teffy_exposure_equalize = true,
-    teffy_show_live = true,
-    teffy_bg_mode = "black",
-    teffy_fps = 24.0,
+    restframe_mode = "panogif",
+    restframe_format = "gif",
+    restframe_motion_mode = "hybrid",
+    restframe_exposure_equalize = true,
+    restframe_show_live = true,
+    restframe_bg_mode = "black",
+    restframe_fps = 24.0,
 }
 
 function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
     return {
         {
-            title = "Teffy PanoGIF Options",
+            title = "Restframe PanoGIF Options",
             f:column {
                 spacing = f:control_spacing(),
 
                 f:row {
                     f:static_text {
                         title = "Mode:",
-                        width = LrView.share 'teffy_label',
+                        width = LrView.share 'restframe_label',
                         alignment = 'right',
                     },
                     f:popup_menu {
-                        value = LrView.bind 'teffy_mode',
+                        value = LrView.bind 'restframe_mode',
                         items = {
                             { title = "Progressive PanoGIF Animation", value = "panogif" },
                             { title = "Static Consensus Panorama", value = "panorama" },
@@ -50,11 +50,11 @@ function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
                 f:row {
                     f:static_text {
                         title = "Container Format:",
-                        width = LrView.share 'teffy_label',
+                        width = LrView.share 'restframe_label',
                         alignment = 'right',
                     },
                     f:popup_menu {
-                        value = LrView.bind 'teffy_format',
+                        value = LrView.bind 'restframe_format',
                         items = {
                             { title = "Animated GIF (.gif)", value = "gif" },
                             { title = "MP4 Video (.mp4)", value = "mp4" },
@@ -69,11 +69,11 @@ function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
                 f:row {
                     f:static_text {
                         title = "Motion Tracking:",
-                        width = LrView.share 'teffy_label',
+                        width = LrView.share 'restframe_label',
                         alignment = 'right',
                     },
                     f:popup_menu {
-                        value = LrView.bind 'teffy_motion_mode',
+                        value = LrView.bind 'restframe_motion_mode',
                         items = {
                             { title = "Hybrid LK + Trajectory (Recommended)", value = "hybrid" },
                             { title = "Affine Lucas-Kanade", value = "affine" },
@@ -84,18 +84,18 @@ function exportServiceProvider.sectionsForTopOfDialog(f, propertyTable)
                 },
 
                 f:row {
-                    f:spacer { width = LrView.share 'teffy_label' },
+                    f:spacer { width = LrView.share 'restframe_label' },
                     f:checkbox {
                         title = "Photometric exposure equalization",
-                        value = LrView.bind 'teffy_exposure_equalize',
+                        value = LrView.bind 'restframe_exposure_equalize',
                     },
                 },
 
                 f:row {
-                    f:spacer { width = LrView.share 'teffy_label' },
+                    f:spacer { width = LrView.share 'restframe_label' },
                     f:checkbox {
                         title = "Overlay live active drifting frame",
-                        value = LrView.bind 'teffy_show_live',
+                        value = LrView.bind 'restframe_show_live',
                     },
                 },
             },
@@ -119,13 +119,13 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportSess
         return
     end
 
-    local cliPath = TeffyInit.findExecutable()
+    local cliPath = RestframeInit.findExecutable()
     if not cliPath then
-        LrDialogs.message("Teffy Export Error", "teffy-cli executable not found.", "critical")
+        LrDialogs.message("Restframe Export Error", "restframe-cli executable not found.", "critical")
         return
     end
 
-    local tempDir = TeffyInit.getTempDir("export")
+    local tempDir = RestframeInit.getTempDir("export")
     local manifestPath = LrPathUtils.child(tempDir, "manifest.txt")
     local manifestFile = io.open(manifestPath, "w")
     if manifestFile then
@@ -138,37 +138,37 @@ function exportServiceProvider.processRenderedPhotos(functionContext, exportSess
     local firstFile = renderedFiles[1]
     local outputDir = LrPathUtils.parent(firstFile)
     local baseName = LrPathUtils.removeExtension(LrPathUtils.leafName(firstFile))
-    local ext = exportSettings.teffy_format or "gif"
+    local ext = exportSettings.restframe_format or "gif"
     if ext == "mov-prores" then ext = "mov" end
     if ext == "tiff" then ext = "tif" end
 
-    local outPath = LrPathUtils.child(outputDir, string.format("%s_teffy.%s", baseName, ext))
+    local outPath = LrPathUtils.child(outputDir, string.format("%s_restframe.%s", baseName, ext))
 
     local cmd = string.format(
         '"%s" --manifest "%s" --output-file "%s" --format %s --mode %s --motion-mode %s --bg-mode %s --fps %.2f',
         cliPath,
         manifestPath,
         outPath,
-        exportSettings.teffy_format or "gif",
-        exportSettings.teffy_mode or "panogif",
-        exportSettings.teffy_motion_mode or "hybrid",
-        exportSettings.teffy_bg_mode or "black",
-        exportSettings.teffy_fps or 24.0
+        exportSettings.restframe_format or "gif",
+        exportSettings.restframe_mode or "panogif",
+        exportSettings.restframe_motion_mode or "hybrid",
+        exportSettings.restframe_bg_mode or "black",
+        exportSettings.restframe_fps or 24.0
     )
 
-    if exportSettings.teffy_exposure_equalize then
+    if exportSettings.restframe_exposure_equalize then
         cmd = cmd .. " --exposure-equalize"
     else
         cmd = cmd .. " --no-exposure-equalize"
     end
 
-    if exportSettings.teffy_show_live then
+    if exportSettings.restframe_show_live then
         cmd = cmd .. " --show-live"
     else
         cmd = cmd .. " --no-show-live"
     end
 
-    progress:setCaption("Assembling PanoGIF with Teffy...")
+    progress:setCaption("Assembling PanoGIF with Restframe...")
     LrTasks.execute(cmd)
 
     LrFileUtils.delete(tempDir)

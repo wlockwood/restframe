@@ -7,13 +7,13 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui;
-use teffy::engine::batch::{self, BatchEvent, BatchJob, BatchSettings, Outcome};
-use teffy::engine::export::ExportFormat;
-use teffy::engine::options::{CANVASES, SOLVERS};
-use teffy::engine::pipeline::GuiParams;
-use teffy::engine::timeline::Timeline;
-use teffy::progress::Progress;
-use teffy::solver::TrackSolver;
+use restframe::engine::batch::{self, BatchEvent, BatchJob, BatchSettings, Outcome};
+use restframe::engine::export::ExportFormat;
+use restframe::engine::options::{CANVASES, SOLVERS};
+use restframe::engine::pipeline::GuiParams;
+use restframe::engine::timeline::Timeline;
+use restframe::progress::Progress;
+use restframe::solver::TrackSolver;
 
 use crate::timeline_bar::{new_bar_id, show_timeline};
 use crate::tips::{Tip, WithTip};
@@ -102,7 +102,7 @@ impl BatchPanel {
             }
         }
         if left_out > 0 {
-            errors.push(format!("Left out {left_out} earlier Teffy results."));
+            errors.push(format!("Left out {left_out} earlier Restframe results."));
         }
         if found.is_empty() {
             errors.push("No videos found.".into());
@@ -141,7 +141,7 @@ impl BatchPanel {
         let progress = Arc::clone(&timeline);
         let ctx = ctx.clone();
         let worker = std::thread::spawn(move || {
-            teffy::priority::lower_current_thread_priority();
+            restframe::priority::lower_current_thread_priority();
             batch::run(&jobs, &settings, &stop, &progress, &mut |index, event| {
                 let _ = sender.send((index, event));
                 ctx.request_repaint();
@@ -326,7 +326,7 @@ impl BatchPanel {
 
         ui.label("Save results");
         ui.radio_value(&mut self.beside_source, true, "Beside each video")
-            .tip("Save each result in the same folder as its video, with _teffy added to the name.");
+            .tip("Save each result in the same folder as its video, with _restframe added to the name.");
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.beside_source, false, "In one folder")
                 .tip("Save all results together in a folder you choose.");
@@ -377,7 +377,7 @@ impl BatchPanel {
                 "Every video already has a result. Turn on Replace existing results to redo them."
             });
             if ui.add_enabled(ready > 0 && blocked.is_none(), egui::Button::new(label))
-                .tip_or("Start working through the list. You can keep using Teffy while it runs.", reason.to_string())
+                .tip_or("Start working through the list. You can keep using Restframe while it runs.", reason.to_string())
                 .clicked()
             {
                 self.start(settings, ui.ctx());
@@ -469,7 +469,7 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg on PATH"]
     fn a_batch_reports_every_video_and_can_be_repeated() {
-        let dir = std::env::temp_dir().join(format!("teffy-batch-panel-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("restframe-batch-panel-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let made = std::process::Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=12:d=1", "-pix_fmt", "yuv420p"])
@@ -493,7 +493,7 @@ mod tests {
         let rows = finish(&mut panel);
         assert!(matches!(rows[0], Row::Finished(Outcome::Failed(_))));
         assert!(rows[1] == Row::Finished(Outcome::Done { warning: None }));
-        assert!(dir.join("good_teffy.mp4").is_file());
+        assert!(dir.join("good_restframe.mp4").is_file());
         assert!(finish(&mut panel)[1] == Row::Finished(Outcome::Skipped));
         std::fs::remove_dir_all(dir).unwrap();
     }

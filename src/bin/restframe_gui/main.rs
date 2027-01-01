@@ -1,4 +1,4 @@
-// Release builds are a GUI subsystem binary, so launching Teffy from Explorer
+// Release builds are a GUI subsystem binary, so launching Restframe from Explorer
 // no longer opens a console window beside the window. Debug builds keep the
 // console, which is where panics and the engine's diagnostics go.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -9,7 +9,7 @@ mod tip_pictures;
 mod timeline_bar;
 mod tips;
 
-use app::TeffyGuiApp;
+use app::RestframeGuiApp;
 use eframe::egui;
 
 /// The window and taskbar icon, drawn rather than shipped as an asset.
@@ -44,12 +44,12 @@ fn app_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
-    teffy::priority::init_low_priority_rayon_pool();
+    restframe::priority::init_low_priority_rayon_pool();
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Teffy")
-            .with_app_id("teffy")
+            .with_title("Restframe")
+            .with_app_id("restframe")
             .with_icon(app_icon())
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([900.0, 600.0]),
@@ -59,8 +59,8 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "teffy",
+        "restframe",
         native_options,
-        Box::new(|cc| Ok(Box::new(TeffyGuiApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(RestframeGuiApp::new(cc)))),
     )
 }

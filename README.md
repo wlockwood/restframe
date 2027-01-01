@@ -1,6 +1,6 @@
-# Teffy — Panogif and experimental border fill
+# Restframe — Panogif and experimental border fill
 
-Teffy opens in **Panogif** mode. It tracks a camera shot, gradually reveals a stationary panorama and places the current frame or moving subject over it. The GUI and CLI share the same renderer.
+Restframe opens in **Panogif** mode. It tracks a camera shot, gradually reveals a stationary panorama and places the current frame or moving subject over it. The GUI and CLI share the same renderer.
 
 **Border Fill (experimental)** reconstructs uncovered edges after rotation or stabilization using nearby video frames. The DaVinci Resolve OpenFX plugin continues to provide border fill only.
 
@@ -20,21 +20,21 @@ For a minimal build without ML, add `--no-default-features` and name the feature
 > * `cargo build --release` and `cargo run --release` create optimized binaries in `target/release/`.
 > * For smooth video playback, real-time scrubbing, and fast exports, always run with `--release`.
 
-### 1. Standalone GUI (`teffy-gui`)
+### 1. Standalone GUI (`restframe-gui`)
 
-Teffy includes a standalone desktop application with interactive viewport controls, timeline scrubber, and batch exporter:
+Restframe includes a standalone desktop application with interactive viewport controls, timeline scrubber, and batch exporter:
 
 ```bash
 # Build & Run (Release mode — recommended for real-time playback):
-cargo run --release --bin teffy-gui --features gui
+cargo run --release --bin restframe-gui --features gui
 
 # Build & Run (Debug mode):
-cargo run --bin teffy-gui --features gui
+cargo run --bin restframe-gui --features gui
 
 # Compile standalone executable only:
-cargo build --release --bin teffy-gui --features gui
-# Windows binary: target\release\teffy-gui.exe
-# macOS / Linux:  target/release/teffy-gui
+cargo build --release --bin restframe-gui --features gui
+# Windows binary: target\release\restframe-gui.exe
+# macOS / Linux:  target/release/restframe-gui
 ```
 
 ### 2. OpenFX Plugin (for DaVinci Resolve)
@@ -80,7 +80,7 @@ cargo run --release --example bench
 
 ## Standalone GUI Application
 
-The standalone GUI (`teffy-gui`) provides a visual workbench for video processing without requiring DaVinci Resolve:
+The standalone GUI (`restframe-gui`) provides a visual workbench for video processing without requiring DaVinci Resolve:
 
 ### Panogif controls
 
@@ -92,23 +92,23 @@ The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ON
 | Projection | Auto uses a cylinder for rotation sweeps over 45° and follows the dominant pan direction. Affine LK and homography fallback use a plane. |
 | Canvas | The default is the ML mask when [MODNet and ONNX Runtime](#ml-models-and-gpu) are installed, and Medoid otherwise. With Affine LK, the CLI always defaults to First view. First view keeps the first observation. Medoid chooses a real sample near the typical color. Motion mask excludes suspected foreground when background samples exist. Use a BA solver for motion cues. |
 | Whole panorama from the start | Shows the finished canvas on every frame and plays the current frame over it. Off by default, so the canvas is revealed as the camera moves. In the CLI, pass `--full-canvas`. |
-| Trim for loop | Cuts the export to the frames that loop with the least visible jump. It compares the finished output, including a few frames either side of the jump so that motion carries on in the same direction, and prefers longer loops. A loop is at least a quarter of the shot, or one second. The whole panorama shows throughout. Teffy reports the frames it chose and how visible the jump is: a shot that never returns to where it was stays nearly whole, with a jump. In the CLI, pass `--trim-for-loop`; `--start-frame` and `--end-frame` limit the search. |
+| Trim for loop | Cuts the export to the frames that loop with the least visible jump. It compares the finished output, including a few frames either side of the jump so that motion carries on in the same direction, and prefers longer loops. A loop is at least a quarter of the shot, or one second. The whole panorama shows throughout. Restframe reports the frames it chose and how visible the jump is: a shot that never returns to where it was stays nearly whole, with a jump. In the CLI, pass `--trim-for-loop`; `--start-frame` and `--end-frame` limit the search. |
 | Crop to the subject | Shows only the part of the canvas the subject passes through. The crop covers the whole shot and does not move. Off by default. **Breathing room** sets the space on each side as a percentage of the subject's size in one frame, so it means the same at any resolution. Lower is tighter. The default is 25%. In the CLI, pass `--crop-to-subject` or `--crop-room 40`. |
 | Live frame | Full box preserves the frame. Feathered box softens its edges. Subject cutout and Subject + viewfinder work best with a clean plate. |
 | Overlay | Tracks shows accepted points in green and rejected points in red. Matte shows subject opacity. Seam difference amplifies misalignment and exposure changes. Overlays also appear in exports. |
 | Refine alignment | Optional translation refinement against the revealed background, capped at two pixels per axis. |
-| Correct lens distortion | On by default. Teffy measures barrel or pincushion distortion from how the background moves through the frame, so it needs no lens profile. It corrects a shot only if the distortion also explains parts of the shot it was not measured on, and does so better than a shot without distortion could. Otherwise the frames are used as they are. Small pans, zooms, walking shots and stabilized footage are usually left alone. The corrected frames have slightly curved edges. Turning it off does not repeat the tracking. Needs a BA solver. In the CLI, pass `--no-lens-correction` to turn it off. |
+| Correct lens distortion | On by default. Restframe measures barrel or pincushion distortion from how the background moves through the frame, so it needs no lens profile. It corrects a shot only if the distortion also explains parts of the shot it was not measured on, and does so better than a shot without distortion could. Otherwise the frames are used as they are. Small pans, zooms, walking shots and stabilized footage are usually left alone. The corrected frames have slightly curved edges. Turning it off does not repeat the tracking. Needs a BA solver. In the CLI, pass `--no-lens-correction` to turn it off. |
 | Correct parallax | Experimental 16 × 9 mesh for small local shifts. Strong depth changes and occlusions can still leave seams. |
 
 Camera analysis uses the entire shot, including frames outside the export range. Unsupported poses leave the accumulated background visible. Split unrelated shots before processing. The canvas has a 2 GiB limit. Clean plates sample up to 31 evenly spaced frames within a separate 192 MiB source cache. Every reachable frame contributes to reveal timing. If the background is never visible, a real observed color remains.
 
-The subject is whatever moves against the still scene, which works for people, animals, vehicles or fireworks. If MODNet is installed, its people mask is also used, and it finds a person who holds still. If several things move, the crop keeps the largest areas of movement. If nothing stands out, Teffy says so and shows the whole canvas.
+The subject is whatever moves against the still scene, which works for people, animals, vehicles or fireworks. If MODNet is installed, its people mask is also used, and it finds a person who holds still. If several things move, the crop keeps the largest areas of movement. If nothing stands out, Restframe says so and shows the whole canvas.
 
 ### CLI example
 
 ```sh
-cargo build --release --features cli --bin teffy-cli
-target/release/teffy-cli --video shot.mp4 --track-solver klt-ba --projection auto --canvas-mode motion-masked --live-mode subject --output-file result.mp4
+cargo build --release --features cli --bin restframe-cli
+target/release/restframe-cli --video shot.mp4 --track-solver klt-ba --projection auto --canvas-mode motion-masked --live-mode subject --output-file result.mp4
 python tools/tracker_lab/render_grid.py shot.mp4 scratch/comparison
 ```
 
@@ -121,20 +121,20 @@ Run the same settings over many videos, one after another. A video that fails is
 In the GUI, choose **Batch videos…**, then **Add videos…** to select files or **Add folder…** for every video directly inside a folder. You can also drop files or a folder of videos on the window. The batch uses the settings from the main panel as they are when you start it.
 
 ```sh
-teffy-cli --video-dir footage
-teffy-cli --videos a.mp4 b.mov --output-dir results --format gif
+restframe-cli --video-dir footage
+restframe-cli --videos a.mp4 b.mov --output-dir results --format gif
 ```
 
-- Results are named `<video>_teffy` and saved beside each video, or in the folder you choose. Image formats get a folder per video. If a folder has `a.mov` and `a.mp4`, the names become `a_mov_teffy` and `a_mp4_teffy`.
-- Videos that already have a result are skipped, so running a batch again retries only what failed. Teffy does not check which settings made a result. Use **Replace existing results** or `--overwrite` after changing them.
+- Results are named `<video>_restframe` and saved beside each video, or in the folder you choose. Image formats get a folder per video. If a folder has `a.mov` and `a.mp4`, the names become `a_mov_restframe` and `a_mp4_restframe`.
+- Videos that already have a result are skipped, so running a batch again retries only what failed. Restframe does not check which settings made a result. Use **Replace existing results** or `--overwrite` after changing them.
 - The progress bar gives each video a width in proportion to its frames. Green lines separate the videos, and orange lines separate the [phases of each](docs/progress-timing.md#progress-bar) by how long they usually take.
-- Folder scans leave out earlier `_teffy` results and do not look in subfolders.
+- Folder scans leave out earlier `_restframe` results and do not look in subfolders.
 - Frames are unpacked to the temp folder, one video at a time, and deleted afterwards. Long or 4K videos can need tens of gigabytes. Set the `TMP` environment variable to use another drive (`TMPDIR` on Linux and macOS). On Windows a video fails if less than 2 GB is left.
 - The CLI exits with 1 if any video failed or the batch was cancelled. With `--progress-json`, each line has an `item` with the video's state, and only the last line has `is_complete` set.
 
 ### ML models and GPU
 
-Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `TEFFY_MODELS_DIR`. By default Teffy checks the platform data directory under `teffy/models`, such as `%LOCALAPPDATA%\teffy\models` on Windows. Model weights and runtime binaries are separate downloads.
+Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `RESTFRAME_MODELS_DIR`. By default Restframe checks the platform data directory under `restframe/models`, such as `%LOCALAPPDATA%\restframe\models` on Windows. Model weights and runtime binaries are separate downloads.
 
 | Graph | Expected tensors |
 |---|---|
@@ -148,7 +148,7 @@ Tested sources: `superpoint.onnx` and `superpoint_lightglue_fused_cpu.onnx` from
 
 #### CUDA (NVIDIA GPUs)
 
-Teffy tries CUDA first and falls back to the CPU with a message. On Windows, put these in one folder and point `ORT_DYLIB_PATH` at the `onnxruntime.dll` in it:
+Restframe tries CUDA first and falls back to the CPU with a message. On Windows, put these in one folder and point `ORT_DYLIB_PATH` at the `onnxruntime.dll` in it:
 
 - the DLLs from the `onnxruntime-win-x64-gpu_cuda12` [ONNX Runtime release](https://github.com/microsoft/onnxruntime/releases)
 - the DLLs from NVIDIA's `nvidia-cuda-runtime-cu12`, `nvidia-cublas-cu12` and `nvidia-cudnn-cu12` wheels on PyPI (a wheel is a zip archive)
@@ -157,8 +157,8 @@ This was tested with ONNX Runtime 1.32.0 and an RTX 4070 Ti. A 150-frame 720×12
 
 | Variable | Effect |
 |---|---|
-| `TEFFY_ML_DEVICE=cpu` | Skip CUDA. |
-| `TEFFY_ML_THREADS=<n>` | ONNX Runtime threads. The default is 2 with CUDA. On CPU it is three quarters of the physical cores, from 2 to 12. A core count chosen in the GUI's **Settings** overrides this on CPU. |
+| `RESTFRAME_ML_DEVICE=cpu` | Skip CUDA. |
+| `RESTFRAME_ML_THREADS=<n>` | ONNX Runtime threads. The default is 2 with CUDA. On CPU it is three quarters of the physical cores, from 2 to 12. A core count chosen in the GUI's **Settings** overrides this on CPU. |
 
 ### Experimental border fill
 
@@ -176,26 +176,26 @@ Switch to **Border Fill (experimental)** for rotation, zoom, temporal search, wi
 
 ---
 
-## Using Teffy as a Rust Library
+## Using Restframe as a Rust Library
 
-Add `teffy` to your `Cargo.toml`:
+Add `restframe` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-teffy = { path = "path/to/teffy" }
+restframe = { path = "path/to/restframe" }
 ```
 
 ### Key Modules & Capabilities
 
-- **[`teffy::math`](src/math.rs)**: Hand-rolled 3×3 projective transform matrix `Mat3`, 2D vector `Vec2`, and 6-parameter affine linear system solver (`solve6`).
-- **[`teffy::motion`](src/motion.rs)**: 4-level pyramidal inverse-compositional Lucas-Kanade optical flow solver with Huber loss residual gating.
-- **[`teffy::trajectory`](src/trajectory.rs)**: Consecutive-frame motion link storage, chain composition forward/backward, and agreement gating.
-- **[`teffy::photometric`](src/photometric.rs)**: Linear-light per-channel gain estimator, transfer function conversions (`sRGB`, `Rec.709`), and median exposure reference composition.
-- **[`teffy::panorama`](src/panorama.rs)**: Multi-frame stationary background canvas layout planner, center-outward folding, and first-writer vs. consensus weighting.
-- **[`teffy::panogif`](src/panogif.rs)**: Progressive canvas layout, clean plates, live compositing and diagnostics.
-- **[`teffy::infill`](src/infill.rs)**: Smooth harmonic boundary PDE diffusion (pull-push algorithm) for filling residual holes.
-- **[`teffy::stitch`](src/stitch.rs)**: Cell accumulator `Accum`, ghost rejection gates, and parallel 2-pass exact squared Euclidean Distance Transform.
-- **[`teffy::image`](src/image.rs)**: Typed buffer views `ImageView`, scanline writers `RowWriter`, and bilinear interpolation kernels.
+- **[`restframe::math`](src/math.rs)**: Hand-rolled 3×3 projective transform matrix `Mat3`, 2D vector `Vec2`, and 6-parameter affine linear system solver (`solve6`).
+- **[`restframe::motion`](src/motion.rs)**: 4-level pyramidal inverse-compositional Lucas-Kanade optical flow solver with Huber loss residual gating.
+- **[`restframe::trajectory`](src/trajectory.rs)**: Consecutive-frame motion link storage, chain composition forward/backward, and agreement gating.
+- **[`restframe::photometric`](src/photometric.rs)**: Linear-light per-channel gain estimator, transfer function conversions (`sRGB`, `Rec.709`), and median exposure reference composition.
+- **[`restframe::panorama`](src/panorama.rs)**: Multi-frame stationary background canvas layout planner, center-outward folding, and first-writer vs. consensus weighting.
+- **[`restframe::panogif`](src/panogif.rs)**: Progressive canvas layout, clean plates, live compositing and diagnostics.
+- **[`restframe::infill`](src/infill.rs)**: Smooth harmonic boundary PDE diffusion (pull-push algorithm) for filling residual holes.
+- **[`restframe::stitch`](src/stitch.rs)**: Cell accumulator `Accum`, ghost rejection gates, and parallel 2-pass exact squared Euclidean Distance Transform.
+- **[`restframe::image`](src/image.rs)**: Typed buffer views `ImageView`, scanline writers `RowWriter`, and bilinear interpolation kernels.
 
 ---
 
@@ -283,7 +283,7 @@ render -+-- consecutive links W(n -> n+1) --> chained camera path
 | [`src/instance.rs`](src/instance.rs) | Per-instance scratch arena and cross-render link cache. |
 | [`src/image.rs`](src/image.rs) | Typed buffer views `ImageView`, `RowWriter`, bilinear samplers. |
 | [`src/math.rs`](src/math.rs) | Projective matrix `Mat3`, vector `Vec2`, 6×6 linear system solver. |
-| [`src/bin/teffy_gui/`](src/bin/teffy_gui/) | Standalone desktop GUI application with eframe/egui. |
+| [`src/bin/restframe_gui/`](src/bin/restframe_gui/) | Standalone desktop GUI application with eframe/egui. |
 | [`examples/bench.rs`](examples/bench.rs) | Micro-benchmarks for 1080p and 4K kernel throughput. |
 | [`tests/`](tests/) | End-to-end integration test suites for pipeline and panorama fill. |
 

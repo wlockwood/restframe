@@ -93,7 +93,7 @@ fn describe(effect: OfxImageEffectHandle) -> OfxStatus {
     p.set_string(PROP_LABEL, 0, c"Temporal Border Fill");
     p.set_string(PROP_SHORT_LABEL, 0, c"Temporal Fill");
     p.set_string(PROP_LONG_LABEL, 0, c"Temporal Border Fill");
-    p.set_string(IE_PROP_PLUGIN_GROUPING, 0, c"Teffy");
+    p.set_string(IE_PROP_PLUGIN_GROUPING, 0, c"Restframe");
     p.set_string(
         PROP_PLUGIN_DESCRIPTION,
         0,

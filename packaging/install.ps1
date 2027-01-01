@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build Teffy and assemble/install the .ofx.bundle on Windows.
+    Build Restframe and assemble/install the .ofx.bundle on Windows.
 
 .DESCRIPTION
     OFX hosts do not load a bare DLL. They scan for directories named
@@ -14,7 +14,7 @@
     OFX_PLUGIN_PATH to install without admin rights.
 
 .PARAMETER SkipBuild
-    Assemble the bundle from an existing target\release\teffy.dll.
+    Assemble the bundle from an existing target\release\restframe.dll.
 
 .EXAMPLE
     # System-wide (run from an elevated PowerShell):
@@ -33,7 +33,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$bundleName = 'Teffy.ofx.bundle'
+$bundleName = 'Restframe.ofx.bundle'
 
 if (-not $SkipBuild) {
     Write-Host "Building release cdylib..." -ForegroundColor Cyan
@@ -51,7 +51,7 @@ if (-not $SkipBuild) {
     }
 }
 
-$dll = Join-Path $root 'target\release\teffy.dll'
+$dll = Join-Path $root 'target\release\restframe.dll'
 if (-not (Test-Path $dll)) { throw "Not found: $dll (build first, or drop -SkipBuild)" }
 
 # --- Assemble the bundle in a staging directory -------------------------------
@@ -59,7 +59,7 @@ $stage = Join-Path $root "target\bundle\$bundleName"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 $binDir = Join-Path $stage 'Contents\Win64'
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-Copy-Item $dll (Join-Path $binDir 'Teffy.ofx') -Force
+Copy-Item $dll (Join-Path $binDir 'Restframe.ofx') -Force
 
 # Info.plist is only required on macOS, but hosts tolerate it everywhere and it
 # keeps the three platform bundles byte-identical apart from the binary.
@@ -89,4 +89,4 @@ and then point Resolve at it:
 
 Write-Host ""
 Write-Host "Installed to $target" -ForegroundColor Green
-Write-Host "Restart DaVinci Resolve; the effect appears in the OpenFX library under 'Teffy'."
+Write-Host "Restart DaVinci Resolve; the effect appears in the OpenFX library under 'Restframe'."

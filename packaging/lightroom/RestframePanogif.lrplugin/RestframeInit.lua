@@ -1,21 +1,21 @@
 --[[----------------------------------------------------------------------------
-Teffy PanoGIF — Adobe Photoshop Lightroom Classic Plugin
-TeffyInit.lua — Environment and Binary Location Utilities
+Restframe PanoGIF — Adobe Photoshop Lightroom Classic Plugin
+RestframeInit.lua — Environment and Binary Location Utilities
 ------------------------------------------------------------------------------]]
 
 local LrPathUtils = import 'LrPathUtils'
 local LrFileUtils = import 'LrFileUtils'
 
-local TeffyInit = {}
+local RestframeInit = {}
 
---- Locate the compiled `teffy-cli.exe` executable.
+--- Locate the compiled `restframe-cli.exe` executable.
 -- Checks:
--- 1. Bundled in plugin: `TeffyPanogif.lrplugin/bin/win/teffy-cli.exe` or `bin/teffy-cli.exe`
--- 2. Development target paths: `target/release/teffy-cli.exe` or `target/debug/teffy-cli.exe`
--- 3. System PATH fallback ("teffy-cli.exe" / "teffy-cli")
-function TeffyInit.findExecutable()
+-- 1. Bundled in plugin: `RestframePanogif.lrplugin/bin/win/restframe-cli.exe` or `bin/restframe-cli.exe`
+-- 2. Development target paths: `target/release/restframe-cli.exe` or `target/debug/restframe-cli.exe`
+-- 3. System PATH fallback ("restframe-cli.exe" / "restframe-cli")
+function RestframeInit.findExecutable()
     local isWindows = (WIN_ENV == true) or (LrPathUtils.getStandardFilePath('appData'):find('\\') ~= nil)
-    local exeName = isWindows and "teffy-cli.exe" or "teffy-cli"
+    local exeName = isWindows and "restframe-cli.exe" or "restframe-cli"
 
     -- 1. Check inside plugin bundle
     if _PLUGIN and _PLUGIN.path then
@@ -51,12 +51,12 @@ function TeffyInit.findExecutable()
 end
 
 --- Get a temporary working directory unique to this invocation.
-function TeffyInit.getTempDir(prefix)
+function RestframeInit.getTempDir(prefix)
     local tempRoot = LrPathUtils.getStandardFilePath('temp')
-    local id = string.format("teffy_%s_%d_%d", prefix or "task", os.time(), math.random(1000, 9999))
+    local id = string.format("restframe_%s_%d_%d", prefix or "task", os.time(), math.random(1000, 9999))
     local dir = LrPathUtils.child(tempRoot, id)
     LrFileUtils.createAllDirectories(dir)
     return dir
 end
 
-return TeffyInit
+return RestframeInit

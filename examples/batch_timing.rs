@@ -10,19 +10,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use teffy::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
-use teffy::engine::export::ExportFormat;
-use teffy::engine::options::{Choice, CANVASES, SOLVERS};
-use teffy::engine::pipeline::GuiParams;
-use teffy::engine::timeline::Timeline;
-use teffy::progress::Progress;
+use restframe::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
+use restframe::engine::export::ExportFormat;
+use restframe::engine::options::{Choice, CANVASES, SOLVERS};
+use restframe::engine::pipeline::GuiParams;
+use restframe::engine::timeline::Timeline;
+use restframe::progress::Progress;
 
 fn choice<T: Copy>(value: &str, options: &[Choice<T>]) -> T {
     options.iter().find(|option| option.1 == value).unwrap_or_else(|| panic!("unknown option {value}")).0
 }
 
 fn main() {
-    teffy::priority::init_low_priority_rayon_pool();
+    restframe::priority::init_low_priority_rayon_pool();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut params = GuiParams::default();
     params.pano.solver = choice(&args[1], SOLVERS);

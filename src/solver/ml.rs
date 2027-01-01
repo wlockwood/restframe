@@ -75,8 +75,8 @@ fn session(path: &Path) -> Option<Session> {
     if !path.is_file() || !runtime_ready() {
         return None;
     }
-    // TEFFY_ML_DEVICE=cpu skips CUDA. A CPU-only runtime falls back on its own.
-    if std::env::var_os("TEFFY_ML_DEVICE").is_none_or(|v| v != "cpu") {
+    // RESTFRAME_ML_DEVICE=cpu skips CUDA. A CPU-only runtime falls back on its own.
+    if std::env::var_os("RESTFRAME_ML_DEVICE").is_none_or(|v| v != "cpu") {
         match open(path, true) {
             Ok(session) => return Some(session),
             Err(e) => eprintln!(
@@ -94,7 +94,7 @@ fn open(path: &Path, cuda: bool) -> ort::Result<Session> {
     // The user's core count is for CPU inference. CUDA has its own default.
     let chosen = if cuda { None } else { options::chosen_ml_cores() };
     let threads = chosen
-        .or_else(|| std::env::var("TEFFY_ML_THREADS").ok()?.parse().ok())
+        .or_else(|| std::env::var("RESTFRAME_ML_THREADS").ok()?.parse().ok())
         .unwrap_or_else(|| {
             if cuda { 2 } else { options::default_ml_cores(options::physical_cores()) }
         });

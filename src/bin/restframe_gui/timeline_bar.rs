@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use eframe::egui;
-use teffy::engine::timeline::{ClipState, ClipView, TimelineView};
+use restframe::engine::timeline::{ClipState, ClipView, TimelineView};
 
 use crate::app::theme;
 use crate::tips;
@@ -84,8 +84,8 @@ pub fn show_timeline(ui: &mut egui::Ui, id: egui::Id, view: &TimelineView, name:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teffy::engine::timeline::SectionView;
-    use teffy::progress::Stage;
+    use restframe::engine::timeline::SectionView;
+    use restframe::progress::Stage;
 
     #[test]
     fn the_bar_separates_videos_in_green_and_phases_in_orange() {

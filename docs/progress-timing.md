@@ -1,6 +1,6 @@
 # Progress and ETA calibration
 
-Teffy shows phase progress and total wall time in the Preview and Pre-render panels and the Export sidebar. A future phase starts from a benchmark rate scaled to the known workload. Counted phases use completed work and recent timings to update that rate. Completed compute phases can adjust the starting estimate of future compute phases. Pre-render totals also account for measured dispatch time and the number of compressed previews likely to fit in the remaining cache.
+Restframe shows phase progress and total wall time in the Preview and Pre-render panels and the Export sidebar. A future phase starts from a benchmark rate scaled to the known workload. Counted phases use completed work and recent timings to update that rate. Completed compute phases can adjust the starting estimate of future compute phases. Pre-render totals also account for measured dispatch time and the number of compressed previews likely to fit in the remaining cache.
 
 The export status strip remains visible when you return to the settings sidebar. For video, the frame count comes from FFmpeg output, and the estimate also accounts for queued frames and closing the container.
 
@@ -83,8 +83,8 @@ Use a short clip you have locally. The example uses the fireworks test footage. 
 ```powershell
 New-Item -ItemType Directory -Force target | Out-Null
 ffmpeg -v error -y -ss 7 -i PXL_20260705_051300432.mp4 -t 2 -map 0:v:0 -an -c:v libx264 -preset ultrafast target/eta-fireworks-validation.mp4
-$env:TEFFY_BENCH_VIDEO = (Resolve-Path target/eta-fireworks-validation.mp4).Path
-cargo test --release --features gui --bin teffy-gui benchmark_progress_phases -- --ignored --nocapture
+$env:RESTFRAME_BENCH_VIDEO = (Resolve-Path target/eta-fireworks-validation.mp4).Path
+cargo test --release --features gui --bin restframe-gui benchmark_progress_phases -- --ignored --nocapture
 ```
 
 The benchmark prints each phase's measured duration and work count. It also prints the starting estimate and the predicted total after half the output frames. The headless benchmark measures the worker pipeline. Window drawing and playback smoothness depend on the interactive session.

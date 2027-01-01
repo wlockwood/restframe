@@ -4,7 +4,7 @@ import unittest
 import cv2
 import numpy as np
 
-from compare import Teffy, bridge, chain, correlation, error, methods, synthetic
+from compare import Restframe, bridge, chain, correlation, error, methods, synthetic
 from flow import fit
 from pathfit import optimize
 
@@ -13,7 +13,7 @@ class TrackerChecks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cv2.setNumThreads(1)
-        cls.lk = Teffy()
+        cls.lk = Restframe()
 
     @classmethod
     def tearDownClass(cls):

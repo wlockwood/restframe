@@ -7,16 +7,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use teffy::image::{ImageView, RowWriter};
-use teffy::math::{luma, v2, Mat3};
-use teffy::motion::{estimate_affine, Pyramid};
-use teffy::ofx::OfxRectI;
-use teffy::photometric::Correction;
-use teffy::panorama::{plan, Panorama, DEFAULT_BUDGET_CELLS};
-use teffy::params::{DebugView, FallbackFill};
-use teffy::stitch::{build_hole_list, distance_transform_with_scratch, Accum, DtScratch, HOLE};
-use teffy::trajectory::{Link, Trajectory};
-use teffy::warp::{
+use restframe::image::{ImageView, RowWriter};
+use restframe::math::{luma, v2, Mat3};
+use restframe::motion::{estimate_affine, Pyramid};
+use restframe::ofx::OfxRectI;
+use restframe::photometric::Correction;
+use restframe::panorama::{plan, Panorama, DEFAULT_BUDGET_CELLS};
+use restframe::params::{DebugView, FallbackFill};
+use restframe::stitch::{build_hole_list, distance_transform_with_scratch, Accum, DtScratch, HOLE};
+use restframe::trajectory::{Link, Trajectory};
+use restframe::warp::{
     accumulate_frame, build_row_index, is_empty_pixel, mark_coverage, resolve,
     PanoSource, ResolveParams,
 };

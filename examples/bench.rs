@@ -4,13 +4,13 @@
 
 use std::time::Instant;
 
-use teffy::image::{ImageView, RowWriter};
-use teffy::math::{v2, Mat3};
-use teffy::ofx::OfxRectI;
-use teffy::photometric::Correction;
-use teffy::params::{DebugView, FallbackFill};
-use teffy::stitch::{build_hole_list, distance_transform_with_scratch, Accum, DtScratch};
-use teffy::warp::{
+use restframe::image::{ImageView, RowWriter};
+use restframe::math::{v2, Mat3};
+use restframe::ofx::OfxRectI;
+use restframe::photometric::Correction;
+use restframe::params::{DebugView, FallbackFill};
+use restframe::stitch::{build_hole_list, distance_transform_with_scratch, Accum, DtScratch};
+use restframe::warp::{
     accumulate_frame, build_row_index, mark_coverage, resolve, ResolveParams,
 };
 
@@ -150,7 +150,7 @@ fn bench_align(label: &str, w: i32, h: i32, frames: usize) {
 }
 
 fn bench_align_at(label: &str, w: i32, h: i32, frames: usize, base: usize) {
-    use teffy::motion::{estimate_affine, Pyramid};
+    use restframe::motion::{estimate_affine, Pyramid};
     let (target_width, max_levels) = (base, 4);
 
     let canvas = rect(0, 0, w, h);

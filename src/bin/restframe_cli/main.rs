@@ -1,4 +1,4 @@
-//! Teffy CLI — Headless command-line engine for PanoGIF and Panorama creation.
+//! Restframe CLI — Headless command-line engine for PanoGIF and Panorama creation.
 //!
 //! Designed for integration with Adobe Photoshop Lightroom Classic, automated
 //! batch rendering, and headless command-line workflows.
@@ -12,22 +12,22 @@ use std::time::Duration;
 
 use crossbeam_channel::RecvTimeoutError;
 
-use teffy::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
-use teffy::engine::timeline::Timeline;
-use teffy::engine::export::{
+use restframe::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
+use restframe::engine::timeline::Timeline;
+use restframe::engine::export::{
     save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat, ExportProgress,
 };
-use teffy::engine::pipeline::{
+use restframe::engine::pipeline::{
     ensure_pipeline_panorama, FrameBuffer, GuiParams, PipelineScratch,
 };
-use teffy::engine::sequence::{ImageSequence, MediaSequence};
-use teffy::engine::video::VideoSequence;
-use teffy::params::{FallbackFill, MotionMode};
-use teffy::tracking::TrackModel;
-use teffy::engine::options::*;
-use teffy::solver::TrackSolver;
-use teffy::panogif::CanvasMode;
-use teffy::warp::{resolve, PanoSource, ResolveParams};
+use restframe::engine::sequence::{ImageSequence, MediaSequence};
+use restframe::engine::video::VideoSequence;
+use restframe::params::{FallbackFill, MotionMode};
+use restframe::tracking::TrackModel;
+use restframe::engine::options::*;
+use restframe::solver::TrackSolver;
+use restframe::panogif::CanvasMode;
+use restframe::warp::{resolve, PanoSource, ResolveParams};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CliMode {
@@ -103,10 +103,10 @@ impl Default for CliArgs {
 }
 
 fn print_help() {
-    println!("Teffy CLI — Panogif & Static Panorama");
+    println!("Restframe CLI — Panogif & Static Panorama");
     println!();
     println!("USAGE:");
-    println!("    teffy-cli [OPTIONS]");
+    println!("    restframe-cli [OPTIONS]");
     println!();
     println!("INPUT OPTIONS (Choose one):");
     println!("    --manifest <FILE>        Path to text file containing list of input image paths");
@@ -118,7 +118,7 @@ fn print_help() {
     println!("    --videos <FILES...>      One or more video files");
     println!("    --video-dir <DIR>        Every video directly inside a folder");
     println!("    --overwrite              Replace results that already exist (default: skip them)");
-    println!("    Results are named <video>_teffy and saved beside each video, or in --output-dir.");
+    println!("    Results are named <video>_restframe and saved beside each video, or in --output-dir.");
     println!("    The default format is mp4. Works with --mode panogif only.");
     println!();
     println!("OUTPUT OPTIONS:");
@@ -411,7 +411,7 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     if let Some(dir) = &args.models_dir {
         // Set once at CLI startup before any worker threads are launched.
-        std::env::set_var("TEFFY_MODELS_DIR", dir);
+        std::env::set_var("RESTFRAME_MODELS_DIR", dir);
     }
     if args.mode == CliMode::PanoGif && !(solver_given && canvas_given) {
         let recommended = PanoOptions::recommended();
@@ -434,8 +434,8 @@ fn parse_args() -> Result<CliArgs, String> {
         args.pano.canvas = CanvasMode::Medoid;
     }
     if args.pano.solver == TrackSolver::AffineLk &&
-        (args.pano.projection == teffy::panogif::Projection::Cylindrical || args.pano.mesh ||
-        args.pano.diagnostic == teffy::panogif::Diagnostic::Tracks) {
+        (args.pano.projection == restframe::panogif::Projection::Cylindrical || args.pano.mesh ||
+        args.pano.diagnostic == restframe::panogif::Diagnostic::Tracks) {
         return Err("Cylindrical projection, mesh correction and track overlays require a BA solver. Try --track-solver klt-ba.".into());
     }
     Ok(args)
@@ -642,7 +642,7 @@ fn render_static_consensus_panorama(
         .chain(reference_frame_idx as i64, plan.reference)
         .and_then(|to_ref| {
             panorama
-                .canvas_to_cells(teffy::math::Mat3::IDENTITY, to_ref.warp)
+                .canvas_to_cells(restframe::math::Mat3::IDENTITY, to_ref.warp)
                 .map(|canvas_to_cells| PanoSource {
                     pano: panorama,
                     canvas_to_cells,
@@ -652,7 +652,7 @@ fn render_static_consensus_panorama(
     let rp = ResolveParams {
         feather: params.feather,
         fallback: FallbackFill::Transparent,
-        debug: teffy::params::DebugView::Off,
+        debug: restframe::params::DebugView::Off,
         max_layers: 1,
         pano: pano_src,
         border_source: 1.0,
@@ -661,7 +661,7 @@ fn render_static_consensus_panorama(
     resolve(
         &dst_fb.writer(),
         &src_view,
-        teffy::math::Mat3::IDENTITY,
+        restframe::math::Mat3::IDENTITY,
         dst_fb.rect(),
         &mask[..w * h],
         &off[..w * h],
@@ -714,7 +714,7 @@ fn run_batch(args: &CliArgs, cancel: &Arc<AtomicBool>) -> i32 {
         match batch::videos_in_folder(dir) {
             Ok(scan) => {
                 if scan.left_out > 0 && !json {
-                    println!("Left out {} earlier Teffy results in {}", scan.left_out, dir.display());
+                    println!("Left out {} earlier Restframe results in {}", scan.left_out, dir.display());
                 }
                 inputs.extend(scan.videos);
             }
@@ -875,7 +875,7 @@ fn run() -> i32 {
         println!("Camera tracking: {solver}. Canvas: {canvas}.");
     }
 
-    teffy::priority::init_low_priority_rayon_pool();
+    restframe::priority::init_low_priority_rayon_pool();
     if is_batch(&args) {
         return run_batch(&args, &cancel_flag);
     }

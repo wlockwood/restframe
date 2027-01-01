@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from check_path import sequence
-from compare import ROOT, Teffy, chain, correlation, error, video
+from compare import ROOT, Restframe, chain, correlation, error, video
 from flow import dis
 
 
@@ -49,7 +49,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     cv2.setNumThreads(1)
     os.environ["RAYON_NUM_THREADS"] = "1"
-    lk = Teffy()
+    lk = Restframe()
     try:
         with (ROOT / "target/checked.csv").open("w", newline="") as out:
             writer = csv.writer(out)

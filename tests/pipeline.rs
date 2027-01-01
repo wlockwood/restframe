@@ -5,14 +5,14 @@
 //! hole-list / accumulator pairing — none of which a unit test of the maths
 //! alone can see.
 
-use teffy::image::{Component, ImageView, RowWriter};
-use teffy::math::{v2, Mat3};
-use teffy::motion::{estimate_affine, Pyramid};
-use teffy::ofx::OfxRectI;
-use teffy::photometric::Correction;
-use teffy::params::{DebugView, FallbackFill};
-use teffy::stitch::{build_hole_list, distance_transform, Accum, HOLE, NATIVE};
-use teffy::warp::{accumulate_frame, build_row_index, mark_coverage, resolve, ResolveParams};
+use restframe::image::{Component, ImageView, RowWriter};
+use restframe::math::{v2, Mat3};
+use restframe::motion::{estimate_affine, Pyramid};
+use restframe::ofx::OfxRectI;
+use restframe::photometric::Correction;
+use restframe::params::{DebugView, FallbackFill};
+use restframe::stitch::{build_hole_list, distance_transform, Accum, HOLE, NATIVE};
+use restframe::warp::{accumulate_frame, build_row_index, mark_coverage, resolve, ResolveParams};
 
 /// Band-limited, non-self-similar texture with gradient everywhere — the thing
 /// Lucas-Kanade needs and a flat gradient ramp does not provide.
@@ -296,7 +296,7 @@ fn reconstruction_is_used_all_the_way_to_the_seam() {
         if *m != HOLE {
             continue;
         }
-        let d = teffy::stitch::seam_distance(off[i]);
+        let d = restframe::stitch::seam_distance(off[i]);
         let r = dst.px((i % w) as i32, (i / w) as i32)[0];
         if d < 1.5 {
             near.push(r);

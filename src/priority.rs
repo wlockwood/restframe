@@ -64,7 +64,7 @@ pub fn lower_current_thread_priority() -> bool {
 /// is a no-op.
 pub fn init_low_priority_rayon_pool() {
     let _ = rayon::ThreadPoolBuilder::new()
-        .thread_name(|i| format!("teffy-worker-{i}"))
+        .thread_name(|i| format!("restframe-worker-{i}"))
         .start_handler(|_| {
             lower_current_thread_priority();
         })
@@ -110,7 +110,7 @@ mod tests {
     fn rayon_start_handler_lowers_worker_priority() {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)
-            .thread_name(|i| format!("teffy-test-worker-{i}"))
+            .thread_name(|i| format!("restframe-test-worker-{i}"))
             .start_handler(|_| {
                 assert!(lower_current_thread_priority());
             })

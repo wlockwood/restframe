@@ -6,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from compare import ROOT, Teffy, error, paths
+from compare import ROOT, Restframe, error, paths
 
 
 def sequence(i):
@@ -29,7 +29,7 @@ def sequence(i):
 if __name__ == "__main__":
     cv2.setNumThreads(1)
     os.environ["RAYON_NUM_THREADS"] = "1"
-    lk = Teffy()
+    lk = Restframe()
     try:
         with (ROOT / "target/path-check.csv").open("w", newline="") as output:
             writer = csv.writer(output)

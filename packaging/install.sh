@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
-# Build Teffy and assemble/install the .ofx.bundle on macOS or Linux.
+# Build Restframe and assemble/install the .ofx.bundle on macOS or Linux.
 #
 # OFX hosts scan for directories named *.ofx.bundle and load
 # Contents/<Arch>/<Name>.ofx from inside them. The .ofx file is an ordinary
 # shared object (.dylib / .so) with a different extension.
 #
-#   macOS   Contents/MacOS/Teffy.ofx            (+ Contents/Info.plist, required)
-#   Linux   Contents/Linux-x86-64/Teffy.ofx
+#   macOS   Contents/MacOS/Restframe.ofx            (+ Contents/Info.plist, required)
+#   Linux   Contents/Linux-x86-64/Restframe.ofx
 #
 # Usage:
 #   ./packaging/install.sh                  # system-wide (may need sudo)
@@ -17,12 +17,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUNDLE="Teffy.ofx.bundle"
+BUNDLE="Restframe.ofx.bundle"
 
 case "$(uname -s)" in
   Darwin)
     ARCH_DIR="MacOS"
-    LIB="libteffy.dylib"
+    LIB="librestframe.dylib"
     DEFAULT_DEST="/Library/OFX/Plugins"
     NEEDS_PLIST=1
     ;;
@@ -32,7 +32,7 @@ case "$(uname -s)" in
       aarch64|arm64)   ARCH_DIR="Linux-arm-64" ;;
       *) echo "Unsupported Linux architecture: $(uname -m)" >&2; exit 1 ;;
     esac
-    LIB="libteffy.so"
+    LIB="librestframe.so"
     DEFAULT_DEST="/usr/OFX/Plugins"
     NEEDS_PLIST=0
     ;;
@@ -75,7 +75,7 @@ fi
 STAGE="$ROOT/target/bundle/$BUNDLE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/$ARCH_DIR"
-cp "$BUILT" "$STAGE/Contents/$ARCH_DIR/Teffy.ofx"
+cp "$BUILT" "$STAGE/Contents/$ARCH_DIR/Restframe.ofx"
 if [[ "$NEEDS_PLIST" == "1" ]]; then
   cp "$ROOT/packaging/Info.plist" "$STAGE/Contents/Info.plist"
 fi
@@ -109,4 +109,4 @@ fi
 
 echo
 echo "==> Installed to $DEST/$BUNDLE"
-echo "Restart DaVinci Resolve; the effect appears in the OpenFX library under 'Teffy'."
+echo "Restart DaVinci Resolve; the effect appears in the OpenFX library under 'Restframe'."

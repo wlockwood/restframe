@@ -121,7 +121,7 @@ impl VideoSequence {
         // A batch and the preview can open videos in the same millisecond.
         static OPENED: AtomicUsize = AtomicUsize::new(0);
         let session_id = format!(
-            "teffy_vid_{}_{}_{}",
+            "restframe_vid_{}_{}_{}",
             std::process::id(),
             OPENED.fetch_add(1, Ordering::Relaxed),
             std::time::SystemTime::now()

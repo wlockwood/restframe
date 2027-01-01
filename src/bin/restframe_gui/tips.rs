@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
-use teffy::panogif::{CanvasMode, Diagnostic, LiveCompositeMode, Projection};
-use teffy::params::MotionMode;
-use teffy::progress::Stage;
-use teffy::solver::TrackSolver;
-use teffy::tracking::TrackModel;
+use restframe::panogif::{CanvasMode, Diagnostic, LiveCompositeMode, Projection};
+use restframe::params::MotionMode;
+use restframe::progress::Stage;
+use restframe::solver::TrackSolver;
+use restframe::tracking::TrackModel;
 
 use crate::app::theme;
 use crate::tip_pictures::{Picture, PAIR, SINGLE};
@@ -23,7 +23,7 @@ const FRAME_SECONDS: f64 = 0.12;
 /// How many frames long an animation rests on its last one.
 const REST: usize = 7;
 
-pub const NEEDS_FFMPEG: &str = "Needs FFmpeg, a free video tool. Install it so that it is on your PATH, then restart Teffy.";
+pub const NEEDS_FFMPEG: &str = "Needs FFmpeg, a free video tool. Install it so that it is on your PATH, then restart Restframe.";
 
 /// What a tooltip says and shows.
 #[derive(Clone)]
@@ -158,7 +158,7 @@ fn picture_slot(ctx: &egui::Context, picture: Picture) -> Slot {
     let worker = {
         let ctx = ctx.clone();
         move || {
-            teffy::priority::lower_current_thread_priority();
+            restframe::priority::lower_current_thread_priority();
             let slot = picture.draw().map_or(Slot::Failed, |panels| {
                 Slot::Ready(Arc::new(panels.into_iter().map(|panel| Loaded {
                     label: panel.label,

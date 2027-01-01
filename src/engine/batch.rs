@@ -31,7 +31,7 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 
 /// Ends the name of every batch output, and keeps folder scans from picking
 /// earlier results up as sources.
-const SUFFIX: &str = "_teffy";
+const SUFFIX: &str = "_restframe";
 
 /// Stop extracting before the temp drive is completely full.
 const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -75,7 +75,7 @@ pub enum BatchEvent {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FolderScan {
     pub videos: Vec<PathBuf>,
-    /// Earlier Teffy results that were left out.
+    /// Earlier Restframe results that were left out.
     pub left_out: usize,
 }
 
@@ -236,7 +236,7 @@ pub fn run(
                 Ok(Ok(warning)) => Outcome::Done { warning },
                 Ok(Err(_)) if cancel.load(Ordering::Relaxed) => Outcome::Cancelled,
                 Ok(Err(reason)) => Outcome::Failed(reason),
-                Err(_) => Outcome::Failed("Teffy hit an internal error on this video".into()),
+                Err(_) => Outcome::Failed("Restframe hit an internal error on this video".into()),
             }
         };
         timeline.end(index, matches!(outcome, Outcome::Done { .. }));
@@ -378,7 +378,7 @@ impl Drop for StagingFolder {
     }
 }
 
-/// Only a folder holding nothing but Teffy's own frames may be replaced.
+/// Only a folder holding nothing but Restframe's own frames may be replaced.
 fn check_replaceable(folder: &Path, name: &str) -> Result<(), String> {
     let ours = |entry: &fs::DirEntry| {
         let file = entry.file_name().to_string_lossy().into_owned();
@@ -391,7 +391,7 @@ fn check_replaceable(folder: &Path, name: &str) -> Result<(), String> {
         .map_err(|e| format!("Cannot replace {} ({e})", folder.display()));
     match entries?.iter().find(|entry| !ours(entry)) {
         Some(other) => Err(format!(
-            "{} also contains {}, which Teffy did not write, so it was left alone",
+            "{} also contains {}, which Restframe did not write, so it was left alone",
             folder.display(), other.file_name().to_string_lossy(),
         )),
         None => Ok(()),
@@ -440,7 +440,7 @@ mod tests {
 
     impl Folder {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("teffy-batch-{name}-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("restframe-batch-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -477,8 +477,8 @@ mod tests {
     #[test]
     fn a_folder_scan_finds_sources_in_natural_order() {
         let dir = Folder::new("scan");
-        for name in ["clip10.MOV", "clip2.mp4", "clip2_teffy.mp4", "._clip2.mp4", "notes.txt", "sub/deep.mp4",
-            "clip3_teffy.teffy-partial-9.mp4"] {
+        for name in ["clip10.MOV", "clip2.mp4", "clip2_restframe.mp4", "._clip2.mp4", "notes.txt", "sub/deep.mp4",
+            "clip3_restframe.restframe-partial-9.mp4"] {
             dir.file(name);
         }
         fs::create_dir(dir.0.join("folder.mp4")).unwrap();
@@ -492,7 +492,7 @@ mod tests {
         let dir = Folder::new("names");
         let (mov, mp4, other) = (dir.file("a.mov"), dir.file("a.mp4"), dir.file("b.mp4"));
         let all = plan(&[mov.clone(), mp4, other, mov.clone()], &settings(None));
-        assert_eq!(outputs(&all), ["a_mov_teffy.mp4", "a_mp4_teffy.mp4", "b_teffy.mp4"]);
+        assert_eq!(outputs(&all), ["a_mov_restframe.mp4", "a_mp4_restframe.mp4", "b_restframe.mp4"]);
         assert_eq!(plan(&[mov], &settings(None))[0], all[0]);
     }
 
@@ -501,7 +501,7 @@ mod tests {
         let dir = Folder::new("folders");
         let inputs = [dir.file("day1/IMG_1.mov"), dir.file("day2/IMG_1.mov")];
         let jobs = plan(&inputs, &settings(Some(dir.0.join("out"))));
-        assert_eq!(outputs(&jobs), ["day1_IMG_1_teffy.mp4", "day2_IMG_1_teffy.mp4"]);
+        assert_eq!(outputs(&jobs), ["day1_IMG_1_restframe.mp4", "day2_IMG_1_restframe.mp4"]);
 
         let inputs = [dir.file("x/day/IMG_1.mov"), dir.file("y/day/IMG_1.mov")];
         let jobs = plan(&inputs, &settings(Some(dir.0.join("out"))));
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn a_source_is_never_a_destination() {
         let dir = Folder::new("source");
-        let inputs = [dir.file("a.mp4"), dir.file("A_teffy.mp4")];
+        let inputs = [dir.file("a.mp4"), dir.file("A_restframe.mp4")];
         let mut settings = settings(None);
         settings.overwrite = true;
         let jobs = plan(&inputs, &settings);
@@ -524,7 +524,7 @@ mod tests {
     fn existing_results_are_skipped_and_cancelling_reaches_every_job() {
         let dir = Folder::new("skip");
         let inputs = [dir.file("a.mp4"), dir.file("b.mp4")];
-        dir.file("a_teffy.mp4");
+        dir.file("a_restframe.mp4");
         let settings = settings(None);
         let jobs = plan(&inputs[..1], &settings);
         assert!(jobs[0].exists);
@@ -544,18 +544,18 @@ mod tests {
     #[test]
     fn replacing_a_frame_folder_spares_files_from_elsewhere() {
         let dir = Folder::new("replace");
-        dir.file("clip_teffy/clip_teffy_00000.png");
-        dir.file("clip_teffy/clip_teffy_00001.png");
-        dir.file("new/clip_teffy_00000.png");
-        let output = dir.0.join("clip_teffy");
-        StagingFolder(dir.0.join("new")).install(&output, "clip_teffy").unwrap();
-        assert!(!output.join("clip_teffy_00001.png").exists());
+        dir.file("clip_restframe/clip_restframe_00000.png");
+        dir.file("clip_restframe/clip_restframe_00001.png");
+        dir.file("new/clip_restframe_00000.png");
+        let output = dir.0.join("clip_restframe");
+        StagingFolder(dir.0.join("new")).install(&output, "clip_restframe").unwrap();
+        assert!(!output.join("clip_restframe_00001.png").exists());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 
-        dir.file("clip_teffy/holiday.png");
-        dir.file("new/clip_teffy_00000.png");
-        assert!(StagingFolder(dir.0.join("new")).install(&output, "clip_teffy").is_err());
+        dir.file("clip_restframe/holiday.png");
+        dir.file("new/clip_restframe_00000.png");
+        assert!(StagingFolder(dir.0.join("new")).install(&output, "clip_restframe").is_err());
         assert!(output.join("holiday.png").exists());
-        assert!(dir.0.join("new/clip_teffy_00000.png").exists());
+        assert!(dir.0.join("new/clip_restframe_00000.png").exists());
     }
 }

@@ -5,13 +5,13 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
 	<key>CFBundleExecutable</key>
-	<string>Teffy.ofx</string>
+	<string>Restframe.ofx</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.teffy.TemporalBorderFill</string>
+	<string>com.restframe.TemporalBorderFill</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Teffy</string>
+	<string>Restframe</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>

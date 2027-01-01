@@ -1,6 +1,6 @@
 --[[----------------------------------------------------------------------------
-Teffy PanoGIF — Adobe Photoshop Lightroom Classic Plugin
-TeffyPanoramaTask.lua — Shortcut for Creating Consensus Panoramas
+Restframe PanoGIF — Adobe Photoshop Lightroom Classic Plugin
+RestframePanoramaTask.lua — Shortcut for Creating Consensus Panoramas
 ------------------------------------------------------------------------------]]
 
 local LrApplication = import 'LrApplication'
@@ -12,8 +12,8 @@ local LrPathUtils = import 'LrPathUtils'
 local LrExportSession = import 'LrExportSession'
 local LrBinding = import 'LrBinding'
 
-local TeffyInit = require 'TeffyInit'
-local TeffyDialog = require 'TeffyDialog'
+local RestframeInit = require 'RestframeInit'
+local RestframeDialog = require 'RestframeDialog'
 
 LrTasks.startAsyncTask(function()
     local catalog = LrApplication.activeCatalog()
@@ -21,7 +21,7 @@ LrTasks.startAsyncTask(function()
 
     if #targetPhotos < 2 then
         LrDialogs.message(
-            "Teffy Consensus Panorama",
+            "Restframe Consensus Panorama",
             "Please select two or more overlapping photos or a video clip in the Library grid.",
             "info"
         )
@@ -40,27 +40,27 @@ LrTasks.startAsyncTask(function()
     propertyTable.stack_with_originals = true
     propertyTable.add_keywords = true
 
-    local action = TeffyDialog.show(propertyTable, false)
+    local action = RestframeDialog.show(propertyTable, false)
     if action ~= "ok" then
         return
     end
 
-    local cliPath = TeffyInit.findExecutable()
+    local cliPath = RestframeInit.findExecutable()
     if not cliPath then
         LrDialogs.message(
-            "Teffy Panorama Error",
-            "Could not locate the 'teffy-cli.exe' executable. Please ensure it is built in the plugin's bin directory or on PATH.",
+            "Restframe Panorama Error",
+            "Could not locate the 'restframe-cli.exe' executable. Please ensure it is built in the plugin's bin directory or on PATH.",
             "critical"
         )
         return
     end
 
     local progress = LrProgressScope {
-        title = "Teffy: Rendering Consensus Panorama...",
+        title = "Restframe: Rendering Consensus Panorama...",
         caption = "Exporting RAW frames...",
     }
 
-    local tempDir = TeffyInit.getTempDir("panorama")
+    local tempDir = RestframeInit.getTempDir("panorama")
     local cancelFile = LrPathUtils.child(tempDir, "cancel.token")
 
     local firstPhotoPath = targetPhotos[1]:getRawMetadata('path')
@@ -111,7 +111,7 @@ LrTasks.startAsyncTask(function()
     if #exportedFiles == 0 then
         progress:done()
         LrFileUtils.delete(tempDir)
-        LrDialogs.message("Teffy Panorama", "Failed to render source photos for processing.", "critical")
+        LrDialogs.message("Restframe Panorama", "Failed to render source photos for processing.", "critical")
         return
     end
 
@@ -157,8 +157,8 @@ LrTasks.startAsyncTask(function()
 
     if exitCode ~= 0 or not LrFileUtils.exists(outputPath) then
         LrDialogs.message(
-            "Teffy Panorama Error",
-            string.format("Teffy engine returned exit code %d.", exitCode),
+            "Restframe Panorama Error",
+            string.format("Restframe engine returned exit code %d.", exitCode),
             "critical"
         )
         return
@@ -169,9 +169,9 @@ LrTasks.startAsyncTask(function()
             local newPhoto = catalog:addPhoto(outputPath)
             if newPhoto then
                 if propertyTable.add_keywords then
-                    local kwTeffy = catalog:createKeyword("Teffy", {}, true, nil, true)
+                    local kwRestframe = catalog:createKeyword("Restframe", {}, true, nil, true)
                     local kwPano = catalog:createKeyword("Consensus Panorama", {}, true, nil, true)
-                    newPhoto:addKeyword(kwTeffy)
+                    newPhoto:addKeyword(kwRestframe)
                     newPhoto:addKeyword(kwPano)
                 end
 
@@ -188,7 +188,7 @@ LrTasks.startAsyncTask(function()
 
     LrDialogs.showBeep()
     LrDialogs.message(
-        "Teffy Panorama",
+        "Restframe Panorama",
         string.format("Successfully created Consensus Panorama:\n%s", outputPath),
         "info"
     )

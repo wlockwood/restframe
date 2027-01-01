@@ -10,16 +10,16 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use rayon::prelude::*;
 
-use teffy::engine::export::{start_export, ExportConfig, ExportFormat, ExportHandle, ExportProgress};
-use teffy::engine::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, PanogifStats, PipelineScratch, SubjectCrop};
-use teffy::tracking::TrackModel;
-use teffy::engine::sequence::{ImageSequence, MediaSequence};
-use teffy::engine::video::VideoSequence;
-use teffy::panogif::LoopTrim;
+use restframe::engine::export::{start_export, ExportConfig, ExportFormat, ExportHandle, ExportProgress};
+use restframe::engine::pipeline::{render_frame_cancellable, FrameBuffer, GuiParams, PanogifStats, PipelineScratch, SubjectCrop};
+use restframe::tracking::TrackModel;
+use restframe::engine::sequence::{ImageSequence, MediaSequence};
+use restframe::engine::video::VideoSequence;
+use restframe::panogif::LoopTrim;
 use crate::batch::BatchPanel;
 use crate::tip_pictures::Picture;
 use crate::tips::{self, Tip, WithTip, NEEDS_FFMPEG};
-use teffy::params::{DebugView, FallbackFill, MotionMode, TransformMode};
+use restframe::params::{DebugView, FallbackFill, MotionMode, TransformMode};
 
 /// Shortest gap between two audio restarts while scrubbing.
 const AUDIO_SEEK_COALESCE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -272,13 +272,13 @@ fn format_fps(fps: f32) -> String {
     }
 }
 
-use teffy::engine::options::*;
-use teffy::panogif::{CanvasMode, Diagnostic, LiveCompositeMode};
-use teffy::progress::{PhasePlan, PhaseProgress, Progress, ProgressSnapshot, Stage};
-use teffy::engine::timeline::{Timeline, TimelineView};
-use teffy::engine::timing::{megapixel_ratio, preview_compression_plan, render_plan, unpack_seconds};
+use restframe::engine::options::*;
+use restframe::panogif::{CanvasMode, Diagnostic, LiveCompositeMode};
+use restframe::progress::{PhasePlan, PhaseProgress, Progress, ProgressSnapshot, Stage};
+use restframe::engine::timeline::{Timeline, TimelineView};
+use restframe::engine::timing::{megapixel_ratio, preview_compression_plan, render_plan, unpack_seconds};
 use crate::timeline_bar::{new_bar_id, show_timeline};
-use teffy::solver::TrackSolver;
+use restframe::solver::TrackSolver;
 
 /// A labeled menu. `explain` gives the tooltip of each option.
 fn pano_choice<T: Copy + PartialEq>(
@@ -308,7 +308,7 @@ fn pano_choice<T: Copy + PartialEq>(
                         tip = tip.needs(if cfg!(feature = "ml") {
                             "Needs AI model files and ONNX Runtime, which are separate downloads. See \"ML models and GPU\" in the README."
                         } else {
-                            "This copy of Teffy was built without AI support."
+                            "This copy of Restframe was built without AI support."
                         });
                     }
                     ui.add_enabled_ui(available, |ui| {
@@ -335,7 +335,7 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
         ui.set_min_width(ui.available_width());
         ui.label(egui::RichText::new("Camera tracking").strong().color(theme::STAGE_TRACK));
         pano_choice(ui, "Solver",
-            "How Teffy works out where the camera was pointing in each frame. If the background wobbles or doubles up, try another one. Those ending in BA also fine-tune the whole path at once, so small errors do not add up.",
+            "How Restframe works out where the camera was pointing in each frame. If the background wobbles or doubles up, try another one. Those ending in BA also fine-tune the whole path at once, so small errors do not add up.",
             &mut params.pano.solver, SOLVERS, tips::solver);
         if params.pano.solver == TrackSolver::AffineLk {
             pano_choice(ui, "Track model", TRACK_MODEL_TIP, &mut params.track_model, &[
@@ -353,7 +353,7 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams) -> bool {
             ui.small("Planar projection. Choose a rotation solver for wide pans.");
         } else {
             ui.checkbox(&mut params.pano.lens, "Correct lens distortion")
-                .tip("Straighten the bulge or pinch that a lens adds toward the edges of the picture. Teffy measures it from the camera movement, and only corrects it when the shot shows it clearly. Turn this off if the edges look stretched.");
+                .tip("Straighten the bulge or pinch that a lens adds toward the edges of the picture. Restframe measures it from the camera movement, and only corrects it when the shot shows it clearly. Turn this off if the edges look stretched.");
             ui.checkbox(&mut params.pano.mesh, "Correct parallax (experimental)")
                 .tip("When the camera moves sideways, near things shift more than far ones. This bends the picture slightly to line up both. It only helps with small shifts.");
             pano_choice(ui, "Projection", "How a wide scene is laid out on one flat picture.",
@@ -800,7 +800,7 @@ impl AudioPlayer {
 
     pub fn play(
         &mut self,
-        audio_info: &teffy::engine::video::AudioInfo,
+        audio_info: &restframe::engine::video::AudioInfo,
         start_secs: f32,
     ) -> Result<(), String> {
         self.stop();
@@ -918,7 +918,7 @@ struct ExportRun {
     progress: TrackedJob,
 }
 
-pub struct TeffyGuiApp {
+pub struct RestframeGuiApp {
     sequence: Option<Arc<MediaSequence>>,
     current_frame: usize,
     params: GuiParams,
@@ -1017,7 +1017,7 @@ pub struct TeffyGuiApp {
     ml_cores: Option<usize>,
 }
 
-impl TeffyGuiApp {
+impl RestframeGuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         Self::new_with_context(&cc.egui_ctx, cc.storage)
     }
@@ -1030,7 +1030,7 @@ impl TeffyGuiApp {
 
         let worker_ctx = ctx.clone();
         std::thread::spawn(move || {
-            teffy::priority::lower_current_thread_priority();
+            restframe::priority::lower_current_thread_priority();
             let mut scratch = PipelineScratch::default();
             // Keyed on the generation rather than the file name: two files can
             // share a basename in different folders, and re-opening the same
@@ -1064,7 +1064,7 @@ impl TeffyGuiApp {
         let ffmpeg_available = Self::probe_ffmpeg();
 
         let saved: Settings = storage
-            .and_then(|s| eframe::get_value::<Settings>(s, "teffy_settings"))
+            .and_then(|s| eframe::get_value::<Settings>(s, "restframe_settings"))
             .unwrap_or(Settings {
                 export_retain_audio: true,
                 playback_fps: 24.0,
@@ -1073,7 +1073,7 @@ impl TeffyGuiApp {
                 ..Default::default()
             });
 
-        teffy::engine::options::set_ml_cores(saved.ml_cores);
+        restframe::engine::options::set_ml_cores(saved.ml_cores);
 
         let demo_seq = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(960, 540, 60)));
 
@@ -1105,7 +1105,7 @@ impl TeffyGuiApp {
             notice: (!ffmpeg_available).then(|| {
                 Notice::warning("FFmpeg was not found on PATH.").with_remedy(
                     "Opening video files and exporting to video formats are unavailable. \
-                     Image sequences still work. Install FFmpeg and restart Teffy.",
+                     Image sequences still work. Install FFmpeg and restart Restframe.",
                 )
             }),
             ffmpeg_available,
@@ -1139,7 +1139,7 @@ impl TeffyGuiApp {
             show_settings: false,
             ml_cores: saved.ml_cores,
             export_dir,
-            export_filename: "teffy".to_string(),
+            export_filename: "restframe".to_string(),
             export_format: ExportFormat::Mp4H264,
             export_retain_audio: saved.export_retain_audio,
             export_start: 0,
@@ -1480,7 +1480,7 @@ impl TeffyGuiApp {
     }
 
     fn report(&mut self, notice: Notice) {
-        eprintln!("[Teffy] {}", notice.message);
+        eprintln!("[Restframe] {}", notice.message);
         self.notice = Some(notice);
     }
 
@@ -1963,7 +1963,7 @@ impl TeffyGuiApp {
                     self.export_dir = parent.to_path_buf();
                 }
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    self.export_filename = format!("{}_teffy", stem);
+                    self.export_filename = format!("{}_restframe", stem);
                 }
                 self.adopt_sequence(MediaSequence::Video(vid), fps);
             }
@@ -1996,7 +1996,7 @@ impl TeffyGuiApp {
                 self.report(
                     Notice::error(format!("No image sequence found in {}.", path.display()))
                         .with_remedy(
-                            "Teffy looks for numbered PNG, JPEG, TIFF or EXR files, \
+                            "Restframe looks for numbered PNG, JPEG, TIFF or EXR files, \
                              such as shot_0001.png through shot_0240.png.",
                         ),
                 );
@@ -2006,7 +2006,7 @@ impl TeffyGuiApp {
 
     fn open_video_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Video files", teffy::engine::batch::VIDEO_EXTENSIONS)
+            .add_filter("Video files", restframe::engine::batch::VIDEO_EXTENSIONS)
             .pick_file()
         {
             self.load_video(&path);
@@ -2039,7 +2039,7 @@ impl TeffyGuiApp {
             return;
         };
         let video_folder = path.is_dir() && ImageSequence::from_directory(path).is_none()
-            && teffy::engine::batch::videos_in_folder(path).is_ok_and(|scan| !scan.videos.is_empty());
+            && restframe::engine::batch::videos_in_folder(path).is_ok_and(|scan| !scan.videos.is_empty());
         if self.show_batch_panel || paths.len() > 1 || video_folder {
             if self.batch.is_running() {
                 self.report(Notice::warning("Videos cannot be added while a batch is running."));
@@ -2216,7 +2216,7 @@ fn paint_drop_hint(ctx: &egui::Context) {
     );
 }
 
-impl eframe::App for TeffyGuiApp {
+impl eframe::App for RestframeGuiApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let settings = Settings {
             export_dir: Some(self.export_dir.clone()),
@@ -2228,7 +2228,7 @@ impl eframe::App for TeffyGuiApp {
             muted: self.audio_player.muted,
             ml_cores: self.ml_cores,
         };
-        eframe::set_value(storage, "teffy_settings", &settings);
+        eframe::set_value(storage, "restframe_settings", &settings);
     }
 
     /// Exiting while a worker still holds a video would leave its frames on disk.
@@ -2253,13 +2253,13 @@ impl eframe::App for TeffyGuiApp {
     }
 }
 
-impl TeffyGuiApp {
+impl RestframeGuiApp {
     fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
         }
-        let cores = teffy::engine::options::physical_cores();
-        let automatic = teffy::engine::options::default_ml_cores(cores);
+        let cores = restframe::engine::options::physical_cores();
+        let automatic = restframe::engine::options::default_ml_cores(cores);
         let mut chosen = self.ml_cores;
         egui::Window::new("Settings")
             .collapsible(false)
@@ -2299,7 +2299,7 @@ impl TeffyGuiApp {
             });
         if chosen != self.ml_cores {
             self.ml_cores = chosen;
-            teffy::engine::options::set_ml_cores(chosen);
+            restframe::engine::options::set_ml_cores(chosen);
         }
     }
 
@@ -2313,8 +2313,8 @@ impl TeffyGuiApp {
         // Keep the title on the open clip, so the taskbar entry is
         // identifiable when several are open.
         let title = match &self.sequence {
-            Some(seq) => format!("{} — Teffy", seq.name()),
-            None => "Teffy".to_string(),
+            Some(seq) => format!("{} — Restframe", seq.name()),
+            None => "Restframe".to_string(),
         };
         if self.window_title != title {
             self.window_title = title.clone();
@@ -2460,7 +2460,7 @@ impl TeffyGuiApp {
             self.show_notice_bar(ui);
             // Row 1: Mode Switcher & Media Info
             ui.horizontal(|ui| {
-                ui.heading("Teffy");
+                ui.heading("Restframe");
                 ui.separator();
 
                 // Mode Tabs
@@ -2483,7 +2483,7 @@ impl TeffyGuiApp {
 
                         if matches!(seq.as_ref(), MediaSequence::Video(video) if !video.is_extraction_done()) {
                             ui.label(egui::RichText::new("Decoding source").small().color(theme::WARN))
-                                .tip("Teffy is still unpacking the video. You can start working, but later frames may take a moment to appear.");
+                                .tip("Restframe is still unpacking the video. You can start working, but later frames may take a moment to appear.");
                             ctx.request_repaint_after(std::time::Duration::from_millis(200));
                         }
                         ui.label(format!(
@@ -2555,7 +2555,7 @@ impl TeffyGuiApp {
                     ui.separator();
                     if ui
                         .button("Settings…")
-                        .tip("Choose how much of this computer Teffy's AI features use.")
+                        .tip("Choose how much of this computer Restframe's AI features use.")
                         .clicked()
                     {
                         self.show_settings = true;
@@ -2993,10 +2993,10 @@ impl TeffyGuiApp {
                                 }
                                 if stats.missing_pose {
                                     ui.colored_label(theme::WARN, "Tracking lost here. Showing the accumulated background.")
-                                        .tip("Teffy could not tell where the camera was pointing in this frame. Another solver may help.");
+                                        .tip("Restframe could not tell where the camera was pointing in this frame. Another solver may help.");
                                 } else if stats.unsupported > 0 {
                                     ui.colored_label(theme::WARN, format!("{} frames lack a reliable camera pose.", stats.unsupported))
-                                        .tip("Teffy could not tell where the camera was pointing in these frames, so they are left out. Another solver may help.");
+                                        .tip("Restframe could not tell where the camera was pointing in these frames, so they are left out. Another solver may help.");
                                 }
                                 if let Some((error, fraction, sweep)) = stats.tracking {
                                     ui.label(format!("Residual {error:.2} px  ·  {:.0}% inliers  ·  {sweep:.1}° sweep", fraction * 100.0))
@@ -3037,7 +3037,7 @@ impl TeffyGuiApp {
                         // Everything used to render expanded at all times —
                         // about 1,400px of controls in a panel a third that
                         // tall at the minimum window size.
-                        stage_section(ui, 1, "Motion tracking", "How Teffy follows the camera, so it knows which part of another frame belongs in each gap.", purple, false, |ui| {
+                        stage_section(ui, 1, "Motion tracking", "How Restframe follows the camera, so it knows which part of another frame belongs in each gap.", purple, false, |ui| {
                             ui.label(
                                 egui::RichText::new(
                                     "Solves the camera path between consecutive frames with pyramidal \
@@ -3109,21 +3109,21 @@ impl TeffyGuiApp {
 
                             ui.add_space(3.0);
                             ui.label(egui::RichText::new("Geometry").strong())
-                                .tip("Whether Teffy moves the picture, or another program already did.");
+                                .tip("Whether Restframe moves the picture, or another program already did.");
                             ui.horizontal(|ui| {
                                 changed |= ui
                                     .radio_value(&mut self.params.transform_mode, TransformMode::ApplyHere, "Apply Rotation Here")
-                                    .tip("Rotate, resize and move the picture with the controls below. Teffy fills the gaps this leaves.")
+                                    .tip("Rotate, resize and move the picture with the controls below. Restframe fills the gaps this leaves.")
                                     .changed();
                                 changed |= ui
                                     .radio_value(&mut self.params.transform_mode, TransformMode::PreTransformed, "Pre-Transformed")
-                                    .tip("Choose this if another program already rotated or stabilized your clip. Teffy finds the black or see-through edges and fills them.")
+                                    .tip("Choose this if another program already rotated or stabilized your clip. Restframe finds the black or see-through edges and fills them.")
                                     .changed();
                             });
 
                             if self.params.transform_mode == TransformMode::ApplyHere {
                                 param_grid(ui, "stage3_geom", |ui| {
-                                    let tip = Tip::new("Turn the picture. Above 0 turns it clockwise. This leaves empty corners, which Teffy fills.")
+                                    let tip = Tip::new("Turn the picture. Above 0 turns it clockwise. This leaves empty corners, which Restframe fills.")
                                         .picture(Picture::Rotation);
                                     param_row(ui, "Rotation", tip.clone(), |ui| {
                                         ui.horizontal(|ui| {
@@ -3149,7 +3149,7 @@ impl TeffyGuiApp {
                                         });
                                     });
 
-                                    let tip = Tip::new("Resize the picture. Below 1 shrinks it, which leaves a gap all around for Teffy to fill. Above 1 zooms in.")
+                                    let tip = Tip::new("Resize the picture. Below 1 shrinks it, which leaves a gap all around for Restframe to fill. Above 1 zooms in.")
                                         .picture(Picture::Scale);
                                     param_row(ui, "Scale", tip.clone(), |ui| {
                                         ui.horizontal(|ui| {
@@ -3566,7 +3566,7 @@ mod tests {
     #[test]
     fn opening_export_and_drag_hover_keep_the_editor_visible() {
         let ctx = egui::Context::default();
-        let mut app = TeffyGuiApp::new_with_context(&ctx, None);
+        let mut app = RestframeGuiApp::new_with_context(&ctx, None);
         let size = egui::vec2(1150.0, 740.0);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
         let preview = ctx.load_texture(
@@ -3613,7 +3613,7 @@ mod tests {
     #[cfg(debug_assertions)]
     struct Hover {
         ctx: egui::Context,
-        app: TeffyGuiApp,
+        app: RestframeGuiApp,
         time: f64,
     }
 
@@ -3621,7 +3621,7 @@ mod tests {
     impl Hover {
         fn new() -> Self {
             let ctx = egui::Context::default();
-            let mut app = TeffyGuiApp::new_with_context(&ctx, None);
+            let mut app = RestframeGuiApp::new_with_context(&ctx, None);
             // Without results or progress, nothing moves while it is being hovered.
             app.render_rx = crossbeam_channel::never();
             app.progress = None;
@@ -3757,7 +3757,7 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn every_export_and_batch_control_has_a_tooltip() {
-        let folder = std::env::temp_dir().join(format!("teffy-tips-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("restframe-tips-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("one.mp4"), "").unwrap();
 
@@ -3778,7 +3778,7 @@ mod tests {
 
     /// Rest the mouse on each phase of a job and read what comes up.
     #[cfg(debug_assertions)]
-    fn check_phase_tooltips(place: &str, stages: &[Stage], start: impl Fn(&mut TeffyGuiApp, Arc<Progress>)) {
+    fn check_phase_tooltips(place: &str, stages: &[Stage], start: impl Fn(&mut RestframeGuiApp, Arc<Progress>)) {
         let mut hover = Hover::new();
         let progress = Arc::new(Progress::new(stages.iter().map(|&stage| PhasePlan::new(stage, 100, 0.01)).collect()));
         progress.set(stages[0], 40, 100);
@@ -3840,14 +3840,14 @@ mod tests {
 
     #[test]
     fn dropping_several_videos_opens_a_batch_without_the_demo_tilt() {
-        let folder = std::env::temp_dir().join(format!("teffy-drop-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("restframe-drop-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let files = ["one.mp4", "two.mov"].map(|name| folder.join(name));
         for file in &files {
             std::fs::write(file, "").unwrap();
         }
         let ctx = egui::Context::default();
-        let mut app = TeffyGuiApp::new_with_context(&ctx, None);
+        let mut app = RestframeGuiApp::new_with_context(&ctx, None);
         app.params.pano.diagnostic = Diagnostic::Tracks;
         let dropped_files = files.iter()
             .map(|path| egui::DroppedFile { path: Some(path.clone()), ..Default::default() })
@@ -3873,8 +3873,8 @@ mod tests {
     #[test]
     #[ignore = "manual release-mode timing benchmark"]
     fn benchmark_progress_phases() {
-        use teffy::engine::timing::render_plan;
-        teffy::priority::init_low_priority_rayon_pool();
+        use restframe::engine::timing::render_plan;
+        restframe::priority::init_low_priority_rayon_pool();
         let open_source = |path: Option<&std::ffi::OsStr>| {
             let Some(path) = path else {
                 return Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(960, 540, 36)));
@@ -3887,7 +3887,7 @@ mod tests {
             println!("source decode {} frames {:.3}s", video.frame_count(), started.elapsed().as_secs_f64());
             Arc::new(MediaSequence::Video(video))
         };
-        let video_path = std::env::var_os("TEFFY_BENCH_VIDEO");
+        let video_path = std::env::var_os("RESTFRAME_BENCH_VIDEO");
         for path in std::iter::once(None).chain(video_path.as_deref().map(Some)) {
             for solver in [TrackSolver::AffineLk, TrackSolver::KltRotationBa, TrackSolver::DisKeyframeBa, TrackSolver::SiftRotationBa] {
                 let source = open_source(path);
@@ -3928,7 +3928,7 @@ mod tests {
             if path.is_some() {
                 let source = open_source(path);
                 let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-                let output = std::env::temp_dir().join(format!("teffy-eta-bench-{}-{stamp}", std::process::id()));
+                let output = std::env::temp_dir().join(format!("restframe-eta-bench-{}-{stamp}", std::process::id()));
                 std::fs::create_dir(&output).unwrap();
                 for format in [ExportFormat::PngSequence, ExportFormat::Mp4H264] {
                     let name = format!("timing-{}", format.extension());

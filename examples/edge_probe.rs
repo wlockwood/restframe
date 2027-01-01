@@ -12,23 +12,23 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use teffy::image::{ImageView, RowWriter};
-use teffy::math::{luma, v2, Mat3};
-use teffy::motion::{estimate_affine, Pyramid};
-use teffy::ofx::OfxRectI;
-use teffy::panogif::{self, LiveFrame, PanoGif, PANOGIF_BUDGET_CELLS};
-use teffy::panorama::{plan, Panorama, DEFAULT_BUDGET_CELLS};
-use teffy::params::{DebugView, FallbackFill};
-use teffy::tracking::{self, AutoSelect, TrackModel};
-use teffy::photometric::{
+use restframe::image::{ImageView, RowWriter};
+use restframe::math::{luma, v2, Mat3};
+use restframe::motion::{estimate_affine, Pyramid};
+use restframe::ofx::OfxRectI;
+use restframe::panogif::{self, LiveFrame, PanoGif, PANOGIF_BUDGET_CELLS};
+use restframe::panorama::{plan, Panorama, DEFAULT_BUDGET_CELLS};
+use restframe::params::{DebugView, FallbackFill};
+use restframe::tracking::{self, AutoSelect, TrackModel};
+use restframe::photometric::{
     estimate_gain, median_exposure_reference, Correction, GainOpts, PhotoChain, PhotoLink,
     PhotoTrajectory, TransferFn,
 };
-use teffy::trajectory::{Link, Trajectory};
-use teffy::stitch::{
+use restframe::trajectory::{Link, Trajectory};
+use restframe::stitch::{
     build_hole_list, distance_transform_with_scratch, seam_distance, Accum, DtScratch, HOLE,
 };
-use teffy::warp::{
+use restframe::warp::{
     accumulate_frame, build_row_index, is_empty_pixel, mark_coverage, resolve, PanoSource,
     ResolveParams,
 };
@@ -494,7 +494,7 @@ fn run_case(
         &rp,
         &mut residual,
     );
-    teffy::infill::diffuse_into(&dst.writer(), canvas, &residual, &mut Vec::new());
+    restframe::infill::diffuse_into(&dst.writer(), canvas, &residual, &mut Vec::new());
 
     let s = score_ring(&dst, truth, &mask);
     let prof = profile(&dst, truth, &mask, &off);
@@ -1410,7 +1410,7 @@ fn tracking_variants(f: &Frame) -> Vec<(&'static str, Frame)> {
     }
     let masked_frac = known.iter().filter(|k| **k == 0).count() as f64 / n;
     let mut rgba: Vec<[f32; 4]> = l.iter().map(|v| [*v, *v, *v, 1.0]).collect();
-    teffy::infill::diffuse_fill(&mut rgba, &known, w, h);
+    restframe::infill::diffuse_fill(&mut rgba, &known, w, h);
     let deburn: Vec<f32> = rgba.iter().map(|p| p[0]).collect();
     let m = box_blur(&deburn, w, h, r);
     let sq: Vec<f32> = deburn.iter().map(|v| v * v).collect();
@@ -1763,7 +1763,7 @@ fn liftcheck(full_dir: &Path, track_dir: &Path, count: usize, scale: f64) {
 
         let w_full = estimate_affine(&pyr_of(&fa), &pyr_of(&fb), Mat3::IDENTITY).warp;
         let w_small = estimate_affine(&pyr_of(&ta), &pyr_of(&tb), Mat3::IDENTITY).warp;
-        let w_lift = teffy::tracking::track_to_full(w_small, scale);
+        let w_lift = restframe::tracking::track_to_full(w_small, scale);
 
         let rect = fa.rect();
         let mut d = 0.0f64;

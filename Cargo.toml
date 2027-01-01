@@ -1,5 +1,5 @@
 [package]
-name = "teffy"
+name = "restframe"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 [lib]
 # `cdylib` produces the flat shared object the OFX host dlopen()s.
 # `rlib` is kept so the pure-Rust core (math/warp/stitch) is unit-testable.
-name = "teffy"
+name = "restframe"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
@@ -107,13 +107,13 @@ cli = ["dep:image", "dep:crossbeam-channel", "dep:ctrlc", "dep:num_cpus"]
 gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]
 
 [[bin]]
-name = "teffy-cli"
-path = "src/bin/teffy_cli/main.rs"
+name = "restframe-cli"
+path = "src/bin/restframe_cli/main.rs"
 required-features = ["cli"]
 
 [[bin]]
-name = "teffy-gui"
-path = "src/bin/teffy_gui/main.rs"
+name = "restframe-gui"
+path = "src/bin/restframe_gui/main.rs"
 required-features = ["gui"]
 
 [[example]]

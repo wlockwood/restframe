@@ -3,8 +3,8 @@
 fn main() -> std::io::Result<()> {
     use std::io::{self, Read, Write};
     use std::sync::Arc;
-    use teffy::engine::pipeline::TrackFrame;
-    use teffy::solver::{solve_camera_path, TrackSolver};
+    use restframe::engine::pipeline::TrackFrame;
+    use restframe::solver::{solve_camera_path, TrackSolver};
 
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();

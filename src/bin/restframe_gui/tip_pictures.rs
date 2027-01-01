@@ -9,19 +9,19 @@ use std::sync::Arc;
 
 use image::imageops::{self, FilterType};
 use image::{Rgba, RgbaImage};
-use teffy::engine::pipeline::{
+use restframe::engine::pipeline::{
     render_frame, FrameBuffer, FrameSource, GuiParams, PipelineScratch,
 };
-use teffy::math::Mat3;
-use teffy::panogif::{
+use restframe::math::Mat3;
+use restframe::panogif::{
     CanvasMode, CleanPlate, Diagnostic, ForegroundMask, LiveCompositeMode, PlateFrame,
     ProjectedPlan, Projection,
 };
-use teffy::params::{FallbackFill, MotionMode};
-use teffy::photometric::TransferFn;
-use teffy::solver::CameraPath;
-use teffy::tracking::TrackModel;
-use teffy::trajectory::Link;
+use restframe::params::{FallbackFill, MotionMode};
+use restframe::photometric::TransferFn;
+use restframe::solver::CameraPath;
+use restframe::tracking::TrackModel;
+use restframe::trajectory::Link;
 
 use crate::app::ViewMode;
 
@@ -654,7 +654,7 @@ fn view(mode: ViewMode) -> Option<Vec<Panel>> {
 #[cfg(test)]
 impl Picture {
     pub fn all() -> Vec<Self> {
-        use teffy::engine::options::{CANVASES, DIAGNOSTICS, LIVE_MODES};
+        use restframe::engine::options::{CANVASES, DIAGNOSTICS, LIVE_MODES};
         let mut all = vec![
             Self::Panogif, Self::BorderFill, Self::FullCanvas, Self::Crop, Self::CropRoom,
             Self::Polish, Self::PanoramaExposure, Self::ShowLive, Self::Rotation, Self::Scale,
@@ -681,7 +681,7 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
 
-    /// Set TEFFY_THUMB_DIR to look at them.
+    /// Set RESTFRAME_THUMB_DIR to look at them.
     #[test]
     fn every_picture_draws_and_shows_what_its_option_changes() {
         let all = Picture::all();
@@ -695,7 +695,7 @@ mod tests {
             if let [a, b] = &panels[..] {
                 assert!(a.frames != b.frames, "{picture:?} shows no difference");
             }
-            if let Some(folder) = std::env::var_os("TEFFY_THUMB_DIR") {
+            if let Some(folder) = std::env::var_os("RESTFRAME_THUMB_DIR") {
                 save(std::path::Path::new(&folder), *picture, panels, size);
             }
         }

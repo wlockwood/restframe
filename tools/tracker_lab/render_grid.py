@@ -1,4 +1,4 @@
-"""Render synchronized native Panogif comparisons using Teffy and FFmpeg."""
+"""Render synchronized native Panogif comparisons using Restframe and FFmpeg."""
 import argparse
 import os
 from pathlib import Path
@@ -46,7 +46,7 @@ if __name__ == "__main__":
     parser.add_argument("clip", type=Path)
     parser.add_argument("out", type=Path, help="Dedicated folder for four renders and comparison.mp4")
     parser.add_argument("--cli", type=Path, default=ROOT / "target/release" /
-                        ("teffy-cli.exe" if os.name == "nt" else "teffy-cli"))
+                        ("restframe-cli.exe" if os.name == "nt" else "restframe-cli"))
     parser.add_argument("--canvas", default="motion-masked")
     parser.add_argument("--live", default="subject")
     parser.add_argument("--polish", action="store_true")

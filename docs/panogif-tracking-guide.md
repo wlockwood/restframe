@@ -1,6 +1,6 @@
 # Panogif Tracking, Subject Separation & Parallax Implementation Guide
 
-This guide specifies how to upgrade Teffy's **Progressive Panorama (Panogif)** engine (`src/panogif.rs`, `render_panogif_frame` in `src/engine/pipeline.rs`) to support five selectable tracking solvers side by side, clean-plate subject separation, and a roadmap for handling walking-camera parallax.
+This guide specifies how to upgrade Restframe's **Progressive Panorama (Panogif)** engine (`src/panogif.rs`, `render_panogif_frame` in `src/engine/pipeline.rs`) to support five selectable tracking solvers side by side, clean-plate subject separation, and a roadmap for handling walking-camera parallax.
 
 > **Design constraints**
 > - **Panogif is the priority.** OpenFX border fill (`src/render.rs`, `src/params.rs`) remains intact and untouched by default.
@@ -16,7 +16,7 @@ Panogif differs fundamentally from streaming stabilization: `render_panogif_fram
 1. **Pairwise / multi-frame correspondence** — finding reliable background motion despite rotation, blur, exposure swings, and moving foreground objects.
 2. **Global trajectory & projection** — solving consistent camera poses across hundreds or thousands of frames without drift, keystone blow-up, or permanent tracking breaks.
 
-### What Teffy's benchmark measured
+### What Restframe's benchmark measured
 
 The [saved pair and path results](../tools/tracker_lab/comparison.csv) cover synthetic rotations and 14 windows from `PXL_20260705_051300432.mp4`. Synthetic scores are median worst-corner errors in tracking pixels, where lower is better. Real scores measure correlation of image detail over the overlap, where higher is better. Moving fireworks can affect correlation even with correct camera motion. Medians and lower percentiles exclude rejected estimates, so compare coverage and shared windows too. The [benchmark report](../tools/tracker_lab/README.md) describes the metric, timing and reproduction steps.
 
@@ -96,7 +96,7 @@ All proposals from the design discussion are distilled into **5 selectable `Trac
 - **Role:** Fast control group for A/B visual comparison and backwards compatibility with OpenFX border fill.
 
 #### Option 2: `KltRotationBa` (Recommended Pure-Rust Default)
-Why this is the strongest pure-Rust design for Panogif: it reuses Teffy's existing `Pyramid` in `src/motion.rs`, produces **true multi-frame landmark tracks** (keeping one background corner alive across 20–100+ frames directly constrains long-range drift), rejects moving foregrounds naturally, cancels local flashes/auto-exposure per patch, and unlocks cylindrical/spherical projection for wide pans.
+Why this is the strongest pure-Rust design for Panogif: it reuses Restframe's existing `Pyramid` in `src/motion.rs`, produces **true multi-frame landmark tracks** (keeping one background corner alive across 20–100+ frames directly constrains long-range drift), rejects moving foregrounds naturally, cancels local flashes/auto-exposure per patch, and unlocks cylindrical/spherical projection for wide pans.
 
 1. **Grid-distributed corner detection:**
    - Divide the `TrackFrame` (long edge ~480–640 px) into an `8 × 6` grid.
@@ -139,7 +139,7 @@ Ports OpenCV's **Dense Inverse Search (DIS)** optical flow algorithm to pure Rus
 #### Option 4: `SiftRotationBa` (Codex's Best Feature Matcher + BA)
 Pure-Rust **DoG + RootSIFT** matcher paired with a relaxed inlier gate and 3-point `SO(3)` LO-RANSAC + Global BA.
 
-1. **Pre-processing:** Optionally run Teffy's existing `local_contrast` pass (`src/motion.rs`) on dark/high-dynamic-range footage before pyramid construction so dimly lit static background retains repeatable extrema next to bright light sources.
+1. **Pre-processing:** Optionally run Restframe's existing `local_contrast` pass (`src/motion.rs`) on dark/high-dynamic-range footage before pyramid construction so dimly lit static background retains repeatable extrema next to bright light sources.
 2. **Pure-Rust DoG + RootSIFT (~450–600 LOC):**
    - Build a Gaussian octave/scale-space pyramid (3 octaves, 3 scales/octave) with Difference-of-Gaussians (DoG) extrema detection, Taylor sub-pixel refinement, edge-ratio filtering (Hessian trace²/det), and dominant orientation assignment.
    - Extract 128-D SIFT descriptors, then apply **RootSIFT normalization** (`L1`-normalize, take element-wise `sqrt`, then optionally `L2`-normalize) — consistently improves matching accuracy over raw L2-SIFT at negligible cost.
@@ -166,14 +166,14 @@ Optional backend for footage that defeats every classical tracker (extreme night
    [features]
    ml = ["dep:ort"] # optionally add ml-directml / ml-coreml / ml-cuda EPs
    ```
-   - Core `teffy`, default `teffy-gui`, `teffy-cli`, and the OpenFX DLL **do not compile or link ONNX Runtime** unless `--features ml` is enabled.
+   - Core `restframe`, default `restframe-gui`, `restframe-cli`, and the OpenFX DLL **do not compile or link ONNX Runtime** unless `--features ml` is enabled.
 2. **Inference schedule (keeping runtime practical):**
    - Resize input frames to `480–640 px` on the longer edge (matching `TrackFrame` conventions), grayscale float32 `[1, 1, H, W]` for SuperPoint.
    - **Recommended fast mode:** Run SuperPoint + LightGlue on **keyframes** (every 5–10 frames, plus frames adjacent to low-inlier gaps) and bridge in-between frames with fast pure-Rust `KltRotationBa` patches — typically 5–10× faster than running LightGlue on every frame while preserving virtually all loop-closure and break-bridging strength.
    - **Full mode (option):** Run SuperPoint once per frame (cached in RAM/disk by frame hash) and LightGlue on consecutive + skip + revisit pairs.
 3. **Model weight management:**
    - Export/bundle standard ONNX graphs (`superpoint.onnx` ~5 MB + `lightglue_sp.onnx` ~25–45 MB, fp16/fp32).
-   - Store under platform app-data directory (`%LOCALAPPDATA%\teffy\models\` on Windows, `~/.local/share/teffy/models/` on Linux, `~/Library/Application Support/teffy/models/` on macOS), or allow `--ml-models-dir <PATH>`.
+   - Store under platform app-data directory (`%LOCALAPPDATA%\restframe\models\` on Windows, `~/.local/share/restframe/models/` on Linux, `~/Library/Application Support/restframe/models/` on macOS), or allow `--ml-models-dir <PATH>`.
    - If the feature is disabled or model files are absent, keep the UI entry visible (marked *"Requires `--features ml`"* or *"Download/set models dir"*) and fall back gracefully without panicking.
 4. **Global optimization:**
    - Feed LightGlue correspondences (weighted by match confidence score) into the exact same `SO(3) + f` RANSAC and Global BA.
@@ -366,7 +366,7 @@ When the camera actively tracks a subject, it can occupy the center of its own l
    - **Post-process:** Morphological close + moderate dilation (covers subject limbs/edges) + downsampled bilateral/box smoothing.
 2. Re-score each cell's candidate samples with weight $w = (1 - p_{\text{fg}})^2$:
    - **Hard exclusion rule:** Whenever *at least one* covering frame has $p_{\text{fg}} < 0.5$, discard all samples with $p_{\text{fg}} \ge 0.5$ before taking the weighted medoid. This cleanly erases even a slow subject seen on 80% of frames using the 20% of frames where the background peeks through (bidirectional: future frames erase Frame 0's subject, and past frames erase the final frame's subject).
-3. **Residual never-uncovered footprint:** If a cell has $p_{\text{fg}} \ge 0.5$ in *every* frame (e.g. a very short pan where the subject never leaves its starting spot), fill only that masked footprint using Teffy's existing harmonic PDE infill (`src/infill.rs`) — or blend back to the clean unmasked pixel if the user prefers zero hallucination.
+3. **Residual never-uncovered footprint:** If a cell has $p_{\text{fg}} \ge 0.5$ in *every* frame (e.g. a very short pan where the subject never leaves its starting spot), fill only that masked footprint using Restframe's existing harmonic PDE infill (`src/infill.rs`) — or blend back to the clean unmasked pixel if the user prefers zero hallucination.
 
 #### Tier 3 (Optional `--features ml`) — ONNX Subject Segmentation / Matting
 Reuses the exact same `ort` runtime from Option 5 (`src/solver/ml.rs`):
@@ -442,7 +442,7 @@ Combining monocular depth estimation (e.g. Depth Anything V2 via `ort`) with spa
 
 ## 6. Integration, Controls & Visual Eyeball Evaluation
 
-### GUI Controls (`src/bin/teffy_gui/app.rs`)
+### GUI Controls (`src/bin/restframe_gui/app.rs`)
 
 Add these controls inside the Panogif panel (near the existing `track_model`, `panogif_exposure`, and `panogif_show_live` controls around lines 2412–2423 and 2726–2741):
 
@@ -460,7 +460,7 @@ Add these controls inside the Panogif panel (near the existing `track_model`, `p
   - *Foreground matte:* grayscale or magenta overlay of `p_fg` / `α_fg`.
   - *Seam diff:* amplified `|live - canvas|` heatmap to spot 0.5–2 px alignment errors instantaneously.
 
-### CLI Flags (`src/bin/teffy_cli/main.rs`)
+### CLI Flags (`src/bin/restframe_cli/main.rs`)
 
 Keep CLI names aligned with the existing `--track-model` and `--motion-mode` conventions:
 
@@ -480,7 +480,7 @@ Once the CLI flags are wired up, render all 5 solvers identically on the same cl
 ```bash
 # 1. Render each solver on the same clip (add --features ml if testing ml-ba)
 for solver in affine-lk klt-ba dis-ba sift-ba ml-ba; do
-  target/release/teffy-cli \
+  target/release/restframe-cli \
     --video "$CLIP" \
     --mode panogif \
     --track-solver "$solver" \
