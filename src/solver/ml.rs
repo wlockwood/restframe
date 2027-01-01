@@ -924,11 +924,11 @@ fn the_strongest_points_are_kept_with_their_descriptors() {
     let scores: Vec<_> = (0..count).map(|i| if i % 6 == 0 && i < 600 { 0.1 } else { 0.5 + i as f32 * 1e-4 }).collect();
     let (kept, kept_desc) = strongest(points.clone(), &desc, Some(&scores));
     assert_eq!((kept.len(), kept_desc.len()), (2 * POINTS, 256 * POINTS));
-    for (k, point) in kept.chunks_exact(2).enumerate() {
+    for (k, point) in kept.as_chunks::<2>().0.iter().enumerate() {
         assert!(scores[point[0] as usize] > 0.1);
         assert!(kept_desc[256 * k..][..256].iter().all(|&d| d == point[0]));
     }
-    assert!(kept.chunks_exact(2).is_sorted_by(|a, b| a[0] < b[0]));
+    assert!(kept.as_chunks::<2>().0.iter().is_sorted_by(|a, b| a[0] < b[0]));
     // Scores are optional, and a short list is left alone.
     assert_eq!(strongest(points.clone(), &desc, None).0.len(), 2 * POINTS);
     assert_eq!(strongest(points[..8].to_vec(), &desc[..1024], None).0, points[..8]);
