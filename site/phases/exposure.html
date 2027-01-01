@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Match exposure · Restframe</title>
+  <meta name="description" content="How Restframe matches the brightness and color of frames so that the panorama looks even, with a before and after.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Match exposure · Restframe">
+  <meta property="og:description" content="How Restframe matches the brightness and color of frames so that the panorama looks even, with a before and after.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/exposure.html">
+  <meta property="og:url" content="__SITE_URL__/phases/exposure.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 5 of 10</p>
+    <h1>Match exposure</h1>
+    <p class="lede">Evens out brightness and color, so that the panorama has no light and dark patches.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>A phone or camera adjusts itself all the time. Point it at a dark hillside and it brightens the picture. Turn to a bright sky and it darkens it again. In a video you hardly notice. Put the frames next to each other in one panorama, and every change shows up as a patch or a band.</p>
+      <div class="shots small">
+        <figure class="shot">
+          <img src="../img/exposure-early.webp" width="640" height="360" alt="A dim picture of the houses on the left of the scene." loading="lazy">
+          <figcaption>Early in the shot, the picture is dark and slightly blue.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="../img/exposure-late.webp" width="640" height="360" alt="A bright picture of the lighthouse and the sea." loading="lazy">
+          <figcaption>Later, the camera has brightened it a lot.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <p>Once two frames are lined up, they show the same wall, road or cloud. Any difference in brightness there comes from the camera. Restframe compares many such spots, separately for red, green and blue, and takes the middle value of all the differences. Spots that are nearly black or nearly white are left out, because they have lost their true color. So are spots on the moving subject.</p>
+      <p>That gives three numbers for each frame: how much to turn its red, green and blue up or down.</p>
+      <p><strong>When you will see it in the list.</strong> Only the original method, Affine LK with a First view canvas and the other Panogif options left at their defaults, does this as a separate phase. Otherwise it happens inside <a href="panorama.html">Build panorama</a>, where each frame is matched to the panorama so far. The setting is the same.</p>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="match-exposure">
+        <h3>Match exposure across the canvas</h3>
+        <p class="where">App: Panorama › Match exposure across the canvas · Command line: on by default, <code>--no-exposure-equalize</code> turns it off</p>
+        <div class="compare" data-label="Match exposure">
+          <div class="stack">
+            <figure class="shot" data-name="Off">
+              <img src="../img/exposure-off.webp" width="1400" height="425" alt="A panorama that is dark on the left and bright on the right, with a hard vertical edge in the middle." loading="lazy">
+              <figcaption><strong>Off.</strong> The left is dark, the right is bright, and there is an edge in the middle where the camera changed suddenly.</figcaption>
+            </figure>
+            <figure class="shot" data-name="On">
+              <img src="../img/exposure-on.webp" width="1400" height="425" alt="The same panorama with even light from left to right." loading="lazy">
+              <figcaption><strong>On.</strong> Even from side to side. The brightness of the beginning of the shot is used throughout.</figcaption>
+            </figure>
+          </div>
+        </div>
+        <p>Look at the clouds on the right in the second picture. They are a flat blue-gray. In the original frames they were so bright that they had turned pure white, and detail that was never recorded cannot be brought back.</p>
+        <p><strong>Turn it off if</strong> the light in the scene really changed, as at a fireworks show or a sunset, and you want to keep that.</p>
+      </div>
+    </section>
+
+    <section id="filming" aria-labelledby="filming-title">
+      <h2 id="filming-title">Filming tips</h2>
+      <p>If your camera app can lock the exposure, lock it on the brightest part of the scene before you start. The result will be better than any correction afterwards.</p>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="optimize.html">← Optimize camera path</a>
+      <a rel="next" href="panorama.html">Build panorama →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+  <script src="../compare.js"></script>
+</body>
+</html>

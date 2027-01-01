@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Optimize camera path · Restframe</title>
+  <meta name="description" content="How bundle adjustment settles the whole camera path at once, and how Restframe measures and corrects lens distortion.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Optimize camera path · Restframe">
+  <meta property="og:description" content="How bundle adjustment settles the whole camera path at once, and how Restframe measures and corrects lens distortion.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/optimize.html">
+  <meta property="og:url" content="__SITE_URL__/phases/optimize.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 4 of 10</p>
+    <h1>Optimize camera path</h1>
+    <p class="lede">Adjusts all the camera positions together until the whole shot fits as well as it can.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>By now Restframe has many separate measurements: frame 12 sits this far from frame 11, frame 90 lines up with frame 30, and so on. They never agree perfectly. This phase finds the one camera path that fits all of them best.</p>
+      <p>Think of the frames as joined by small springs, one for every match. Each spring pulls a little. Let go, and the whole net settles where the pull is lowest. The technical name is <em>bundle adjustment</em>, which is what <strong>BA</strong> means in the names of the solvers.</p>
+      <svg class="diagram" viewBox="0 0 740 210" role="img" aria-labelledby="path-title"><title id="path-title">A dashed path that starts and ends at different heights, and a solid path whose ends meet.</title>
+        <path d="M60 110C180 40 300 30 400 62S600 150 640 120S560 60 440 84S220 170 92 176" fill="none" stroke="currentColor" stroke-width="3" stroke-dasharray="9 8" opacity="0.6"/>
+        <path d="M60 110C180 50 300 42 400 68S590 140 626 110S560 70 440 86S200 126 60 110" fill="none" stroke="var(--accent)" stroke-width="4"/>
+        <circle cx="60" cy="110" r="8" fill="var(--accent)"/><circle cx="92" cy="176" r="7" fill="none" stroke="currentColor" stroke-width="3"/>
+        <text x="112" y="196" class="soft">Dashed: the first guess misses its own start</text>
+        <text x="60" y="26">Solid: after adjusting, the camera really comes back</text>
+      </svg>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <ol>
+        <li><strong>Make a first guess</strong> by following the most reliable matches from frame to frame.</li>
+        <li><strong>Assume the camera turned on the spot.</strong> Then every position is just a direction, and a single number describes how far the lens was zoomed in. Restframe works that number out as well.</li>
+        <li><strong>Adjust everything at once,</strong> up to 16 times, as long as the fit keeps improving. A match that is far off counts for less, so one mistake cannot bend the path.</li>
+      </ol>
+      <p>If turning on the spot does not explain the shot, for example because you zoomed or walked, Restframe switches to a looser method that fits a flat picture to each frame. That handles more kinds of movement, but it can stretch a wide scene.</p>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="solver">
+        <h3>Solver</h3>
+        <p class="where">App: Camera tracking › Solver · Command line: <code>--track-solver</code></p>
+        <p>Every solver whose name ends in <strong>BA</strong> runs this phase. Affine LK skips it. See <a href="track.html#solver">Track camera</a> for how they differ.</p>
+      </div>
+
+      <div class="setting" id="lens">
+        <h3>Correct lens distortion</h3>
+        <p class="where">App: Camera tracking › Correct lens distortion · Command line: on by default, <code>--no-lens-correction</code> turns it off · Needs a solver ending in BA</p>
+        <p>Wide lenses bulge the picture: straight lines near the edges come out curved. When the camera turns, the same house is bent differently in each frame, and the frames do not quite fit together.</p>
+        <div class="compare" data-label="The same moment through two lenses">
+          <div class="stack">
+            <figure class="shot" data-name="Bulging lens">
+              <img src="../img/lens-bent.webp" width="960" height="540" alt="A cyclist in front of a lighthouse. The houses at the sides lean and sit closer to the middle." loading="lazy">
+              <figcaption><strong>Bulging lens.</strong> This lens squeezes the corners toward the middle. Switch between the two and watch the houses at the sides.</figcaption>
+            </figure>
+            <figure class="shot" data-name="Perfect lens">
+              <img src="../img/lens-straight.webp" width="960" height="540" alt="The same moment, with the houses at the sides further out." loading="lazy">
+              <figcaption><strong>Perfect lens.</strong> What a lens without distortion would have recorded.</figcaption>
+            </figure>
+          </div>
+        </div>
+        <p>Restframe does not need to know your lens. It measures the distortion from the way things move through the picture. Here it found that the corners had to move outward by 11.0%, and the test shot was made with 11.0%.</p>
+        <div class="shots">
+          <figure class="shot" data-name="Off">
+            <img src="../img/lens-off.webp" width="1400" height="525" alt="A panorama that fans out to the right, with a tilted horizon and large black areas." loading="lazy">
+            <figcaption><strong>Off.</strong> The bent frames no longer looked like a turning camera. Restframe fell back to the looser method, which stretches the right side.</figcaption>
+          </figure>
+          <figure class="shot" data-name="On">
+            <img src="../img/lens-on.webp" width="1400" height="418" alt="A level, even panorama." loading="lazy">
+            <figcaption><strong>On.</strong> The frames are straightened first, and the whole scene fits. The corrected frames have slightly curved edges.</figcaption>
+          </figure>
+        </div>
+        <p>A wrong correction would be worse than none, so Restframe is strict. It divides the shot into six parts, and uses the correction only if what it learned from some parts also improves the others. Small pans, zooms, walking shots and stabilized video are usually left alone. You can switch this on and off without tracking again.</p>
+        <p><strong>Turn it off if</strong> the edges of your panorama look stretched.</p>
+      </div>
+    </section>
+
+    <section id="trouble" aria-labelledby="trouble-title">
+      <h2 id="trouble-title">If something goes wrong</h2>
+      <ul>
+        <li><strong>The panorama fans out like a megaphone.</strong> The looser method was probably used. Check that lens correction is on, or try another solver.</li>
+        <li><strong>Some frames show only the background.</strong> Restframe could not place them reliably, so it left the live picture out instead of showing it in the wrong spot. The app tells you how many.</li>
+      </ul>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="revisits.html">← Match revisits</a>
+      <a rel="next" href="exposure.html">Match exposure →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+  <script src="../compare.js"></script>
+</body>
+</html>

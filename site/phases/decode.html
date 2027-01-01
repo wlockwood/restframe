@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Decode source video · Restframe</title>
+  <meta name="description" content="How Restframe unpacks a video before working on it, and what the frame rate option changes.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Decode source video · Restframe">
+  <meta property="og:description" content="How Restframe unpacks a video before working on it, and what the frame rate option changes.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/decode.html">
+  <meta property="og:url" content="__SITE_URL__/phases/decode.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 1 of 10</p>
+    <h1>Decode source video</h1>
+    <p class="lede">Unpacks the video into separate pictures, so that any moment of the shot can be opened right away.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>A video file is compressed. Most of its frames are stored only as changes from the frames around them, so you cannot jump to one without working through its neighbors. The later phases jump around the shot a lot. Restframe therefore starts by writing every frame out as a picture of its own.</p>
+      <p>If you start from a folder of photos, there is nothing to unpack and this phase is skipped.</p>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <p>FFmpeg, a free video tool, does the unpacking. It saves two copies of each frame in your temporary folder:</p>
+      <div class="shots">
+        <figure class="shot" data-name="Full size, in color">
+          <img src="../img/decode-full.webp" width="960" height="540" alt="A cyclist on a road in front of a lighthouse, in full color." loading="lazy">
+          <figcaption><strong>Full size, in color.</strong> For the finished picture.</figcaption>
+        </figure>
+        <figure class="shot" data-name="Small and gray">
+          <img src="../img/decode-gray.webp" width="480" height="270" alt="The same picture, smaller and in shades of gray." loading="lazy">
+          <figcaption><strong>Small and gray.</strong> About 480 pixels wide. This is all the tracker needs, and far quicker to work with.</figcaption>
+        </figure>
+      </div>
+      <p>A steady frame rate is easier to work with, so frames are repeated where a phone slowed down its recording. The sound is saved separately and added back at the end. The unpacked files are deleted when you close the clip.</p>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="frame-rate">
+        <h3>Frame rate</h3>
+        <p class="where">Command line: <code>--fps</code> · Default: the rate of the video</p>
+        <p>A lower rate keeps fewer frames from each second. The video still lasts as long and plays at the same speed, but motion is less smooth. Everything after this phase is faster, because there is less to process.</p>
+        <figure class="shot">
+          <img src="../img/decode-rate.webp" width="1344" height="398" alt="Three rows of small pictures of a cyclist. The first row has twelve pictures, the second six and the third three, spread over the same half second." loading="lazy">
+          <figcaption>Half a second of the same shot. Top: 24 frames per second. Middle: 12. Bottom: 6.</figcaption>
+        </figure>
+        <p>Fewer frames also means a bigger jump from each one to the next, which makes the camera harder to follow. Keep the original rate unless the shot is long and slow.</p>
+        <p>For a folder of photos, this option sets how fast they play. The default is 24 per second.</p>
+      </div>
+
+      <div class="setting" id="temporary-folder">
+        <h3>Temporary folder</h3>
+        <p class="where">Environment variable: <code>TMP</code> on Windows, <code>TMPDIR</code> on macOS and Linux</p>
+        <p>Unpacked video is much larger than the file it came from. A long or 4K clip can need tens of gigabytes. Point this at another drive if yours is short of space.</p>
+      </div>
+    </section>
+
+    <section id="trouble" aria-labelledby="trouble-title">
+      <h2 id="trouble-title">If something goes wrong</h2>
+      <ul>
+        <li><strong>The video will not open.</strong> Check that <a href="../start.html#requirements">FFmpeg is installed</a> and can be started from a terminal.</li>
+        <li><strong>The start and end frame do not shorten this phase.</strong> They choose what to export. The whole shot is still unpacked and tracked, because every frame helps to build the panorama. To leave part of a shot out completely, cut the video first.</li>
+      </ul>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a href="../how-it-works.html">← All phases</a>
+      <a rel="next" href="track.html">Track camera →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+</body>
+</html>

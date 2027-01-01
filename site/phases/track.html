@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Track camera · Restframe</title>
+  <meta name="description" content="How Restframe follows the camera through a shot, and how the five solvers and the track models differ, with pictures.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Track camera · Restframe">
+  <meta property="og:description" content="How Restframe follows the camera through a shot, and how the five solvers and the track models differ, with pictures.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/track.html">
+  <meta property="og:url" content="__SITE_URL__/phases/track.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 2 of 10</p>
+    <h1>Track camera</h1>
+    <p class="lede">Follows details in the scenery from frame to frame to work out how the camera moved.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>When you turn a camera to the right, everything in the picture slides to the left. Restframe reads the movement of the picture and works backwards to the movement of the camera. It needs no sensor data and no information from your phone.</p>
+      <p>It first loads the small gray copies of the frames. The app lists that step as <em>Read tracking frames</em>.</p>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <ol>
+        <li><strong>Pick details that are easy to recognize,</strong> such as the corner of a window. A patch of plain sky is no use, because every part of it looks the same.</li>
+        <li><strong>Find each one again in the next frame.</strong></li>
+        <li><strong>Take a vote.</strong> Most details belong to the scenery, so they all move in a way that one camera movement explains. Restframe tries many possible movements and keeps the one that most details agree with.</li>
+        <li><strong>Ignore the rest.</strong> Details that disagree are usually on something that moves by itself. They do not affect the camera path, but they are a useful hint about <a href="panorama.html#canvas">where the subject is</a>.</li>
+      </ol>
+      <figure class="shot narrow">
+        <img src="../img/track-klt.webp" width="925" height="566" alt="A cyclist in front of a lighthouse. Small green dots cover the scenery. Red dots sit on the cyclist." loading="lazy">
+        <figcaption>Green dots agree with the camera movement. Red dots, mostly on the cyclist, do not. This is the <strong>Tracks</strong> overlay, which you can turn on in the app or with <code>--diagnostic tracks</code>.</figcaption>
+      </figure>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="solver">
+        <h3>Solver</h3>
+        <p class="where">App: Camera tracking › Solver · Command line: <code>--track-solver</code> · Default: the AI models if they are installed, otherwise KLT</p>
+        <p>The solver decides which details are followed and how they are found again. If the background wobbles or shows things twice, try another one.</p>
+        <div class="compare" data-label="Solver">
+          <div class="stack">
+            <figure class="shot" data-name="KLT">
+              <img src="../img/track-klt.webp" width="925" height="566" alt="Green dots spread evenly over the scenery." loading="lazy">
+              <figcaption><strong>KLT.</strong> Follows up to 288 corners and other small details, spread evenly over the picture. Each is followed forward and then back again, and dropped if it does not return to where it started. Fast, and a good all-round choice. <code>klt-ba</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="DIS">
+              <img src="../img/track-dis.webp" width="925" height="566" alt="A dense, regular grid of green dots." loading="lazy">
+              <figcaption><strong>DIS.</strong> Follows a dense grid of small patches instead of picking corners. Try it when the scene has few clear details, such as haze or gentle hills. Slower. <code>dis-ba</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="RootSIFT">
+              <img src="../img/track-sift.webp" width="925" height="566" alt="Green dots on a few distinctive places such as roofs, windows and mountain edges." loading="lazy">
+              <figcaption><strong>RootSIFT.</strong> Describes distinctive details so well that they can be recognized after a big jump. Try it on fast camera moves. Slower. <code>sift-ba</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="SuperPoint + LightGlue (AI)">
+              <img src="../img/track-ml.webp" width="925" height="566" alt="Green dots spread over the scenery, much like the KLT picture." loading="lazy">
+              <figcaption><strong>SuperPoint + LightGlue (AI).</strong> Two AI models recognize the same details in frames that are further apart, while KLT follows the frames between. Needs <a href="../start.html#ml">extra downloads</a>, and is quicker with an NVIDIA graphics card. <code>ml-ba</code></figcaption>
+            </figure>
+          </div>
+        </div>
+        <p>There is a fifth, older solver called <strong>Affine LK</strong>. It compares whole pictures instead of separate details, only compares neighboring frames, and treats the scene as flat. That is enough for gentle movement. Here is a shot where the camera swings quickly from left to right:</p>
+        <div class="shots">
+          <figure class="shot" data-name="Affine LK">
+            <img src="../img/track-whip-affine-lk.webp" width="1400" height="472" alt="A broken panorama. The scenery on the right is slanted and the lighthouse is missing." loading="lazy">
+            <figcaption><strong>Affine LK.</strong> It lost the camera during the swing, so the two halves do not fit and the lighthouse is gone. <code>affine-lk</code></figcaption>
+          </figure>
+          <figure class="shot" data-name="KLT">
+            <img src="../img/track-whip-klt-ba.webp" width="1400" height="447" alt="A complete, level panorama with the lighthouse in the middle." loading="lazy">
+            <figcaption><strong>KLT.</strong> The same shot, followed without trouble. On this one, DIS and RootSIFT also managed.</figcaption>
+          </figure>
+        </div>
+      </div>
+
+      <div class="setting" id="track-model">
+        <h3>Track model</h3>
+        <p class="where">App: Camera tracking › Track model · Command line: <code>--track-model</code> · Only with the Affine LK solver · Default: Auto</p>
+        <p>Affine LK compares brightness, so light that changes during the shot can fool it. The track model sets how it copes. This test shot has flashes that light up one side of the scene at a time:</p>
+        <div class="shots small">
+          <figure class="shot">
+            <img src="../img/track-flicker-30.webp" width="480" height="270" alt="The scene at dusk, with one side lit." loading="lazy">
+            <figcaption>Frame 30</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="../img/track-flicker-31.webp" width="480" height="270" alt="The next frame, with different light." loading="lazy">
+            <figcaption>Frame 31</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="../img/track-flicker-37.webp" width="480" height="270" alt="The scene with light on the other side." loading="lazy">
+            <figcaption>Frame 37</figcaption>
+          </figure>
+        </div><div class="shots">
+          <figure class="shot" data-name="Raw luma">
+            <img src="../img/track-light-raw.webp" width="1000" height="439" alt="A badly jumbled panorama." loading="lazy">
+            <figcaption><strong>Raw luma.</strong> Compares brightness as it is. Quickest, and fine in steady light. <code>raw</code></figcaption>
+          </figure>
+          <figure class="shot" data-name="Gain + bias">
+            <img src="../img/track-light-gain-bias.webp" width="1000" height="113" alt="A panorama stretched into a thin, slanted strip." loading="lazy">
+            <figcaption><strong>Gain + bias.</strong> Allows for the whole picture getting brighter or darker, but not for light on only one side. <code>gain-bias</code></figcaption>
+          </figure>
+          <figure class="shot" data-name="Local contrast">
+            <img src="../img/track-light-local-contrast.webp" width="1000" height="406" alt="A recognizable panorama, slightly blurred near the lighthouse." loading="lazy">
+            <figcaption><strong>Local contrast.</strong> Looks at local detail instead of brightness. Best for uneven light, weaker on plain areas. <code>local-contrast</code></figcaption>
+          </figure>
+          <figure class="shot" data-name="Auto">
+            <img src="../img/track-light-auto.webp" width="1000" height="406" alt="The same recognizable panorama." loading="lazy">
+            <figcaption><strong>Auto.</strong> Tries the others on 16 pairs of frames and keeps the best one. Here it chose Local contrast. <code>auto</code></figcaption>
+          </figure>
+        </div>
+        <p>A fourth choice, <strong>Static prior</strong>, is not finished. For now it does the same as Raw luma. The other solvers cope with changing light in their own way and do not use this setting.</p>
+      </div>
+
+      <div class="setting" id="motion">
+        <h3>Motion</h3>
+        <p class="where">App: Camera tracking › Motion · Command line: <code>--motion-mode</code> · Only with the Affine LK solver · Default: Hybrid</p>
+        <p><strong>Hybrid</strong> follows the camera. <strong>Analytic</strong> skips tracking and assumes that the camera never moved, which only suits a tripod. <strong>Estimated</strong> differs from Hybrid only in Border Fill mode.</p>
+      </div>
+    </section>
+
+    <section id="filming" aria-labelledby="filming-title">
+      <h2 id="filming-title">Filming tips</h2>
+      <ul>
+        <li>Turn the camera on the spot instead of walking with it.</li>
+        <li>Turn slowly enough that each frame overlaps most of the one before, and that the scenery is not blurred.</li>
+        <li>Keep some still, detailed scenery in view. If the subject fills the picture, there is little left to follow.</li>
+        <li>Use one continuous shot. Split a video at its cuts first.</li>
+      </ul>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="decode.html">← Decode source video</a>
+      <a rel="next" href="revisits.html">Match revisits →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+  <script src="../compare.js"></script>
+</body>
+</html>

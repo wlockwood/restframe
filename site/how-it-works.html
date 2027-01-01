@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How it works · Restframe</title>
+  <meta name="description" content="What Restframe does to turn a moving shot into a living panorama, explained in ten steps without jargon, with pictures.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="How it works · Restframe">
+  <meta property="og:description" content="What Restframe does to turn a moving shot into a living panorama, explained in ten steps without jargon, with pictures.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/how-it-works.html">
+  <meta property="og:url" content="__SITE_URL__/how-it-works.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="./">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="./">Overview</a></li>
+          <li><a href="how-it-works.html" aria-current="page">How it works</a></li>
+          <li><a href="start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <section class="first" aria-labelledby="title">
+      <h1 id="title">How Restframe makes a panogif</h1>
+      <p class="lede">You film one continuous shot. Restframe works out where the camera was pointing, pieces the scenery together into one still panorama, and plays the video on top of it.</p>
+      <figure class="shot">
+        <video src="img/panogif.mp4" poster="img/panogif-poster.webp" width="1400" height="424" controls loop muted playsinline preload="none" aria-label="A landscape appears from left to right as the camera turns to follow a cyclist. The scenery stays still."></video>
+        <figcaption>Made by Restframe from a test shot. The thin outline is where the camera was pointing. The scenery it has passed stays in place.</figcaption>
+      </figure>
+    </section>
+
+    <section id="idea" aria-labelledby="idea-title">
+      <h2 id="idea-title">The idea</h2>
+      <p>Imagine printing every frame of a video and laying the prints on a big table. Wherever two of them show the same house, you place one exactly over the other. Before long the whole street lies in front of you, although the camera never saw it all at once.</p>
+      <p>That is what Restframe does with every frame of your shot. It has to solve three problems on the way: where each print goes, what to do about the things that moved, and how to turn the table back into a video.</p>
+    </section>
+
+    <section id="phases" aria-labelledby="phases-title">
+      <h2 id="phases-title">The ten phases</h2>
+      <p>These are the names you see beside the progress bar in the app. Each has a page with more detail, its settings, and pictures of what they change.</p>
+      <ol class="journey">
+        <li id="decode">
+          <a href="phases/decode.html" tabindex="-1" aria-hidden="true"><img src="img/decode-full.webp" width="960" height="540" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">01</p>
+            <h3><a href="phases/decode.html">Decode source video</a></h3>
+            <p><strong>Turns the video file into separate pictures.</strong> FFmpeg, a free video tool, writes out every frame twice: once in full, and once as a small gray copy for the tracker.</p>
+            <p class="note">Runs: always, for videos.</p>
+          </div>
+        </li>
+        <li id="track">
+          <a href="phases/track.html" tabindex="-1" aria-hidden="true"><img src="img/track-klt.webp" width="925" height="566" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">02</p>
+            <h3><a href="phases/track.html">Track camera</a></h3>
+            <p><strong>Works out how the camera moved.</strong> Restframe follows hundreds of small details, such as window corners, from one frame to the next. Most of them belong to the scenery and move together. That shared movement is the camera. Details that go their own way are ignored.</p>
+            <p class="note">Runs: always.</p>
+          </div>
+        </li>
+        <li id="revisits">
+          <a href="phases/revisits.html" tabindex="-1" aria-hidden="true"><img src="img/revisit-together.webp" width="960" height="540" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">03</p>
+            <h3><a href="phases/revisits.html">Match revisits</a></h3>
+            <p><strong>Keeps small errors from adding up.</strong> Going frame by frame, tiny mistakes pile up, like walking with your eyes closed. So Restframe also lines up frames that are further apart, and looks for moments when the camera came back to the same place.</p>
+            <p class="note">Runs: always, except with the Affine LK solver.</p>
+          </div>
+        </li>
+        <li id="optimize">
+          <a href="phases/optimize.html" tabindex="-1" aria-hidden="true"><img src="img/lens-on.webp" width="1400" height="418" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">04</p>
+            <h3><a href="phases/optimize.html">Optimize camera path</a></h3>
+            <p><strong>Settles all the camera positions at once.</strong> No set of measurements agrees perfectly. This phase adjusts every position together until the whole shot fits as well as it can. If the lens bulges the picture, that is measured and corrected here too.</p>
+            <p class="note">Runs: always, except with the Affine LK solver.</p>
+          </div>
+        </li>
+        <li id="exposure">
+          <a href="phases/exposure.html" tabindex="-1" aria-hidden="true"><img src="img/exposure-off.webp" width="1400" height="425" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">05</p>
+            <h3><a href="phases/exposure.html">Match exposure</a></h3>
+            <p><strong>Evens out the light.</strong> Cameras brighten and darken the picture by themselves, which would leave patches in the panorama. Restframe compares the same spot in different frames and undoes the difference.</p>
+            <p class="note">Runs: as part of Build panorama. Separate only with the Affine LK solver.</p>
+          </div>
+        </li>
+        <li id="panorama">
+          <a href="phases/panorama.html" tabindex="-1" aria-hidden="true"><img src="img/build-45.webp" width="1400" height="424" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">06</p>
+            <h3><a href="phases/panorama.html">Build panorama</a></h3>
+            <p><strong>Puts the scenery together, without the things that moved.</strong> Every frame is laid in its place on one large canvas. Most spots were seen many times, so Restframe can choose the color that is usually there. Something that only passed by disappears.</p>
+            <p class="note">Runs: always.</p>
+          </div>
+        </li>
+        <li id="subject">
+          <a href="phases/subject.html" tabindex="-1" aria-hidden="true"><img src="img/crop-by-hand.webp" width="1400" height="424" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">07</p>
+            <h3><a href="phases/subject.html">Find subject</a></h3>
+            <p><strong>Finds the part worth keeping.</strong> On a panorama that stands still, anything that changes is the subject. Restframe draws a box around everywhere it goes and cuts off the rest.</p>
+            <p class="note">Runs: only with Crop to the subject.</p>
+          </div>
+        </li>
+        <li id="loop">
+          <a href="phases/loop.html" tabindex="-1" aria-hidden="true"><img src="img/loop-poster.webp" width="960" height="443" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">08</p>
+            <h3><a href="phases/loop.html">Find loop</a></h3>
+            <p><strong>Finds the smoothest place to start over.</strong> Restframe compares every possible start with every possible end, and keeps the part where the jump back is hardest to see.</p>
+            <p class="note">Runs: only with Trim for loop.</p>
+          </div>
+        </li>
+        <li id="render">
+          <a href="phases/render.html" tabindex="-1" aria-hidden="true"><img src="img/live-box.webp" width="1400" height="424" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">09</p>
+            <h3><a href="phases/render.html">Render and write frames</a></h3>
+            <p><strong>Draws the finished pictures.</strong> For each moment of the shot, Restframe draws the panorama and then the current video frame on top, or only the subject cut out of it.</p>
+            <p class="note">Runs: always.</p>
+          </div>
+        </li>
+        <li id="finalize">
+          <a href="phases/finalize.html" tabindex="-1" aria-hidden="true"><img src="img/format-mp4.webp" width="960" height="600" alt="" loading="lazy"></a>
+          <div>
+            <p class="step">10</p>
+            <h3><a href="phases/finalize.html">Finalize export</a></h3>
+            <p><strong>Completes the file.</strong> The video encoder catches up, the sound is added and the file is closed. A GIF takes longest, because its 256 colors are chosen from the whole clip.</p>
+            <p class="note">Runs: for GIF and video files.</p>
+          </div>
+        </li>
+      </ol>
+    </section>
+
+    <section id="start-here" aria-labelledby="start-title">
+      <h2 id="start-title">Which settings matter most</h2>
+      <p>The defaults suit most shots. If the result is not right, start here:</p>
+      <dl class="sheet">
+        <div><dt>The background wobbles or breaks</dt><dd>Try another <a href="phases/track.html#solver">solver</a>.</dd></div>
+        <div><dt>Ghosts in the background</dt><dd>Try another <a href="phases/panorama.html#canvas">canvas</a>.</dd></div>
+        <div><dt>One side is stretched</dt><dd>Change the <a href="phases/panorama.html#projection">projection</a> to Cylindrical.</dd></div>
+        <div><dt>Light and dark patches</dt><dd>Check that <a href="phases/exposure.html">Match exposure</a> is on.</dd></div>
+        <div><dt>A visible frame around the subject</dt><dd>Change the <a href="phases/render.html#live-frame">live frame</a> to a feathered box or a cutout.</dd></div>
+        <div><dt>A jump when it repeats</dt><dd>Turn on <a href="phases/loop.html">Trim for loop</a>.</dd></div>
+      </dl>
+    </section>
+
+    <section id="pictures" aria-labelledby="pictures-title">
+      <h2 id="pictures-title">About the pictures</h2>
+      <p>The scene on these pages is drawn, and it was filmed with a simulated camera. That way each test shot could have exactly one problem, such as a bulging lens or flickering light. Unless a caption says otherwise, the results are what Restframe really made from those shots, including where it did not do well. Real footage is messier, so try the settings on your own.</p>
+      <div class="actions">
+        <a class="button" href="start.html">Getting started</a>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="./">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>

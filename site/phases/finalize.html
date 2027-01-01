@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Finalize export · Restframe</title>
+  <meta name="description" content="What happens at the end of an export, and how GIF, MP4, ProRes and image sequences compare in looks and size.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Finalize export · Restframe">
+  <meta property="og:description" content="What happens at the end of an export, and how GIF, MP4, ProRes and image sequences compare in looks and size.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/finalize.html">
+  <meta property="og:url" content="__SITE_URL__/phases/finalize.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 10 of 10</p>
+    <h1>Finalize export</h1>
+    <p class="lede">Waits for the video encoder to finish the last frames and close the file.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>While Restframe draws frames, FFmpeg packs them into the file. It is usually a little behind, so there is some work left when the last frame has been drawn. The sound is added here too, and the file gets its final name once it is complete. If you cancel, the unfinished video is deleted.</p>
+      <p>Image sequences skip this phase, because each picture is already a finished file.</p>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <p>A video file mostly stores what changed since the last frame. That suits a panogif very well, because most of the picture stands still.</p>
+      <p><strong>A GIF is different, and slow.</strong> It can hold only 256 colors at a time. To choose them well, FFmpeg first has to look at the whole clip, so hardly any of the work can start before the last frame is drawn. In <a href="#formats">our measurements</a>, this phase took more than half of the time of a GIF export, and about 1% for MP4.</p>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="formats">
+        <h3>Format</h3>
+        <p class="where">App: Export › Format · Command line: <code>--format</code>, or the ending of <code>--output-file</code></p>
+        <div class="compare" data-label="Format">
+          <div class="stack">
+            <figure class="shot narrow" data-name="GIF">
+              <img src="../img/format-gif.webp" width="960" height="600" alt="An enlarged lighthouse. The sky has a fine pattern of dots and the red is more orange." loading="lazy">
+              <figcaption><strong>GIF.</strong> Up close, you can see the dots that stand in for missing colors. The red band is a little more orange than it should be.</figcaption>
+            </figure>
+            <figure class="shot narrow" data-name="MP4">
+              <img src="../img/format-mp4.webp" width="960" height="600" alt="The same picture with smooth colors." loading="lazy">
+              <figcaption><strong>MP4.</strong> Smooth colors, and less than a fifth of the size. H.265 and ProRes look the same here.</figcaption>
+            </figure>
+          </div>
+        </div>
+        <p>This is the same five-second panogif in each format, 1867 × 566 pixels:</p>
+        <div class="scroll"><table>
+          <thead><tr><th scope="col">Format</th><th scope="col">Size</th><th scope="col">Good for</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">GIF<br><code>gif</code></th><td>4.5 MB</td><td>Chats and web pages. Repeats by itself. No sound.</td></tr>
+            <tr><th scope="row">MP4, H.264<br><code>mp4</code></th><td>0.8 MB</td><td>Nearly everything. Plays on almost any device.</td></tr>
+            <tr><th scope="row">MP4, H.265<br><code>mp4-h265</code></th><td>0.6 MB</td><td>Smaller files. Some older devices and browsers cannot play it.</td></tr>
+            <tr><th scope="row">MOV, ProRes 422 HQ<br><code>mov-prores</code></th><td>50.1 MB</td><td>Editing in programs such as DaVinci Resolve or Final Cut.</td></tr>
+            <tr><th scope="row">PNG, TIFF or JPEG<br><code>png</code>, <code>tiff</code>, <code>jpeg</code></th><td>One file per frame</td><td>Editing frame by frame. PNG and TIFF lose no quality.</td></tr>
+          </tbody>
+        </table></div>
+        <p class="note">Real footage has more detail and noise than this drawn scene, so expect larger files. The time shares come from six real videos and are listed in <code>docs/progress-timing.md</code> in the source folder.</p>
+      </div>
+
+      <div class="setting" id="audio">
+        <h3>Retain audio track</h3>
+        <p class="where">App: Export › Retain Audio Track</p>
+        <p>Keeps the sound of the original video, cut to the same part. It works for MP4 and MOV. With an image sequence, the sound is saved as a separate WAV file.</p>
+      </div>
+    </section>
+
+    <section id="trouble" aria-labelledby="trouble-title">
+      <h2 id="trouble-title">If something goes wrong</h2>
+      <ul>
+        <li><strong>It seems to be stuck on a large GIF.</strong> That is usually the color step. Crop the picture, export fewer frames or choose MP4.</li>
+        <li><strong>The GIF is too large to send.</strong> A smaller <a href="subject.html">crop</a>, a shorter <a href="loop.html">loop</a> and the <a href="render.html#live-frame">subject cutout</a> all help, because they leave less that changes.</li>
+      </ul>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="render.html">← Render and write frames</a>
+      <a href="../how-it-works.html">All phases →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+  <script src="../compare.js"></script>
+</body>
+</html>

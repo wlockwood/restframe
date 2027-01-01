@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Page not found · Restframe</title>
+  <meta name="description" content="This page does not exist on the Restframe site.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230B0D14'/%3E%3Crect x='6' y='9' width='20' height='14' fill='none' stroke='%23FFFFFF' stroke-width='2.2'/%3E%3Cg transform='rotate(-9 16 16)'%3E%3Crect x='6' y='9' width='20' height='14' fill='none' stroke='%236366F1' stroke-width='2.2'/%3E%3C/g%3E%3C/svg%3E">
+  <style>
+    :root { color-scheme: light dark; --bg: #f5f6fb; --ink: #141722; --accent: #4f46e5; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #0b0d14; --ink: #e8eaf2; --accent: #818cf8; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-content: center; padding: 1.5rem; background: var(--bg); color: var(--ink); font: 1.0625rem/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    main { max-width: 32rem; border: 2px dashed var(--accent); padding: 1.5rem; }
+    h1 { margin: 0 0 0.5rem; font-size: 1.8rem; line-height: 1.2; }
+    p { margin: 0.5rem 0 0; }
+    a { color: var(--accent); }
+    a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Page not found</h1>
+    <p>This part of the panorama was never revealed. Check the address, or go back to the start.</p>
+    <p id="home" hidden><a>Restframe overview</a></p>
+  </main>
+  <script>
+    // This page can be served at any depth, and the site may live at the domain
+    // root or under /<repository>/. Find which of the two holds the site.
+    (function () {
+      var first = location.pathname.split("/")[1];
+      var bases = first ? ["/" + first + "/", "/"] : ["/"];
+      (function attempt(i) {
+        if (i >= bases.length) return;
+        fetch(bases[i] + "favicon.svg", { method: "HEAD" }).then(function (r) {
+          if (!r.ok) return attempt(i + 1);
+          var home = document.getElementById("home");
+          home.querySelector("a").href = bases[i];
+          home.hidden = false;
+        }).catch(function () {});
+      })(0);
+    })();
+  </script>
+</body>
+</html>

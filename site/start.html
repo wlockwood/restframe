@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Getting started with Restframe</title>
+  <meta name="description" content="Build Restframe from source, run the app or command line, add the optional AI models and GPU support, and install the DaVinci Resolve OpenFX plugin.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Getting started with Restframe">
+  <meta property="og:description" content="Build Restframe from source, run the app or command line, add optional AI models, and install the DaVinci Resolve plugin.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/start.html">
+  <meta property="og:url" content="__SITE_URL__/start.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="./">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="./">Overview</a></li>
+          <li><a href="how-it-works.html">How it works</a></li>
+          <li><a href="start.html" aria-current="page">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <h1>Getting started</h1>
+    <p class="lede">There are no ready-made downloads. You compile Restframe yourself, which takes a few commands in a terminal.</p>
+    <nav class="toc" aria-label="On this page">
+      <ul>
+        <li><a href="#requirements">What you need</a></li>
+        <li><a href="#app">Build and run the app</a></li>
+        <li><a href="#cli">Command line</a></li>
+        <li><a href="#ml">AI models and GPU (optional)</a></li>
+        <li><a href="#openfx">DaVinci Resolve plugin</a></li>
+        <li><a href="#lightroom">Lightroom Classic plugin</a></li>
+      </ul>
+    </nav>
+
+    <section id="requirements" aria-labelledby="req-title">
+      <h2 id="req-title">What you need</h2>
+      <dl class="sheet">
+        <div><dt>Rust 1.88 or newer</dt><dd>The free Rust toolchain, usually installed with <a href="https://rustup.rs/">rustup</a>. On Windows it also needs Microsoft's C++ build tools, which the installer asks about. On Debian or Ubuntu, first run <code>sudo apt install build-essential pkg-config libasound2-dev</code>. The app needs the last one for sound.</dd></div>
+        <div><dt>FFmpeg</dt><dd>A free video tool, needed to open and export video files. Install it from <a href="https://ffmpeg.org/download.html">ffmpeg.org</a> so that <code>ffmpeg</code> and <code>ffprobe</code> are on your PATH. Without it, Restframe can still work with folders of numbered pictures.</dd></div>
+        <div><dt>The source code</dt><dd>Clone or copy the Restframe repository to your computer. <span data-repo hidden>It is <a>on GitHub</a>, so with Git installed you can run <code>git clone <span data-repo-url></span></code>. </span>Then open a terminal in its folder, the one that contains <code>Cargo.toml</code>. Run every command below from there.</dd></div>
+      </dl>
+    </section>
+
+    <section id="app" aria-labelledby="app-title">
+      <h2 id="app-title">Build and run the app</h2>
+      <pre tabindex="0"><code>cargo run --release --bin restframe-gui --features gui</code></pre>
+      <p>This compiles the app and starts it. The first build takes a while. Keep <code>--release</code>: without it, playback and export are much slower.</p>
+      <p>To compile without starting it:</p>
+      <pre tabindex="0"><code>cargo build --release --bin restframe-gui --features gui</code></pre>
+      <p>The program is then at <code>target\release\restframe-gui.exe</code> on Windows, or <code>target/release/restframe-gui</code> on macOS and Linux.</p>
+      <h3>A first run</h3>
+      <ol>
+        <li>The app starts with a built-in demo clip.</li>
+        <li>Choose <strong>Open video…</strong> or drop a video on the window.</li>
+        <li>Preview the result, then choose <strong>Export Panogif Animation / Video...</strong> (Ctrl+E).</li>
+      </ol>
+      <p class="note">Video is unpacked into your temporary folder while Restframe works on it. Long or 4K clips can need tens of gigabytes. Set the <code>TMP</code> environment variable (<code>TMPDIR</code> on macOS and Linux) to use another drive.</p>
+    </section>
+
+    <section id="cli" aria-labelledby="cli-title">
+      <h2 id="cli-title">Command line</h2>
+      <pre tabindex="0"><code>cargo build --release --features cli --bin restframe-cli</code></pre>
+      <p>Then render a video. This example tracks with KLT, builds a clean background and draws only the moving subject over it. Replace <code>shot.mp4</code> with your file.</p>
+      <p>Windows (PowerShell):</p>
+      <pre tabindex="0"><code>.\target\release\restframe-cli.exe `
+  --video shot.mp4 `
+  --track-solver klt-ba `
+  --projection auto `
+  --canvas-mode motion-masked `
+  --live-mode subject `
+  --output-file result.mp4</code></pre>
+      <p>macOS and Linux:</p>
+      <pre tabindex="0"><code>target/release/restframe-cli \
+  --video shot.mp4 \
+  --track-solver klt-ba \
+  --projection auto \
+  --canvas-mode motion-masked \
+  --live-mode subject \
+  --output-file result.mp4</code></pre>
+      <p>Use <code>--output-file result.gif</code> for a GIF. To process every video in a folder named <code>footage</code>:</p>
+      <pre tabindex="0"><code>.\target\release\restframe-cli.exe --video-dir footage</code></pre>
+      <p>On macOS and Linux, use <code>target/release/restframe-cli</code> in place of the Windows path. Run the program with <code>--help</code> to list every option.</p>
+    </section>
+
+    <section id="ml" aria-labelledby="ml-title">
+      <h2 id="ml-title">AI models and GPU (optional)</h2>
+      <p>Restframe works without these. It then tracks with KLT and builds the background without a people mask. Adding them enables SuperPoint + LightGlue tracking and MODNet people masking. These are separate downloads, and each model has its own license to check.</p>
+      <ol>
+        <li>Get <a href="https://github.com/microsoft/onnxruntime/releases">ONNX Runtime</a> (1.22 or newer) and set <code>ORT_DYLIB_PATH</code> to its shared library. In PowerShell, for the current window:
+          <pre tabindex="0"><code>$env:ORT_DYLIB_PATH = "C:\path\to\onnxruntime.dll"</code></pre>
+        </li>
+        <li>Download the three models, about 75 MB. This needs <a href="https://www.python.org/downloads/">Python</a> 3.8 or newer. The script also makes the small change that the LightGlue model needs:
+          <pre tabindex="0"><code>python -m pip install onnx
+python tools/get_models.py</code></pre>
+          On macOS and Linux, the command may be <code>python3</code>.
+        </li>
+      </ol>
+      <p>The script saves <a href="https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0">SuperPoint and LightGlue</a> and <a href="https://huggingface.co/Xenova/modnet">MODNet</a> where Restframe looks for them: <code>%LOCALAPPDATA%\restframe\models</code> on Windows, <code>~/Library/Application Support/restframe/models</code> on macOS, and <code>~/.local/share/restframe/models</code> on Linux. To use another folder, set <code>RESTFRAME_MODELS_DIR</code> before you run the script and Restframe.</p>
+      <h3>Using a GPU or NPU</h3>
+      <p>By default Restframe tries NVIDIA CUDA, then a Qualcomm NPU or GPU, then DirectML, and otherwise uses the CPU. Each needs its own runtime files. Set <code>RESTFRAME_ML_DEVICE=cpu</code> to force the CPU. The exact files are listed in <code>README.md</code> in the source folder, under "CUDA (NVIDIA GPUs)" and "Windows on ARM64 (NPU and GPU)". <span data-repo hidden><a data-path="#readme">Open the README</a>.</span></p>
+      <p>For a sense of scale, the README reports that a 150-frame 720×1280 export with <code>--track-solver ml-ba --canvas-mode ml</code> took about 5.5 s with CUDA on an RTX 4070 Ti (ONNX Runtime 1.32.0), and 15.5 s on a Ryzen 9 9950X CPU. Your times will differ.</p>
+    </section>
+
+    <section id="openfx" aria-labelledby="ofx-title">
+      <h2 id="ofx-title">DaVinci Resolve plugin</h2>
+      <p><span class="tag">Experimental</span> The OpenFX plugin does <strong>border fill only</strong>, not panogifs. It does not use the AI models. The install script compiles it and copies it into place.</p>
+      <h3>Windows</h3>
+      <p>For all users, from an elevated (administrator) PowerShell:</p>
+      <pre tabindex="0"><code>.\packaging\install.ps1</code></pre>
+      <p>Or for yourself only, without administrator rights:</p>
+      <pre tabindex="0"><code>.\packaging\install.ps1 -Destination "$env:USERPROFILE\OFX"
+[Environment]::SetEnvironmentVariable('OFX_PLUGIN_PATH', "$env:USERPROFILE\OFX", 'User')</code></pre>
+      <h3>macOS and Linux</h3>
+      <p>Build the plugin into a folder of your own. Do not use <code>sudo</code> here, because Rust is normally installed only for your account:</p>
+      <pre tabindex="0"><code>./packaging/install.sh ~/OFX</code></pre>
+      <p>Then copy it to the folder Resolve looks in. On macOS:</p>
+      <pre tabindex="0"><code>sudo mkdir -p /Library/OFX/Plugins
+sudo cp -R ~/OFX/Restframe.ofx.bundle /Library/OFX/Plugins/</code></pre>
+      <p>On Linux:</p>
+      <pre tabindex="0"><code>sudo mkdir -p /usr/OFX/Plugins
+sudo cp -R ~/OFX/Restframe.ofx.bundle /usr/OFX/Plugins/</code></pre>
+      <p>Restart DaVinci Resolve. The effect appears in the OpenFX library under <strong>Restframe</strong>.</p>
+    </section>
+
+    <section id="lightroom" aria-labelledby="lr-title">
+      <h2 id="lr-title">Lightroom Classic plugin</h2>
+      <p>On Windows, this script builds the command-line program and assembles the plugin folder:</p>
+      <pre tabindex="0"><code>.\packaging\build_lrplugin.ps1</code></pre>
+      <p>In Lightroom Classic, open <strong>File &gt; Plug-in Manager</strong>, choose <strong>Add</strong>, and select <code>target\RestframePanogif.lrplugin</code>. Then select burst photos or a video clip and choose <strong>Library &gt; Plug-in Extras &gt; Create PanoGIF with Restframe...</strong></p>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="./">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>

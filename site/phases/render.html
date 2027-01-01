@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Render and write frames · Restframe</title>
+  <meta name="description" content="How the finished frames are drawn, with pictures of every live frame mode, background and overlay in Restframe.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Render and write frames · Restframe">
+  <meta property="og:description" content="How the finished frames are drawn, with pictures of every live frame mode, background and overlay in Restframe.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/render.html">
+  <meta property="og:url" content="__SITE_URL__/phases/render.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 9 of 10</p>
+    <h1>Render and write frames</h1>
+    <p class="lede">Draws each finished picture, with the video playing on top of the panorama, and hands it on to be saved.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>Everything is ready now: the panorama, the camera path and the original frames. This phase draws the pictures you will actually see, one for each frame of the video. Each is passed on right away, either to the video encoder or to an image file.</p>
+      <p>If you use <strong>Pre-render</strong> in the app, the finished pictures are kept in memory instead, so that the preview plays smoothly. They are compressed to fit more of them. The list of phases calls that <em>Compress previews</em>.</p>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <ol>
+        <li><strong>Start with the background color.</strong></li>
+        <li><strong>Draw the panorama,</strong> either all of it or only what the camera has seen by this moment.</li>
+        <li><strong>Draw the current frame on top,</strong> bent and turned so that it fits the scenery exactly.</li>
+        <li><strong>Keep the part you chose,</strong> if you <a href="subject.html">cropped</a> the picture.</li>
+      </ol>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="live-frame">
+        <h3>Live frame</h3>
+        <p class="where">App: Live frame › Composite · Command line: <code>--live-mode</code> · Default: Full box</p>
+        <p>How much of the current video frame is drawn over the panorama. In this test shot, the light flickers and exposure matching is off, so that you can see where the frame is. Normally it blends in much better.</p>
+        <div class="compare" data-label="Live frame">
+          <div class="stack">
+            <figure class="shot" data-name="Full box">
+              <img src="../img/live-box.webp" width="1400" height="424" alt="A warm-colored rectangle with sharp edges around the cyclist." loading="lazy">
+              <figcaption><strong>Full box.</strong> The whole current frame, with hard edges. Nothing in it can go missing, and everything in it moves. <code>box</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Feathered box">
+              <img src="../img/live-feathered.webp" width="1400" height="424" alt="The same rectangle with soft edges." loading="lazy">
+              <figcaption><strong>Feathered box.</strong> The same, but the edges fade into the panorama over about 24 pixels. <code>feathered</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Subject cutout">
+              <img src="../img/live-subject.webp" width="1400" height="424" alt="Only the cyclist, with an even background." loading="lazy">
+              <figcaption><strong>Subject cutout.</strong> Only what moves. The rest is the still panorama. Grass and water stop moving too. <code>subject</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Subject + viewfinder">
+              <img src="../img/live-viewfinder.webp" width="1400" height="424" alt="Only the cyclist, with a thin white outline of the frame." loading="lazy">
+              <figcaption><strong>Subject + viewfinder.</strong> The cutout, plus a thin line that shows where the camera was pointing. <code>viewfinder</code></figcaption>
+            </figure>
+          </div>
+        </div><div class="shots small">
+          <figure class="shot">
+            <img src="../img/live-box-close.webp" width="299" height="215" alt="A hard vertical edge across the road and a house." loading="lazy">
+            <figcaption>The edge of the full box, close up.</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="../img/live-feathered-close.webp" width="299" height="215" alt="The same place with a gradual change." loading="lazy">
+            <figcaption>The same place with the feathered box.</figcaption>
+          </figure>
+        </div>
+        <p>The last two need a clean background, or you will see the subject twice. Choose one of the <a href="panorama.html#canvas">clean plates</a> for the canvas. The cutout is made by comparing the frame with the panorama, so a subject with the same color as the background can get holes. With the ML mask canvas, the AI model decides instead.</p>
+      </div>
+
+      <div class="setting" id="whole">
+        <h3>Show the whole panorama from the start</h3>
+        <p class="where">App: Panorama › Show the whole panorama from the start · Command line: <code>--full-canvas</code> · Default: off</p>
+        <div class="compare" data-label="Panorama">
+          <div class="stack">
+            <figure class="shot" data-name="Off">
+              <img src="../img/reveal-gradual.webp" width="1400" height="424" alt="The right third of the picture is still black." loading="lazy">
+              <figcaption><strong>Off.</strong> The scenery appears as the camera reaches it.</figcaption>
+            </figure>
+            <figure class="shot" data-name="On">
+              <img src="../img/reveal-whole.webp" width="1400" height="424" alt="The same moment with the complete panorama." loading="lazy">
+              <figcaption><strong>On.</strong> The finished panorama is there on every frame. <a href="loop.html">Trim for loop</a> always does this.</figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting" id="show-live">
+        <h3>Show current frame over the panorama</h3>
+        <p class="where">App: Live frame › Show current frame over the panorama · Command line: on by default, <code>--no-show-live</code> turns it off</p>
+        <p>Turn this off to see only the background. It is the quickest way to check whether a <a href="panorama.html#canvas">clean plate</a> is really clean.</p>
+      </div>
+
+      <div class="setting" id="background">
+        <h3>Background</h3>
+        <p class="where">App: Panorama › Background · Command line: <code>--bg-mode</code> · Default: Black</p>
+        <p>What to show where the camera never looked, or has not looked yet.</p>
+        <div class="compare" data-label="Background">
+          <div class="stack">
+            <figure class="shot" data-name="Black">
+              <img src="../img/bg-black.webp" width="1400" height="424" alt="Black where nothing has been filmed." loading="lazy">
+              <figcaption><strong>Black.</strong> <code>black</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Charcoal">
+              <img src="../img/bg-charcoal.webp" width="1400" height="424" alt="Dark gray where nothing has been filmed." loading="lazy">
+              <figcaption><strong>Charcoal.</strong> <code>charcoal</code></figcaption>
+            </figure>
+            <figure class="shot checked" data-name="Transparent">
+              <img src="../img/bg-transparent.webp" width="1400" height="424" alt="A checkerboard shows through where nothing has been filmed." loading="lazy">
+              <figcaption><strong>Transparent.</strong> See-through, shown here as a checkerboard. Kept in GIF, PNG and TIFF files. Other formats show black. <code>transparent</code></figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting" id="overlay">
+        <h3>Overlay</h3>
+        <p class="where">App: Live frame › Overlay · Command line: <code>--diagnostic</code> · Default: Off</p>
+        <p>Draws a check over the picture to help you find problems. It also appears in exports, so turn it off again.</p>
+        <div class="compare" data-label="Overlay">
+          <div class="stack">
+            <figure class="shot" data-name="Off">
+              <img src="../img/view-off.webp" width="1400" height="424" alt="The normal picture." loading="lazy">
+              <figcaption><strong>Off.</strong> The normal picture. <code>none</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Tracks">
+              <img src="../img/view-tracks.webp" width="1400" height="424" alt="Green and red dots on the current frame." loading="lazy">
+              <figcaption><strong>Tracks.</strong> The details used to follow the camera. Green ones fit its movement, red ones do not. See <a href="track.html">Track camera</a>. Not available with the Affine LK solver. <code>tracks</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Foreground matte">
+              <img src="../img/view-matte.webp" width="1400" height="424" alt="A black rectangle with white blobs on the cyclist and in three other places." loading="lazy">
+              <figcaption><strong>Foreground matte.</strong> White is taken for the subject. The large blob is the cyclist. The small ones are mistakes, where some details could not be followed properly. They do no harm here, because frame and panorama look the same there. <code>matte</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Seam difference">
+              <img src="../img/view-seam.webp" width="1400" height="424" alt="A black rectangle in which only the cyclist glows yellow." loading="lazy">
+              <figcaption><strong>Seam difference.</strong> Glows where the frame and the panorama disagree. The cyclist should glow. Bright outlines around still things would mean that they are not lined up. <code>seam</code></figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting" id="frames">
+        <h3>Frames to export</h3>
+        <p class="where">App: Export › Frames · Command line: <code>--start-frame</code> and <code>--end-frame</code>, counted from 0</p>
+        <p>Exports only part of the shot. The panorama is still built from all of it.</p>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="loop.html">← Find loop</a>
+      <a rel="next" href="finalize.html">Finalize export →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+  <script src="../compare.js"></script>
+</body>
+</html>

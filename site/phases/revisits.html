@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Match revisits · Restframe</title>
+  <meta name="description" content="Why tracking drifts, and how Restframe corrects it by matching frames that show the same place at different times.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Match revisits · Restframe">
+  <meta property="og:description" content="Why tracking drifts, and how Restframe corrects it by matching frames that show the same place at different times.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/revisits.html">
+  <meta property="og:url" content="__SITE_URL__/phases/revisits.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 3 of 10</p>
+    <h1>Match revisits</h1>
+    <p class="lede">Lines up frames that are further apart, so that small errors do not add up over the shot.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>Following the camera one frame at a time has a weakness. Each step is very slightly off, and the errors add up, like walking across a field with your eyes closed. After a few hundred frames, the path can be a long way out.</p>
+      <p>The cure is to open your eyes now and then. Restframe looks for frames that are far apart in time but show the same place, and lines them up with each other directly.</p>
+      <svg class="diagram" viewBox="0 0 740 190" role="img" aria-labelledby="links-title"><title id="links-title">Seven frames in a row. Short links join neighbors, longer links join frames further apart, and one long link joins the first and last frames, which show the same place.</title>
+        <g fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M78 130h44M178 130h44M278 130h44M378 130h44M478 130h44M578 130h44"/>
+          <path d="M50 112Q150 62 250 112M250 112Q350 62 450 112M450 112Q550 62 650 112" opacity="0.6"/>
+        </g>
+        <path d="M50 108C160 -10 540 -10 650 108" fill="none" stroke="var(--accent)" stroke-width="4"/>
+        <g fill="var(--panel)" stroke="currentColor" stroke-width="2">
+          <rect x="22" y="112" width="56" height="36" stroke="var(--accent)" stroke-width="4"/><rect x="122" y="112" width="56" height="36"/><rect x="222" y="112" width="56" height="36"/><rect x="322" y="112" width="56" height="36"/><rect x="422" y="112" width="56" height="36"/><rect x="522" y="112" width="56" height="36"/><rect x="622" y="112" width="56" height="36" stroke="var(--accent)" stroke-width="4"/>
+        </g>
+        <text x="22" y="176">Camera at the gate</text><text x="350" y="176" text-anchor="middle" class="soft">turns away…</text><text x="678" y="176" text-anchor="end">…and back at the gate</text>
+      </svg>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <p>Comparing every frame with every other would take far too long, so Restframe works with a selection:</p>
+      <ol>
+        <li><strong>Choose key frames.</strong> There is one every 15 frames, or every 8 with the AI models, and more where tracking was difficult.</li>
+        <li><strong>Match each with recent frames,</strong> 5, 15 and 30 frames back and the previous key frame.</li>
+        <li><strong>Look for a return.</strong> Restframe compares a tiny thumbnail of each key frame with those of all earlier ones. It also checks the path so far: does the camera seem to be pointing at the same place again? The three most likely matches are tried.</li>
+        <li><strong>Keep a match only if it is convincing.</strong> Enough details have to agree on one movement, just as in <a href="track.html#how">Track camera</a>.</li>
+      </ol>
+      <div class="shots">
+        <figure class="shot" data-name="Before">
+          <img src="../img/revisit-apart.webp" width="960" height="540" alt="Two frames laid over each other. The houses and the lighthouse appear twice, once in orange and once in blue." loading="lazy">
+          <figcaption><strong>Before.</strong> Two frames from different moments, laid over each other. Orange is the earlier one, blue the later one.</figcaption>
+        </figure>
+        <figure class="shot" data-name="After">
+          <img src="../img/revisit-together.webp" width="960" height="540" alt="The same two frames lined up. Where they overlap the picture is gray." loading="lazy">
+          <figcaption><strong>After.</strong> Lined up. Gray means that they match.</figcaption>
+        </figure>
+      </div>
+      <p class="note">The app shows pictures like these while this phase runs. This pair was drawn for the page.</p>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <p>This phase has no controls of its own. What it does depends on the <a href="track.html#solver">solver</a>:</p>
+      <div class="scroll"><table>
+        <thead><tr><th scope="col">Solver</th><th scope="col">What is matched</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">KLT, RootSIFT, SuperPoint + LightGlue</th><td>Recent frames, and returns to an earlier place</td></tr>
+          <tr><th scope="row">DIS</th><td>Every fifth frame with those 5, 10, 15 and 30 frames later. It does not search for returns.</td></tr>
+          <tr><th scope="row">Affine LK</th><td>Nothing. The phase is skipped.</td></tr>
+        </tbody>
+      </table></div>
+      <p>In this test shot, the camera turns right, comes back, turns left and comes back again:</p>
+      <div class="compare" data-label="Solver">
+        <div class="stack">
+          <figure class="shot" data-name="Affine LK">
+            <img src="../img/revisit-affine-lk.webp" width="1400" height="452" alt="A panorama with a visible break: the road and the sea jump where two parts meet." loading="lazy">
+            <figcaption><strong>Affine LK.</strong> Skips this phase. By the time the camera came back, the path had drifted, and the road no longer joins up on the right. Part of the error comes from this solver treating the scene as flat.</figcaption>
+          </figure>
+          <figure class="shot" data-name="KLT">
+            <img src="../img/revisit-klt-ba.webp" width="1400" height="495" alt="The same panorama without any breaks." loading="lazy">
+            <figcaption><strong>KLT.</strong> Matches the returns. Everything joins up.</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section id="filming" aria-labelledby="filming-title">
+      <h2 id="filming-title">Filming tips</h2>
+      <p>If you can, sweep back over part of the scene at the end of the shot. It gives this phase something to hold on to. It also shows more of the background behind your subject, which helps to <a href="panorama.html">build the panorama</a>.</p>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="track.html">← Track camera</a>
+      <a rel="next" href="optimize.html">Optimize camera path →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+  <script src="../compare.js"></script>
+</body>
+</html>

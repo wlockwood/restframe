@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Find subject · Restframe</title>
+  <meta name="description" content="How Restframe finds the moving subject and crops the panorama to it, with examples of the breathing room setting and cropping by hand.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Find subject · Restframe">
+  <meta property="og:description" content="How Restframe finds the moving subject and crops the panorama to it, with examples of the breathing room setting and cropping by hand.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/subject.html">
+  <meta property="og:url" content="__SITE_URL__/phases/subject.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 7 of 10</p>
+    <h1>Find subject</h1>
+    <p class="lede">Finds where the subject goes, to decide which part of the panorama to keep.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>A panorama can be much larger than the interesting part of it. This phase works out which area the subject passes through, so that the rest can be cut off. The crop covers the whole shot and does not move.</p>
+      <p>It runs only if you turn on <strong>Crop to the subject</strong>.</p>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <ol>
+        <li><strong>Look at up to 48 frames</strong> spread over the shot, each laid in its place on the panorama.</li>
+        <li><strong>Find what changes.</strong> On the panorama the scenery stands still. A spot whose color differs from its usual one is showing something that moves. This works for people, animals, cars or fireworks alike.</li>
+        <li><strong>Ignore accidents.</strong> Tiny specks do not count. Neither does a frame where nearly half the picture changes at once, which is more likely a flash.</li>
+        <li><strong>Draw a box</strong> around everywhere the subject went, and add some space.</li>
+      </ol>
+      <p>If the <a href="../start.html#ml">MODNet model</a> is installed, Restframe also uses it to find people, which helps with someone who holds still. If several things move, the largest areas of movement are kept. If nothing stands out, Restframe says so and shows the whole panorama.</p>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="crop">
+        <h3>Crop to the subject</h3>
+        <p class="where">App: Panorama › Crop to the subject · Command line: <code>--crop-to-subject</code> · Default: off</p>
+        <p>Turns this phase on.</p>
+      </div>
+
+      <div class="setting" id="room">
+        <h3>Breathing room</h3>
+        <p class="where">App: Panorama › Breathing room · Command line: <code>--crop-room</code>, such as <code>--crop-room 40</code> · Default: 25%</p>
+        <p>How much space to leave on each side, compared with the size of the subject. At 100%, there is as much space on each side as the subject is big. All three pictures are from the same shot, whose whole panorama is 1867 × 566 pixels. On the right is an area that the camera has not reached yet.</p>
+        <figure class="shot" data-name="0%">
+          <img src="../img/room-0.webp" width="1360" height="136" alt="A thin strip of road with the cyclist touching the top edge." loading="lazy">
+          <figcaption><strong>0%.</strong> As tight as possible, 1360 × 136 pixels. It can touch the subject or cut off a little.</figcaption>
+        </figure>
+        <figure class="shot" data-name="25%">
+          <img src="../img/room-25.webp" width="1400" height="202" alt="A strip with a little grass above the cyclist." loading="lazy">
+          <figcaption><strong>25%.</strong> The default, 1430 × 206 pixels.</figcaption>
+        </figure>
+        <figure class="shot" data-name="100%">
+          <img src="../img/room-100.webp" width="1400" height="355" alt="A taller picture with houses, trees and part of the lighthouse." loading="lazy">
+          <figcaption><strong>100%.</strong> Much more of the surroundings, 1640 × 416 pixels.</figcaption>
+        </figure>
+      </div>
+
+      <div class="setting" id="by-hand">
+        <h3>Crop by hand</h3>
+        <p class="where">App: Panorama › Crop by hand… · Not on the command line</p>
+        <p>Choose the part to keep yourself. Once the preview is ready, click the button and drag the frame, or type the numbers. Press Enter when you are happy with it, or Esc to go back. Exports save exactly the framed part.</p>
+        <div class="shots">
+          <figure class="shot" data-name="Choose">
+            <img src="../img/crop-by-hand.webp" width="1400" height="424" alt="The whole panorama, darkened except for a framed part around the cyclist." loading="lazy">
+            <figcaption><strong>Choose.</strong> A frame on the panorama, drawn here the way the app shows it.</figcaption>
+          </figure>
+          <figure class="shot" data-name="Result">
+            <img src="../img/crop-result.webp" width="784" height="418" alt="Only the framed part." loading="lazy">
+            <figcaption><strong>Result.</strong> What an export saves.</figcaption>
+          </figure>
+        </div>
+        <p>It takes the place of Crop to the subject, so this phase is not needed then. The crop is removed when you open another video, and batches do not use it.</p>
+      </div>
+    </section>
+
+    <section id="trouble" aria-labelledby="trouble-title">
+      <h2 id="trouble-title">If something goes wrong</h2>
+      <ul>
+        <li><strong>The crop is far too big.</strong> Something else moves as well, such as trees in the wind or waves. Crop by hand instead.</li>
+        <li><strong>The crop hardly cuts anything off, and MODNet is installed.</strong> The model always looks for a person, and can be wrong about animals, objects or drawings. That happened with this test shot, so the pictures above were made without it. Crop by hand here too.</li>
+        <li><strong>You are not sure what it picked up.</strong> Turn on the <a href="render.html#overlay">Seam difference</a> overlay. Whatever glows is different from the background at that moment.</li>
+      </ul>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="panorama.html">← Build panorama</a>
+      <a rel="next" href="loop.html">Find loop →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+</body>
+</html>

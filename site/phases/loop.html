@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Find loop · Restframe</title>
+  <meta name="description" content="How Restframe chooses where to cut a shot so that it loops smoothly, with looping before and after examples.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Find loop · Restframe">
+  <meta property="og:description" content="How Restframe chooses where to cut a shot so that it loops smoothly, with looping before and after examples.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/loop.html">
+  <meta property="og:url" content="__SITE_URL__/phases/loop.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 8 of 10</p>
+    <h1>Find loop</h1>
+    <p class="lede">Compares frames to find the start and end that make the smoothest loop.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>A GIF plays over and over. At the end it jumps straight back to the beginning, and if the two do not match, you see a hiccup every time. This phase looks for a start and an end that match as closely as possible, and cuts the export to the part between them.</p>
+      <p>It runs only if you turn on <strong>Trim for loop</strong>.</p>
+      <div class="shots">
+        <figure class="shot">
+          <video src="../img/loop-full.mp4" poster="../img/loop-poster.webp" width="960" height="442" controls loop muted playsinline preload="none" aria-label="The kite flies, then jumps to another place whenever the clip starts again."></video>
+          <figcaption><strong>Off.</strong> The whole shot, three times in a row. Watch the kite jump after about 5 and 10 seconds.</figcaption>
+        </figure>
+        <figure class="shot">
+          <video src="../img/loop-trim.mp4" poster="../img/loop-poster.webp" width="960" height="442" controls loop muted playsinline preload="none" aria-label="The kite flies in a continuous figure of eight."></video>
+          <figcaption><strong>On.</strong> The part Restframe chose, three times in a row. It reported <q>frames 23-94 (3.0 s), the ends match</q>.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <ol>
+        <li><strong>Draw every frame small.</strong> Restframe compares the finished picture, not the original video. In it the scenery already stands still, so only the things you would see jump are left.</li>
+        <li><strong>Compare every possible start with every possible end.</strong> The start should look like the frame that would have come after the end.</li>
+        <li><strong>Check the frames around the jump too.</strong> A ball in the same place could be on its way up or on its way down. The neighboring frames tell the two apart.</li>
+        <li><strong>Weigh smoothness against length.</strong> Longer loops are more interesting, so a slightly rougher long loop can win over a perfect short one.</li>
+      </ol>
+      <div class="shots">
+        <figure class="shot" data-name="Whole shot">
+          <img src="../img/loop-seam-full.webp" width="733" height="313" alt="Two kites in different places, one blue and one orange." loading="lazy">
+          <figcaption><strong>Whole shot.</strong> The first and last frame of the whole shot, laid over each other. The kite is in two places, so the picture jumps.</figcaption>
+        </figure>
+        <figure class="shot" data-name="Chosen loop">
+          <img src="../img/loop-seam-trim.webp" width="733" height="313" alt="One gray kite." loading="lazy">
+          <figcaption><strong>Chosen loop.</strong> The start of the chosen loop and the frame after its end. Everything is gray, which means that it matches.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="trim">
+        <h3>Trim for loop</h3>
+        <p class="where">App: Panorama › Trim for loop · Command line: <code>--trim-for-loop</code> · Default: off</p>
+        <p>A loop is at least a quarter of the shot, or one second if that is longer. In very short shots it can be as little as half the shot. Restframe tells you which frames it chose and how well they match:</p>
+        <dl class="sheet">
+          <div><dt>the ends match</dt><dd>The jump is about as large as the change from any frame to the next. You will hardly see it.</dd></div>
+          <div><dt>close match</dt><dd>A small hiccup.</dd></div>
+          <div><dt>the jump will be visible</dt><dd>The shot never comes back to where it was. This is the best that could be found.</dd></div>
+        </dl>
+        <p>The whole panorama is shown throughout while this is on. If it were revealed gradually, it would vanish again at every jump.</p>
+      </div>
+
+      <div class="setting" id="where-to-look">
+        <h3>Where to look</h3>
+        <p class="where">Command line: <code>--start-frame</code> and <code>--end-frame</code></p>
+        <p>Limits the search to part of the shot. Use it if Restframe chooses a loop that misses the best moment.</p>
+      </div>
+
+      <div class="setting" id="live">
+        <h3>Live frame</h3>
+        <p class="where">App: Live frame › Composite · Command line: <code>--live-mode</code></p>
+        <p>What is drawn on top decides what has to match. With the full frame, the camera must also point the same way at both ends. With only the <a href="render.html#live-frame">subject cut out</a>, the camera does not matter, which makes a good loop much easier to find.</p>
+      </div>
+    </section>
+
+    <section id="filming" aria-labelledby="filming-title">
+      <h2 id="filming-title">Filming tips</h2>
+      <p>Look for movement that repeats: a swing, waves, a windmill, someone on a skateboard ramp. Film it at least twice through. A person who walks out of the picture can never make a perfect loop.</p>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="subject.html">← Find subject</a>
+      <a rel="next" href="render.html">Render and write frames →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+</body>
+</html>

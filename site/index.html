@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Restframe — Living panoramas from moving shots.</title>
+  <meta name="description" content="Restframe makes panogifs—living panoramas from moving shots. Track a camera shot, reveal a still panorama as the camera moves, and play the live frame over it. Export as GIF, video or pictures. Built from source.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Restframe — Living panoramas from moving shots.">
+  <meta property="og:description" content="Restframe makes panogifs—living panoramas from moving shots. Track a camera shot, reveal a still panorama, and play the live frame over it. Export as GIF, video or pictures.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/">
+  <meta property="og:url" content="__SITE_URL__/">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="./">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="how-it-works.html">How it works</a></li>
+          <li><a href="#features">Features</a></li>
+          <li><a href="start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <section class="first" aria-labelledby="title">
+      <h1 id="title">Living panoramas from moving shots.</h1>
+      <p class="lede">Restframe makes panogifs: it follows your camera through a shot, holds the scenery still, reveals it as the camera moves, and plays the live picture on top. Save the result as a GIF, a video or a set of pictures.</p>
+
+      <figure class="viewer">
+        <svg id="demo" viewBox="0 0 1000 460" role="img" aria-labelledby="demo-title demo-desc">
+          <title id="demo-title">Illustration of the panogif effect</title>
+          <desc id="demo-desc">A camera frame travels from left to right across a hillside with a lighthouse. The scenery it has passed stays in place, building up a wide panorama, while a cyclist appears only inside the moving frame.</desc>
+          <defs>
+            <pattern id="hatch" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+              <rect width="14" height="14" fill="#0f121b"/>
+              <rect width="2" height="14" fill="#222838"/>
+            </pattern>
+            <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#284a6e"/>
+              <stop offset="1" stop-color="#e8a878"/>
+            </linearGradient>
+            <g id="scene">
+              <rect width="1000" height="460" fill="url(#sky)"/>
+              <circle cx="640" cy="205" r="38" fill="#ffe2a8"/>
+              <path d="M0 260 L110 165 L190 232 L300 128 L430 250 L520 205 L600 262 Z" fill="#5d6b86"/>
+              <path d="M600 262 H1000 V330 H600 Z" fill="#2f6478"/>
+              <path d="M640 280h70M760 296h110M690 312h60M890 282h60" stroke="#9cc3c9" stroke-width="3"/>
+              <path d="M0 275 Q120 215 260 268 T520 262 Q640 235 720 330 L720 460 H0 Z" fill="#41684a"/>
+              <path d="M700 330 Q820 262 880 270 Q950 262 1000 300 V460 H700 Z" fill="#35553f"/>
+              <path d="M868 272 L876 150 H904 L912 272 Z" fill="#efe9dc"/>
+              <path d="M872 214 H908 L910 240 H870 Z" fill="#b4483a"/>
+              <rect x="874" y="128" width="32" height="22" fill="#ffd36b"/>
+              <path d="M868 128 L890 108 L912 128 Z" fill="#7d2f27"/>
+              <g fill="#e4d3b4">
+                <path d="M118 282v-34l26-22 26 22v34z"/>
+                <path d="M182 288v-28l22-18 22 18v28z"/>
+              </g>
+              <g fill="#8c4033">
+                <path d="M112 250l32-28 32 28z"/>
+                <path d="M177 262l27-23 27 23z"/>
+              </g>
+              <g fill="#23402f">
+                <path d="M300 300l24-72 24 72zM338 306l20-60 20 60zM460 296l26-80 26 80zM52 312l22-66 22 66zM585 318l18-54 18 54z"/>
+              </g>
+              <path d="M0 368 Q250 348 500 372 T1000 366 V418 Q750 432 500 414 T0 416 Z" fill="#6f6a66"/>
+              <path d="M0 392 Q250 374 500 394 T1000 390" fill="none" stroke="#e9e2c9" stroke-width="3" stroke-dasharray="22 20"/>
+              <path d="M0 434 Q250 420 500 438 T1000 432 V460 H0 Z" fill="#2b4a36"/>
+            </g>
+            <clipPath id="reveal-clip"><path id="reveal-path" d="M10 35h360v390h-360zM220 22h360v390h-360zM390 40h360v390h-360z"/></clipPath>
+            <clipPath id="frame-clip"><rect id="frame-clip-rect" x="390" y="40" width="360" height="390"/></clipPath>
+          </defs>
+
+          <rect width="1000" height="460" fill="url(#hatch)"/>
+          <g clip-path="url(#reveal-clip)">
+            <use href="#scene"/>
+            <rect width="1000" height="460" fill="#000" opacity="0.22"/>
+          </g>
+          <g clip-path="url(#frame-clip)">
+            <use href="#scene"/>
+            <g id="rider" transform="translate(575 372)" fill="none" stroke="#141414" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="-22" cy="4" r="17"/>
+              <circle cx="24" cy="4" r="17"/>
+              <path d="M-22 4 L-6 -22 H15 L24 4 M-6 -22 L2 4 L15 -22 M2 4 H-22"/>
+              <path d="M-9 -30 L6 -56 L18 -36 M-9 -30 L4 -14 L2 4" stroke="#d6452f" stroke-width="8"/>
+              <circle cx="12" cy="-68" r="9" fill="#d6452f" stroke="none"/>
+            </g>
+          </g>
+          <g id="frame" transform="translate(390 40)" fill="none">
+            <rect width="360" height="390" stroke="#ffffff" stroke-width="3"/>
+            <path d="M0 34V0h34M326 0h34v34M360 356v34h-34M34 390H0v-34" stroke="#818cf8" stroke-width="9"/>
+          </g>
+        </svg>
+        <div class="transport" id="transport" hidden>
+          <button type="button" id="play">Play</button>
+          <input type="range" id="scrub" min="0" max="149" value="0" aria-label="Position in the illustrated shot">
+          <output id="readout" for="scrub" aria-live="off">frame 001 / 150</output>
+        </div>
+        <figcaption>An illustration drawn for this page, not output from Restframe. The bright box is the current video frame. Behind it is the panorama revealed so far, and the striped area is not yet revealed.</figcaption>
+      </figure>
+
+      <div class="actions">
+        <a class="button" href="start.html">Build Restframe from source</a>
+        <span class="note">There are no ready-made downloads yet, so installing means compiling it with Rust.</span>
+      </div>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <p>The main mode is called <strong>Panogif</strong>, and Restframe opens in it. It suits a single continuous shot in which the camera turns or pans.</p>
+      <ol class="steps">
+        <li>
+          <h3>Track the camera</h3>
+          <p>Restframe analyzes the whole shot to work out where the camera was pointing in each frame. Split unrelated shots apart first.</p>
+        </li>
+        <li>
+          <h3>Build the background</h3>
+          <p>The frames are placed on one still canvas. Restframe can build a clean background that leaves out the moving subject where the background was seen at some point.</p>
+        </li>
+        <li>
+          <h3>Reveal and overlay</h3>
+          <p>The scenery appears as the camera reaches it. The current frame, or just the moving subject, is drawn on top.</p>
+        </li>
+        <li>
+          <h3>Export</h3>
+          <p>Save an animated GIF, MP4 (H.264 or H.265), ProRes MOV, or a PNG, JPEG or TIFF sequence.</p>
+        </li>
+      </ol>
+      <p class="note">Results depend on the footage. Strong depth changes and objects passing in front of one another can leave visible seams, and poor tracking during a flash can go unnoticed by the tracker. The app has a seam overlay for checking.</p>
+      <div class="actions">
+        <a class="button" href="how-it-works.html">See every phase, with pictures</a>
+      </div>
+    </section>
+
+    <section id="features" aria-labelledby="features-title">
+      <h2 id="features-title">What you can control</h2>
+      <dl class="sheet">
+        <div><dt>Live frame</dt><dd>Show the full frame, a soft-edged frame, only the moving subject, or the subject with a viewfinder outline. The cutout choices work best over a clean background.</dd></div>
+        <div><dt>Trim for loop</dt><dd>Cuts the export to the stretch of the shot that loops with the least visible jump. A shot that never returns to where it was will still jump.</dd></div>
+        <div><dt>Crop to the subject</dt><dd>Keeps only the part of the panorama the moving subject passes through, with adjustable room around it.</dd></div>
+        <div><dt>Whole panorama from the start</dt><dd>Shows the finished background on every frame and plays the current frame over it, with no gradual reveal.</dd></div>
+        <div><dt>Tracking choices</dt><dd>Several trackers to try on difficult footage. With the <a href="start.html#ml">optional AI models</a> installed, Restframe uses them for tracking and for masking people by default.</dd></div>
+        <div><dt>Batch processing</dt><dd>Run the same settings over many videos or a whole folder. A video that fails is reported and the next one starts.</dd></div>
+        <div><dt>App and command line</dt><dd><code>restframe-gui</code> is a desktop app with preview and timeline. <code>restframe-cli</code> does the same rendering from a terminal or script.</dd></div>
+        <div><dt>Lightroom Classic</dt><dd>The source includes a <a href="start.html#lightroom">plugin that runs Restframe</a> on a selected burst of photos or a video clip.</dd></div>
+      </dl>
+    </section>
+
+    <section id="border-fill" aria-labelledby="border-title">
+      <div class="experimental">
+        <span class="tag">Experimental</span>
+        <h2 id="border-title">Border Fill</h2>
+        <p>Rotating or stabilizing a clip leaves empty wedges at the edges. Border Fill tries to reconstruct them using picture from nearby frames. It is a secondary mode and still experimental, so check the result on your own footage.</p>
+        <p>You can use it in the Restframe app, or in DaVinci Resolve through an <a href="start.html#openfx">OpenFX plugin</a>. The plugin does border fill only. It does not make panogifs.</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="next-title">
+      <h2 id="next-title">Try it</h2>
+      <p>You need Rust to build Restframe and FFmpeg to work with video files. The app starts with a built-in demo clip, so you can look around before loading your own footage.</p>
+      <div class="actions">
+        <a class="button" href="start.html">Getting started</a>
+        <span data-repo hidden><a data-path="#readme">Read the full README</a></span>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">Restframe is written in Rust. <span data-repo hidden><a>Source code</a></span></div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+  <script src="demo.js"></script>
+</body>
+</html>

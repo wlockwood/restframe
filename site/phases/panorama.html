@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Build panorama · Restframe</title>
+  <meta name="description" content="How Restframe builds the still background, with examples of every canvas mode, both projections and the alignment options.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Build panorama · Restframe">
+  <meta property="og:description" content="How Restframe builds the still background, with examples of every canvas mode, both projections and the alignment options.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/phases/panorama.html">
+  <meta property="og:url" content="__SITE_URL__/phases/panorama.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: living panoramas from moving shots">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="../favicon.ico" sizes="32x32">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="../apple-touch-icon.png">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="../">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="../">Overview</a></li>
+          <li><a href="../how-it-works.html">How it works</a></li>
+          <li><a href="../start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <p class="crumb"><a href="../how-it-works.html">How it works</a> · Phase 6 of 10</p>
+    <h1>Build panorama</h1>
+    <p class="lede">Combines the frames into one still background, and decides what it shows where something moved.</p>
+
+    <section id="what" aria-labelledby="what-title">
+      <h2 id="what-title">What it does</h2>
+      <p>Restframe now knows where the camera was pointing in every frame, so it can lay the frames out on one large canvas. Each goes exactly where it belongs, and together they show the whole scene.</p>
+      <div class="shots small">
+        <figure class="shot">
+          <img src="../img/build-0.webp" width="1400" height="424" alt="The left half of a landscape. The rest is black." loading="lazy">
+          <figcaption>The first frame</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="../img/build-45.webp" width="1400" height="424" alt="Two thirds of the landscape." loading="lazy">
+          <figcaption>After 45 more frames</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="../img/build-119.webp" width="1400" height="424" alt="The whole landscape." loading="lazy">
+          <figcaption>At the end of the shot</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <ol>
+        <li><strong>Measure the canvas.</strong> It has to be large enough for every place the camera looked.</li>
+        <li><strong>Add the frames in order.</strong> Each one fills in the parts that are still missing. Restframe also remembers when each spot was first seen, so that the finished picture can be revealed gradually.</li>
+        <li><strong>Go over it again to clean it up.</strong> Most spots were seen in many frames. Restframe compares up to 31 frames spread over the shot, and chooses the best color for each spot. The <a href="#canvas">Canvas</a> setting decides what “best” means.</li>
+      </ol>
+      <p>Apart from evening out the light, every color in the panorama was really filmed. Restframe never invents what was behind something. If a spot was hidden in every frame, you see whatever was hiding it.</p>
+    </section>
+
+    <section id="settings" aria-labelledby="settings-title">
+      <h2 id="settings-title">What you can change</h2>
+      <div class="setting" id="canvas">
+        <h3>Canvas</h3>
+        <p class="where">App: Panorama › Canvas · Command line: <code>--canvas-mode</code> · Default: the AI mask if it is installed, otherwise Medoid</p>
+        <p>This matters most. A subject that moves through the shot should not leave copies of itself in the background. In this short test shot, a van drives to the right and covers the middle of the road most of the time. You are looking at the background only.</p>
+        <div class="compare" data-label="Canvas">
+          <div class="stack">
+            <figure class="shot" data-name="First view">
+              <img src="../img/canvas-first-writer.webp" width="1140" height="609" alt="The background with a complete van on the road." loading="lazy">
+              <figcaption><strong>First view.</strong> Keeps every spot as the camera first saw it. The van is frozen where it was at the start. Quick, and fine if nothing moves or if you want the trace. <code>first-writer</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Clean plate (medoid)">
+              <img src="../img/canvas-medoid.webp" width="1140" height="609" alt="The background with a torn, smeared piece of the van." loading="lazy">
+              <figcaption><strong>Clean plate (medoid).</strong> Compares each spot over time and keeps its usual color. Things that pass by quickly disappear. This van hid part of the road more than half of the time, so there the van <em>is</em> the usual color. <code>medoid</code></figcaption>
+            </figure>
+            <figure class="shot" data-name="Clean plate (motion mask)">
+              <img src="../img/canvas-motion-masked.webp" width="1140" height="609" alt="The background with only a small scrap of the van left." loading="lazy">
+              <figcaption><strong>Clean plate (motion mask).</strong> Also leaves out details that moved differently from the scenery. Nearly all of the van is gone. A scrap remains where its plain side gave the tracker nothing to follow. Needs a solver ending in BA. <code>motion-masked</code></figcaption>
+            </figure>
+          </div>
+        </div>
+        <p>The fourth choice, <strong>Clean plate (ML mask)</strong>, uses an AI model called MODNet that finds people and leaves them out in the same way. It is a <a href="../start.html#ml">separate download</a>. There is no picture of it here, because the model learned from photos of real people and a drawing would not be a fair test. <code>ml</code></p>
+        <h4>When no setting helps</h4>
+        <figure class="shot narrow">
+          <img src="../img/canvas-wait.webp" width="1185" height="630" alt="A panorama with the cyclist still in it." loading="lazy">
+          <figcaption>In this shot, the cyclist waits for more than half the time and then rides off. Even the motion mask leaves a copy behind, because nothing moved while the cyclist waited. Keep filming for a while after the subject has left, or cut off most of the wait before you open the video.</figcaption>
+        </figure>
+      </div>
+
+      <div class="setting" id="projection">
+        <h3>Projection</h3>
+        <p class="where">App: Camera tracking › Projection · Command line: <code>--projection</code> · Needs a solver ending in BA · Default: Auto</p>
+        <p>A turning camera sees the scene as if from the middle of a globe. Putting that on a flat picture always bends something, just as with a map of the world.</p>
+        <div class="shots">
+          <figure class="shot" data-name="Planar">
+            <img src="../img/shape-planar.webp" width="1400" height="684" alt="A panorama that grows larger and more slanted toward the right." loading="lazy">
+            <figcaption><strong>Planar.</strong> Keeps straight lines straight, but stretches things more and more the further the camera turns. This shot turns less than 40°. At 70°, it would be unusable. <code>planar</code></figcaption>
+          </figure>
+          <figure class="shot" data-name="Cylindrical">
+            <img src="../img/shape-cylindrical.webp" width="1400" height="551" alt="An evenly sized, level panorama with curved top and bottom edges." loading="lazy">
+            <figcaption><strong>Cylindrical.</strong> Like the panorama mode of a phone. Everything keeps its natural size, but long straight lines can curve. <code>cylindrical</code></figcaption>
+          </figure>
+        </div>
+        <p><strong>Auto</strong> uses the cylinder when the camera turns more than 45°, and the flat picture otherwise. Affine LK always uses the flat one. If a shorter pan looks stretched like the first picture, choose Cylindrical yourself.</p>
+      </div>
+
+      <div class="setting" id="refine">
+        <h3>Refine alignment against the canvas</h3>
+        <p class="where">App: Panorama › Refine alignment against the canvas · Command line: <code>--polish-to-canvas</code> · Default: off</p>
+        <p>Compares each frame with the panorama so far and nudges it by up to two pixels. Try it if you see small breaks or doubled edges. The pictures below show what does <em>not</em> line up: the brighter the line, the bigger the difference. In this shot, the camera also slides sideways past a row of posts.</p>
+        <div class="compare" data-label="Alignment">
+          <div class="stack">
+            <figure class="shot" data-name="Off">
+              <img src="../img/seam-off.webp" width="989" height="660" alt="Glowing outlines around the posts, the lighthouse, the houses and the flowers." loading="lazy">
+              <figcaption><strong>Off.</strong> The posts glow, and so do the lighthouse, the houses and the grass.</figcaption>
+            </figure>
+            <figure class="shot" data-name="Refine alignment">
+              <img src="../img/seam-polish.webp" width="989" height="660" alt="Only the posts glow brightly. The rest is nearly black." loading="lazy">
+              <figcaption><strong>Refine alignment.</strong> The scenery fits much better now. The posts still do not, because near and far things cannot both be fixed by one nudge.</figcaption>
+            </figure>
+            <figure class="shot" data-name="Correct parallax">
+              <img src="../img/seam-mesh.webp" width="989" height="660" alt="The posts on the right glow less. The grass glows a little more." loading="lazy">
+              <figcaption><strong>Correct parallax.</strong> The posts on the right fit better, those on the left do not, and the scenery is no better than with both options off.</figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting" id="parallax">
+        <h3>Correct parallax (experimental)</h3>
+        <p class="where">App: Camera tracking › Correct parallax (experimental) · Command line: <code>--mesh</code> · Needs a solver ending in BA · Default: off</p>
+        <p>When the camera moves sideways instead of only turning, near things shift more than far ones. This is called parallax. You can see it by closing one eye at a time. This option bends each frame slightly on a grid of 16 by 9 cells to line up both.</p>
+        <p>The third picture above shows a typical result: a little better in some places, no better in others. It can only help with shifts of a few pixels. Turning on the spot while filming works far better.</p>
+      </div>
+
+      <div class="setting" id="exposure">
+        <h3>Match exposure across the canvas</h3>
+        <p class="where">App: Panorama › Match exposure across the canvas · Default: on</p>
+        <p>Evens out light and dark patches. It has <a href="exposure.html">a page of its own</a>.</p>
+      </div>
+    </section>
+
+    <section id="limits" aria-labelledby="limits-title">
+      <h2 id="limits-title">Limits</h2>
+      <ul>
+        <li>A very large panorama is scaled down so that it takes at most 2 GiB of memory.</li>
+        <li>The clean-up step looks at fewer frames when they are large: about 24 at 1080p and 6 at 4K. If something does not disappear from a 4K shot, try a smaller copy.</li>
+      </ul>
+    </section>
+
+    <nav class="pager" aria-label="Phases">
+      <a rel="prev" href="exposure.html">← Match exposure</a>
+      <a rel="next" href="subject.html">Find subject →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="../">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="../config.js"></script>
+  <script src="../site.js"></script>
+  <script src="../compare.js"></script>
+</body>
+</html>
