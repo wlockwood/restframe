@@ -54,6 +54,20 @@
       <h1 id="title">Living panoramas from moving shots.</h1>
       <p class="lede">Restframe makes panogifs: it follows your camera through a shot, holds the scenery still, reveals it as the camera moves, and plays the live picture on top. Save the result as a GIF, a video or a set of pictures.</p>
 
+      <figure class="shot">
+        <video id="sunset" src="img/demo-sunset.mp4" poster="img/demo-sunset-poster.webp" width="1600" height="380" controls loop muted playsinline preload="metadata" aria-label="A sunset coastline appears from left to right as the camera turns to follow birds gliding over the sea. The scenery it has passed stays still."></video>
+        <figcaption>Made by Restframe from an ordinary video of birds at sunset. The camera turned to follow them. Restframe held the coast still and kept everything the camera had already passed. Original clip: <a href="https://mixkit.co/free-stock-video/seabird-flying-over-water-1926/">Mixkit</a>.</figcaption>
+      </figure>
+
+      <div class="actions">
+        <a class="button" href="start.html">Build Restframe from source</a>
+        <span class="note">There are no ready-made downloads yet, so installing means compiling it with Rust.</span>
+      </div>
+    </section>
+
+    <section id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <p>The main mode is called <strong>Panogif</strong>, and Restframe opens in it. It suits a single continuous shot in which the camera turns or pans.</p>
       <figure class="viewer">
         <svg id="demo" viewBox="0 0 1000 460" role="img" aria-labelledby="demo-title demo-desc">
           <title id="demo-title">Illustration of the panogif effect</title>
@@ -125,16 +139,6 @@
         </div>
         <figcaption>An illustration drawn for this page, not output from Restframe. The bright box is the current video frame. Behind it is the panorama revealed so far, and the striped area is not yet revealed.</figcaption>
       </figure>
-
-      <div class="actions">
-        <a class="button" href="start.html">Build Restframe from source</a>
-        <span class="note">There are no ready-made downloads yet, so installing means compiling it with Rust.</span>
-      </div>
-    </section>
-
-    <section id="how" aria-labelledby="how-title">
-      <h2 id="how-title">How it works</h2>
-      <p>The main mode is called <strong>Panogif</strong>, and Restframe opens in it. It suits a single continuous shot in which the camera turns or pans.</p>
       <ol class="steps">
         <li>
           <h3>Track the camera</h3>
@@ -199,5 +203,11 @@
   <script src="config.js"></script>
   <script src="site.js"></script>
   <script src="demo.js"></script>
+  <script>
+    // Play the sunset clip by itself, unless the visitor prefers less motion.
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      document.getElementById("sunset").play().catch(function () {});
+    }
+  </script>
 </body>
 </html>
