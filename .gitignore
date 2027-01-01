@@ -3,3 +3,6 @@ Cargo.lock
 *.ofx.bundle
 /scratch/
 *.mp4
+# The example clips on the site are part of it.
+!/site/img/*.mp4
+__pycache__/

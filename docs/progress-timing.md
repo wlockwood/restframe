@@ -54,6 +54,10 @@ To measure other videos or settings:
 cargo run --release --example batch_timing -- <output folder> ml-ba ml mp4 a.mp4 b.mp4
 ```
 
+### Cost of showing the work
+
+Pictures of the work are made only while a view asks for them. Three pairs of runs, alternating, processed the 442-frame fireworks clip with KLT and the medoid to H.264. The median time without decoding was 20.2 s with nobody watching and 19.9 s with the pictures on, so any cost is within the variation between runs. This covers making the pictures but not drawing them in the window. Set `RESTFRAME_WATCH=1` to turn them on in `batch_timing`.
+
 ## Previews and single exports
 
 The reference run used a Ryzen 9 9950X on Windows. It pre-rendered 24 frames from a 36-frame 960 × 540 procedural clip and a 60-frame 720 × 1280 portrait excerpt of the local fireworks footage. Each solve used the entire excerpt for tracking, and the exported range contained 24 frames. The reference excerpt began at 0 seconds. A second excerpt beginning at 7 seconds was used to check the calibrated estimates.

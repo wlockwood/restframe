@@ -10,7 +10,7 @@
 #   Linux   Contents/Linux-x86-64/Restframe.ofx
 #
 # Usage:
-#   ./packaging/install.sh                  # system-wide (may need sudo)
+#   ./packaging/install.sh                  # system-wide, if you can write there
 #   ./packaging/install.sh ~/OFX            # per-user; then set OFX_PLUGIN_PATH
 #   SKIP_BUILD=1 ./packaging/install.sh     # reuse an existing target/release build
 
@@ -44,17 +44,23 @@ esac
 
 DEST="${1:-$DEFAULT_DEST}"
 
+UNIVERSAL=0
+BUILT="$ROOT/target/release/$LIB"
+if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+  UNIVERSAL=1
+  BUILT="$ROOT/target/universal-$LIB"
+fi
+
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo "==> Building release cdylib"
   cd "$ROOT"
   # The plugin only does border fill, so it leaves out the default ML feature.
-  if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+  if [[ "$UNIVERSAL" == "1" ]]; then
     # A universal binary keeps one bundle working on both Apple Silicon and
     # Intel hosts. Drop the x86_64 half if you only ship to your own machine.
     rustup target add x86_64-apple-darwin aarch64-apple-darwin >/dev/null 2>&1 || true
     cargo build --release --no-default-features --target aarch64-apple-darwin
     cargo build --release --no-default-features --target x86_64-apple-darwin
-    BUILT="$ROOT/target/universal-$LIB"
     lipo -create -output "$BUILT" \
       "$ROOT/target/aarch64-apple-darwin/release/$LIB" \
       "$ROOT/target/x86_64-apple-darwin/release/$LIB"
@@ -62,11 +68,11 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     # x86-64-v2 (SSE4.2) is a safe floor for any machine running Resolve and
     # lets LLVM widen the bilinear kernels. Use target-cpu=native for a
     # machine-local build.
-    RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v2}" cargo build --release --no-default-features
-    BUILT="$ROOT/target/release/$LIB"
+    if [[ "$(uname -m)" == "x86_64" ]]; then
+      export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v2}"
+    fi
+    cargo build --release --no-default-features
   fi
-else
-  BUILT="$ROOT/target/release/$LIB"
 fi
 
 [[ -f "$BUILT" ]] || { echo "Not found: $BUILT" >&2; exit 1; }
@@ -87,10 +93,10 @@ if ! mkdir -p "$DEST" 2>/dev/null || [[ ! -w "$DEST" ]]; then
 
 Cannot write to $DEST.
 
-Either re-run with sudo:
-    sudo ./packaging/install.sh
+The plugin is built. Either copy it there with sudo:
+    sudo mkdir -p "$DEST" && sudo cp -R "$STAGE" "$DEST/"
 or install per-user and point the host at it:
-    ./packaging/install.sh "\$HOME/OFX"
+    SKIP_BUILD=1 ./packaging/install.sh "\$HOME/OFX"
     export OFX_PLUGIN_PATH="\$HOME/OFX"
 EOF
   exit 1

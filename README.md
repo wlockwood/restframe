@@ -1,6 +1,8 @@
-# Restframe — Panogif and experimental border fill
+![Restframe](assets/restframe-logo.svg)
 
-Restframe opens in **Panogif** mode. It tracks a camera shot, gradually reveals a stationary panorama and places the current frame or moving subject over it. The GUI and CLI share the same renderer.
+# Restframe — Living panoramas from moving shots.
+
+Restframe makes **panogifs** (living panoramas) and opens in **Panogif** mode. It tracks a camera shot, gradually reveals a stationary panorama and places the current frame or moving subject over it. The GUI and CLI share the same renderer.
 
 **Border Fill (experimental)** reconstructs uncovered edges after rotation or stabilization using nearby video frames. The DaVinci Resolve OpenFX plugin continues to provide border fill only.
 
@@ -56,12 +58,13 @@ Then install the bundle into your system or user OpenFX directory:
 ```
 
 ```bash
-# macOS / Linux — system-wide install:
-sudo ./packaging/install.sh
-
-# ...or per-user:
+# macOS / Linux — build into your own folder (without sudo, which usually cannot find Rust):
 ./packaging/install.sh ~/OFX
-export OFX_PLUGIN_PATH=~/OFX
+
+# Then copy it to where Resolve looks. macOS:
+sudo mkdir -p /Library/OFX/Plugins && sudo cp -R ~/OFX/Restframe.ofx.bundle /Library/OFX/Plugins/
+# Linux:
+sudo mkdir -p /usr/OFX/Plugins && sudo cp -R ~/OFX/Restframe.ofx.bundle /usr/OFX/Plugins/
 ```
 
 ### 3. Tests & Micro-Benchmarks
@@ -94,6 +97,7 @@ The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ON
 | Whole panorama from the start | Shows the finished canvas on every frame and plays the current frame over it. Off by default, so the canvas is revealed as the camera moves. In the CLI, pass `--full-canvas`. |
 | Trim for loop | Cuts the export to the frames that loop with the least visible jump. It compares the finished output, including a few frames either side of the jump so that motion carries on in the same direction, and prefers longer loops. A loop is at least a quarter of the shot, or one second. The whole panorama shows throughout. Restframe reports the frames it chose and how visible the jump is: a shot that never returns to where it was stays nearly whole, with a jump. In the CLI, pass `--trim-for-loop`; `--start-frame` and `--end-frame` limit the search. |
 | Crop to the subject | Shows only the part of the canvas the subject passes through. The crop covers the whole shot and does not move. Off by default. **Breathing room** sets the space on each side as a percentage of the subject's size in one frame, so it means the same at any resolution. Lower is tighter. The default is 25%. In the CLI, pass `--crop-to-subject` or `--crop-room 40`. |
+| Crop by hand | Keeps the part of the finished panorama that you choose. The preview shows the whole canvas with a frame over it. Drag the edges or corners, drag inside to move it, or type the numbers in the side panel. Enter or **Done** keeps the crop and Esc goes back to the previous one. Exports save exactly the framed part, in every format, with even sides where the canvas allows. The crop stays put for the whole clip and is removed when you open another one. It replaces **Crop to the subject**, which it can start from, and batches leave it out. Only in the GUI. |
 | Live frame | Full box preserves the frame. Feathered box softens its edges. Subject cutout and Subject + viewfinder work best with a clean plate. |
 | Overlay | Tracks shows accepted points in green and rejected points in red. Matte shows subject opacity. Seam difference amplifies misalignment and exposure changes. Overlays also appear in exports. |
 | Refine alignment | Optional translation refinement against the revealed background, capped at two pixels per axis. |
@@ -102,7 +106,23 @@ The default solver is **SuperPoint + LightGlue + BA** when the [ML models and ON
 
 Camera analysis uses the entire shot, including frames outside the export range. Unsupported poses leave the accumulated background visible. Split unrelated shots before processing. The canvas has a 2 GiB limit. Clean plates sample up to 31 evenly spaced frames within a separate 192 MiB source cache. Every reachable frame contributes to reveal timing. If the background is never visible, a real observed color remains.
 
-The subject is whatever moves against the still scene, which works for people, animals, vehicles or fireworks. If MODNet is installed, its people mask is also used, and it finds a person who holds still. If several things move, the crop keeps the largest areas of movement. If nothing stands out, Restframe says so and shows the whole canvas.
+The subject is whatever moves against the still scene, which works for people, animals, vehicles or fireworks. If MODNet is installed, its people mask is used where it follows the movement, so ropes, shadows and bystanders do not widen the crop, and where a person holds still. If several things move, the crop keeps the largest areas of movement. If nothing stands out, Restframe says so and shows the whole canvas.
+
+### Watching the work
+
+While Restframe prepares a preview, exports or runs a batch, it shows what it is working on. Every picture comes from the job itself:
+
+| Phase | Picture |
+|---|---|
+| Decode, Read tracking frames | The frame being read. |
+| Track camera | The frame with the points being followed. Green dots are used, and rose crosses are ignored. Affine LK shows two neighboring frames laid over each other instead. |
+| Match revisits | Two frames of the same place laid over each other. Orange is the earlier frame, blue is the later one, and gray is where they match. |
+| Optimize camera path | The same overlay at full detail as each step lines the frames up. In a wide enough view, a map also shows the path before (dashed) and now (solid). |
+| Build panorama | Each frame landing on the canvas, then the background being refined. |
+| Find loop | Each frame as it will look, then the start of the chosen loop laid over its end. The timeline marks the part that is kept. |
+| Render and write | The finished frames. |
+
+Exports and batches show a small picture in the sidebar. **Enlarge** moves it to the main view, and **Show the work** turns it off. The work never waits for the pictures.
 
 ### CLI example
 
@@ -111,6 +131,14 @@ cargo build --release --features cli --bin restframe-cli
 target/release/restframe-cli --video shot.mp4 --track-solver klt-ba --projection auto --canvas-mode motion-masked --live-mode subject --output-file result.mp4
 python tools/tracker_lab/render_grid.py shot.mp4 scratch/comparison
 ```
+
+`--mode panorama` makes one still picture of the scene instead, as PNG, TIFF or JPEG:
+
+```sh
+restframe-cli --dir burst --mode panorama --output-file scene.tif
+```
+
+`--fps` sets how fast images play. A video keeps its own rate without it. With it, the video keeps its speed, and frames are dropped or repeated.
 
 Use `--help` for all choices, including `--full-canvas`, `--no-lens-correction`, `--mesh`, `--polish-to-canvas` and `--diagnostic`. The comparison script writes four labeled solver renders into a synchronized grid with FFmpeg. Use a dedicated output directory because rerunning replaces those files.
 
@@ -134,7 +162,12 @@ restframe-cli --videos a.mp4 b.mov --output-dir results --format gif
 
 ### ML models and GPU
 
-Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `RESTFRAME_MODELS_DIR`. By default Restframe checks the platform data directory under `restframe/models`, such as `%LOCALAPPDATA%\restframe\models` on Windows. Model weights and runtime binaries are separate downloads.
+Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (1.22 or newer). Supply trusted ONNX exports through `--ml-models-dir` or `RESTFRAME_MODELS_DIR`. By default Restframe checks for a `models` folder beside the program or one folder up, and then the platform data directory under `restframe/models`, such as `%LOCALAPPDATA%\restframe\models` on Windows. Model weights and runtime binaries are separate downloads. This script downloads the three tested models to that folder and prepares them:
+
+```sh
+python -m pip install onnx
+python tools/get_models.py
+```
 
 | Graph | Expected tensors |
 |---|---|
@@ -144,7 +177,9 @@ Set `ORT_DYLIB_PATH` to the ONNX Runtime shared library (API 20 or newer). Suppl
 
 `--track-solver ml-ba` combines keyframe inference with KLT. `--canvas-mode ml` uses MODNet. Missing models disable the corresponding GUI choice. CLI requests fall back to KLT tracking or the medoid canvas with a warning. Both are on by default when installed. To turn them off, pass `--track-solver klt-ba --canvas-mode medoid` or choose those in the GUI.
 
-Tested sources: `superpoint.onnx` and `superpoint_lightglue_fused_cpu.onnx` from [LightGlue-ONNX v1.0.0](https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0), and `onnx/model.onnx` from [Xenova/modnet](https://huggingface.co/Xenova/modnet) saved as `modnet.onnx`. Rename the LightGlue file to `lightglue_sp.onnx`, and rename its graph outputs `matches0` and `mscores0` to `matches` and `mscores` (for example with the `onnx` Python package). Despite its name, this matcher also runs on CUDA. Check each model's license before use.
+Tested sources: `superpoint.onnx` and `superpoint_lightglue_fused_cpu.onnx` from [LightGlue-ONNX v1.0.0](https://github.com/fabio-sim/LightGlue-ONNX/releases/tag/v1.0.0), and `onnx/model.onnx` from [Xenova/modnet](https://huggingface.co/Xenova/modnet) saved as `modnet.onnx`. The script does the following, which you can also do by hand. Rename the LightGlue file to `lightglue_sp.onnx`, and rename its graph outputs `matches0` and `mscores0` to `matches` and `mscores` (for example with the `onnx` Python package). Despite its name, this matcher also runs on CUDA. Check each model's license before use.
+
+Restframe matches the 512 strongest SuperPoint points of each frame. DirectML and QNN compile a model again whenever its input size changes, which took far longer than the matching itself. On those devices frames with fewer points are filled up with blank ones, and the sizes are set when the model is opened. That works for inputs whose dimensions are named as in the sources above: `num_keypoints0` and `num_keypoints1`, `height` and `width`. With other names it still runs, but more slowly.
 
 #### CUDA (NVIDIA GPUs)
 
@@ -155,10 +190,30 @@ Restframe tries CUDA first and falls back to the CPU with a message. On Windows,
 
 This was tested with ONNX Runtime 1.32.0 and an RTX 4070 Ti. A 150-frame 720×1280 export with `--track-solver ml-ba --canvas-mode ml` took about 5.5 s with CUDA and 15.5 s on a Ryzen 9 9950X CPU.
 
+#### One release for x64 and ARM64
+
+`.\packaging\build_win_release.ps1` builds both and writes `target\windows-release\restframe-<version>-windows.zip`. `Restframe.cmd` in the zip starts the version that matches the processor. FFmpeg, ONNX Runtime and the models are not included.
+
+To include ML, download `Microsoft.ML.OnnxRuntime.DirectML` and `Microsoft.AI.DirectML` from NuGet, then pass `-ModelsDir <folder> -Nupkg <both files>`. That writes `restframe-<version>-windows-ml.zip`, which needs nothing else but FFmpeg. Check each model's license before you give it to anybody else.
+
+#### Windows on ARM64 (NPU and GPU)
+
+Build the native ARM64 GUI and CLI with ML enabled using `.\packaging\build_win_arm64.ps1` (or directly with `cargo build --release --target aarch64-pc-windows-msvc --features gui --bin restframe-gui --bin restframe-cli`). When cross-compiling from an x64 Windows PC, install Visual Studio's C++ ARM64 build tools component.
+
+Drop the Windows ARM64 ONNX Runtime DLLs beside `restframe-gui.exe` and `restframe-cli.exe` (or pass `-Nupkg` / `-RuntimeDir` to `build_win_arm64.ps1`, or point `ORT_DYLIB_PATH` at `onnxruntime.dll`):
+
+- **Qualcomm Snapdragon NPU & Adreno GPU (QNN):** download `Microsoft.ML.OnnxRuntime.QNN` (or `Qualcomm.ML.OnnxRuntime.QNN`) from NuGet (a `.nupkg` is a zip archive) and extract `runtimes/win-arm64/native/` (`onnxruntime.dll`, `QnnHtp.dll`, `QnnGpu.dll`, `QnnSystem.dll`, `QnnHtpPrepare.dll`, and the `QnnHtpV*` libraries). By default Restframe tries the Hexagon NPU (`QnnHtp.dll`, FP16) first, then the Adreno GPU (`QnnGpu.dll`), then the CPU. Fixed-shape `modnet.onnx` maps cleanly to the NPU, whereas dynamic-shape graphs (`superpoint.onnx` and `lightglue_sp.onnx`) may fall back to GPU or CPU depending on your QNN/ONNX Runtime version.
+- **DirectML (any Windows DirectX 12 GPU, ARM64 or x64):** extract `runtimes/win-arm64/native/onnxruntime.dll` from `Microsoft.ML.OnnxRuntime.DirectML` and `DirectML.dll` from `Microsoft.AI.DirectML` (`runtimes/win-arm64/native/` or `bin/arm64-win/`) into the same folder. Restframe preloads the bundled `DirectML.dll` before loading ONNX Runtime and enables the sequential, non-memory-pattern session options DirectML requires.
+- **DirectML with masks on the Snapdragon NPU:** keep the DirectML files above, ONNX Runtime 1.24.1 or newer, and add a folder named `npu` inside the models folder. MODNet then runs on the NPU, while SuperPoint and LightGlue stay on the GPU. If the NPU does not work, Restframe uses the GPU. The folder needs:
+  - from `runtimes/win-arm64/native/` in the NuGet package `Qualcomm.ML.OnnxRuntime.QNN` 2.x: `onnxruntime_providers_qnn.dll`, `QnnHtp.dll`, `QnnSystem.dll`, `QnnHtpV73Stub.dll`, `libQnnHtpV73Skel.so` and `libqnnhtpv73.cat`
+  - `modnet.onnx` compiled for the chip with `packaging/compile_npu_model.py`, which is set up for the Snapdragon X Elite
+
+`restframe-cli --ml-check` times the tracking models and MODNet on each device, and compares the masks with the CPU's. If the CPU is faster, set `RESTFRAME_ML_DEVICE=cpu`. The NPU path has been checked in Qualcomm's emulator, not yet on a real NPU.
+
 | Variable | Effect |
 |---|---|
-| `RESTFRAME_ML_DEVICE=cpu` | Skip CUDA. |
-| `RESTFRAME_ML_THREADS=<n>` | ONNX Runtime threads. The default is 2 with CUDA. On CPU it is three quarters of the physical cores, from 2 to 12. A core count chosen in the GUI's **Settings** overrides this on CPU. |
+| `RESTFRAME_ML_DEVICE` | Select the inference backend: `auto` (default: the `npu` folder for MODNet, then CUDA, then QNN NPU/GPU, then DirectML GPU, then CPU), `cpu`, `cuda`, `gpu`, `npu`, `qnn` / `qnn-npu`, `qnn-gpu`, `directml` / `dml`, or `directml-npu`. |
+| `RESTFRAME_ML_THREADS=<n>` | ONNX Runtime threads. The default is 2 on GPU/NPU. On CPU it is three quarters of the physical cores, from 2 to 12. A core count chosen in the GUI's **Settings** overrides this on CPU. |
 
 ### Experimental border fill
 
@@ -173,6 +228,8 @@ Switch to **Border Fill (experimental)** for rotation, zoom, temporal search, wi
   - **Animated GIF (`.gif`)**: 2-pass differential palette optimization (`palettegen` + `paletteuse`) for crystal-clear looping Panogif animations.
   - **Video Containers**: MP4 (H.264 / AAC), MP4 (H.265 / AAC), QuickTime MOV (ProRes 422 HQ / PCM Audio) with audio stream multiplexing.
   - **Image Sequences**: Lossless PNG, high-quality JPEG, and uncompressed TIFF.
+
+In the app, an export uses the camera path, panorama, subject and loop that the preview has already worked out. If the preview is still working on them, the export waits and shows that progress as its own. Settings changed since then only repeat the steps they affect. **Re-fold canvas** starts over for both. Batches, the CLI, and Affine LK with the other Panogif options at their defaults work everything out themselves.
 
 ---
 
@@ -207,15 +264,15 @@ restframe = { path = "path/to/restframe" }
 | **Rotation** | `rotation` | Counter-clockwise rotation angle in degrees. |
 | **Scale & Pan** | `scale`, `panX`, `panY` | Zoom factor and horizontal/vertical canvas translation. |
 | **Motion Mode** | `motionMode` | `Hybrid`: LK optical flow seeded with analytic estimate (recommended).<br>`Estimated`: Pure optical flow tracking.<br>`Analytic`: Direct geometric curves. |
-| **Temporal Window** | `temporalWindow` | Maximum search radius in frames for temporal donors ($0\dots 32$). |
+| **Temporal Window** | `temporalWindow` | Maximum search radius in frames for temporal donors ($0\dots 30$). |
 | **Search Future Frames** | `useFuture` | Searches forward in time ($T+k$) as well as backward ($T-k$). |
 | **Match Exposure** | `matchExposure` | Measures linear-light channel gains between frames to eliminate brightness drift. |
-| **Temporal Decay** | `temporalDecay` | Recency weight falloff ($0.50\dots 1.00$) for temporal frame contributions. |
+| **Temporal Decay** | `temporalDecay` | Recency weight falloff ($0.05\dots 1.00$) for temporal frame contributions. |
 | **Panorama Span** | `panoramaSpan` | Number of frames composited into the multi-frame background canvas ($0\dots 480$). |
 | **First-Writer Weight** | `panoramaFirstWriter` | `0.0` = Pure consensus average across all frames.<br>`1.0` = First writer wins completely (sharpest reference pixels). |
 | **Border Source** | `borderSource` | Blend balance between streaming nearest frames (`0.0`) and panorama consensus (`1.0`). |
-| **Ghost Rejection** | `ghostThreshold` | Maximum allowed luma deviation to discard transient foreground moving objects ($0.01\dots 1.00$). |
-| **Seam Feather** | `featherWidth` | Alpha blend transition width in pixels across native footage seams. |
+| **Ghost Rejection** | `ghostThreshold` | Maximum allowed luma deviation to discard transient foreground moving objects ($0.00\dots 1.00$). |
+| **Seam Feather** | `featherWidth` | Width in pixels over which each contributing frame fades out towards its edge. |
 | **Fallback Infill** | `fallbackFill` | `Diffuse`: Harmonic boundary PDE diffusion (soft, directionless).<br>`Extend`: Nearest Voronoi pixel stretch.<br>`Mirror`: Seam reflection.<br>`Transparent`: Zero alpha for downstream comp. |
 | **Diagnostic View** | `debugView` | `Off`, `FillMask` (green filled / magenta hole), `TemporalDepth` (heatmap), `BorderOrigin` (source path). |
 
@@ -237,7 +294,7 @@ render -+-- consecutive links W(n -> n+1) --> chained camera path
         |                                             |
         |                          Border Source blends the two
         |                                             v
-        +--------------------------------------> resolve: seam blend,
+        +--------------------------------------> resolve: choose source,
                                                   fallback, single blit
 ```
 
@@ -283,6 +340,7 @@ render -+-- consecutive links W(n -> n+1) --> chained camera path
 | [`src/instance.rs`](src/instance.rs) | Per-instance scratch arena and cross-render link cache. |
 | [`src/image.rs`](src/image.rs) | Typed buffer views `ImageView`, `RowWriter`, bilinear samplers. |
 | [`src/math.rs`](src/math.rs) | Projective matrix `Mat3`, vector `Vec2`, 6×6 linear system solver. |
+| [`src/viewer.rs`](src/viewer.rs) | Pictures of the work in progress, made only while something displays them. |
 | [`src/bin/restframe_gui/`](src/bin/restframe_gui/) | Standalone desktop GUI application with eframe/egui. |
 | [`examples/bench.rs`](examples/bench.rs) | Micro-benchmarks for 1080p and 4K kernel throughput. |
 | [`tests/`](tests/) | End-to-end integration test suites for pipeline and panorama fill. |
