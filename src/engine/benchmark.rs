@@ -84,11 +84,11 @@ impl AlignedBuf {
 
     fn fill_incompressible(&mut self, seed: u64) {
         let mut x = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
-        for word in self.as_mut_slice().chunks_exact_mut(8) {
+        for word in self.as_mut_slice().as_chunks_mut::<8>().0 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            word.copy_from_slice(&x.to_le_bytes());
+            *word = x.to_le_bytes();
         }
     }
 }
@@ -222,11 +222,12 @@ struct ClipEstimate {
 
 fn estimate_clip_klt(s: &BenchSummary) -> Option<ClipEstimate> {
     let frames = 300.0;
-    let mut components = Vec::new();
-    components.push(("camera tracking (klt-ba)", frames / s.klt_fps?.max(0.01)));
-    components.push(("clean plate (medoid)", frames / s.plate_fps?.max(0.01)));
-    components.push(("panorama render", frames / s.render_fps?.max(0.01)));
-    components.push(("PNG frame decode", frames / s.png_decode_fps?.max(0.01)));
+    let mut components = vec![
+        ("camera tracking (klt-ba)", frames / s.klt_fps?.max(0.01)),
+        ("clean plate (medoid)", frames / s.plate_fps?.max(0.01)),
+        ("panorama render", frames / s.render_fps?.max(0.01)),
+        ("PNG frame decode", frames / s.png_decode_fps?.max(0.01)),
+    ];
     if let Some(write_mb_s) = s.disk_write_mb_s.filter(|v| *v > 0.1) {
         // ~2 MB per unpacked fast-compressed 1080p frame pair (PNG + PGM).
         components.push(("temp frame writes", (frames * 2.0) / write_mb_s));
@@ -244,13 +245,14 @@ fn estimate_clip_klt(s: &BenchSummary) -> Option<ClipEstimate> {
 fn estimate_clip_ml(s: &BenchSummary) -> Option<ClipEstimate> {
     let (detect_ms, match_ms, mask_ms) = (s.ml_detect_ms?, s.ml_match_ms?, s.ml_mask_ms?);
     let frames = 300.0;
-    let mut components = Vec::new();
-    // ~34 keyframe pairs for a 300-frame clip (matching engine::timing's stride ~9).
-    components.push(("AI tracking (ml-ba)", 34.0 * (detect_ms + match_ms) / 1000.0));
-    components.push(("AI masking (MODNet)", frames * mask_ms / 1000.0));
-    components.push(("clean plate (base)", frames / s.plate_fps?.max(0.01)));
-    components.push(("panorama render", frames / s.render_fps?.max(0.01)));
-    components.push(("PNG frame decode", frames / s.png_decode_fps?.max(0.01)));
+    let mut components = vec![
+        // ~34 keyframe pairs for a 300-frame clip (matching engine::timing's stride ~9).
+        ("AI tracking (ml-ba)", 34.0 * (detect_ms + match_ms) / 1000.0),
+        ("AI masking (MODNet)", frames * mask_ms / 1000.0),
+        ("clean plate (base)", frames / s.plate_fps?.max(0.01)),
+        ("panorama render", frames / s.render_fps?.max(0.01)),
+        ("PNG frame decode", frames / s.png_decode_fps?.max(0.01)),
+    ];
     if let Some(write_mb_s) = s.disk_write_mb_s.filter(|v| *v > 0.1) {
         components.push(("temp frame writes", (frames * 2.0) / write_mb_s));
     }

@@ -186,8 +186,7 @@ fn even_len(desired: f64, least: i32, max_len: i32) -> i32 {
     }
     let max_even = max_len & !1;
     let min_even = ((least + 1) & !1).clamp(2, max_even);
-    let rounded = ((desired.round() as i32 + 1) & !1).clamp(min_even, max_even);
-    rounded
+    ((desired.round() as i32 + 1) & !1).clamp(min_even, max_even)
 }
 
 /// Fit a rectangle with aspect `ratio` centered around `target` inside `canvas`.

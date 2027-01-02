@@ -382,6 +382,7 @@ impl BatchPanel {
     }
 
     /// Draws the panel. Returns true when the user wants to go back.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -530,9 +531,7 @@ impl BatchPanel {
                 .collect();
             ui.add_space(2.0);
             if let Some(total_est) = estimate::sum_estimates(&estimates) {
-                let label = if pending {
-                    format!("Estimated total ({}/{ready} measured)", estimates.len())
-                } else if estimates.len() < ready {
+                let label = if pending || estimates.len() < ready {
                     format!("Estimated total ({}/{ready} measured)", estimates.len())
                 } else {
                     "Estimated total".to_string()
