@@ -83,6 +83,10 @@ impl ExportFormat {
         matches!(self, Self::Mp4H264 | Self::Mp4H265 | Self::Mp4Av1)
     }
 
+    pub fn uses_rgb24_pipe(&self) -> bool {
+        matches!(self, Self::MovProRes)
+    }
+
     fn video_codec(self) -> Option<VideoCodec> {
         match self {
             Self::Mp4H264 => Some(VideoCodec::H264),
@@ -793,6 +797,7 @@ fn export_frames(
         }
         Some(frame)
     } else { None };
+    let first_serial = if first.is_some() { scratch.canvas_serial } else { 0 };
     timing.enter(Stage::Writing);
     let (width,height) = first.as_ref().map_or_else(
         || (sequence.width(),sequence.height()), |fb| (fb.width,fb.height));
@@ -827,6 +832,7 @@ fn export_frames(
 
     // Declared before the encoder, which has to close the file first.
     let pipe_yuv420p = is_video && config.format.uses_yuv420p_pipe();
+    let pipe_rgb24 = is_video && config.format.uses_rgb24_pipe();
     let (pipe_w, pipe_h) = if pipe_yuv420p {
         if scaled { (out_w, out_h) } else { ((width + 1) & !1, (height + 1) & !1) }
     } else if scaled {
@@ -834,9 +840,17 @@ fn export_frames(
     } else {
         (width, height)
     };
-    let pipe_pix_fmt = if pipe_yuv420p { "yuv420p" } else { "rgba" };
+    let pipe_pix_fmt = if pipe_yuv420p {
+        "yuv420p"
+    } else if pipe_rgb24 {
+        "rgb24"
+    } else {
+        "rgba"
+    };
     let pipe_frame_bytes = if pipe_yuv420p {
         (pipe_w as usize) * (pipe_h as usize) * 3 / 2
+    } else if pipe_rgb24 {
+        (pipe_w as usize) * (pipe_h as usize) * 3
     } else {
         (pipe_w as usize) * (pipe_h as usize) * 4
     };
@@ -859,7 +873,7 @@ fn export_frames(
             .arg("-s")
             .arg(format!("{}x{}", pipe_w, pipe_h))
             .arg("-framerate")
-            .arg(format!("{:.6}", fps))
+            .arg(format!("{:.6}", if cap_fps { out_fps } else { fps }))
             .arg("-i")
             .arg("-");
 
@@ -881,10 +895,8 @@ fn export_frames(
         }
 
         let mut vf_parts: Vec<String> = Vec::new();
-        if cap_fps {
-            vf_parts.push(format!("fps={out_fps:.6}"));
-        }
-        // Scaling happens in Rust before piping; YUV420P packing also black-pads odd dims.
+        // Frame rate decimation happens pre-render via FramePicker; scaling
+        // happens in Rust before piping; YUV420P packing black-pads odd dims.
         if !pipe_yuv420p && !scaled && (width % 2 == 1 || height % 2 == 1) {
             vf_parts.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".into());
         }
@@ -1079,15 +1091,25 @@ fn export_frames(
         ImageWriter::new(config.format, config.options.quality, out_w as usize * out_h as usize * 4)
     });
 
+    let frame_step = if cap_fps {
+        (f64::from(fps) / f64::from(out_fps)).max(1.0)
+    } else {
+        1.0
+    };
     let async_ahead = (config.params.panogif && config.start_frame < config.end_frame).then(|| {
         AsyncReadAhead::spawn(
             Arc::clone(sequence),
             config.start_frame,
-            config.end_frame + 1,
+            total,
+            frame_step,
             Arc::clone(cancel_flag),
         )
     });
     let mut resize_scratch = FrameBuffer::new(0, 0);
+    let mut has_scaled_master = false;
+    let mut yuv_master = Vec::new();
+    let mut has_yuv_master = false;
+    let mut last_packed_serial: Option<u64> = None;
     let mut picker = FramePicker::new(fps, out_fps);
     let mut animation = match (&partial, &encoded_frames) {
         (Some(partial), Some(counter)) if is_animation => {
@@ -1114,6 +1136,16 @@ fn export_frames(
             return Err(CANCELLED.into());
         }
 
+        let rel_idx = frame_idx - config.start_frame;
+        let keep = !is_video || !cap_fps || picker.takes(rel_idx);
+        if !keep {
+            timing.advance(Stage::Rendering);
+            timing.advance(Stage::Writing);
+            report.written += 1;
+            report.send(false, None);
+            continue;
+        }
+
         let needs_render = first.is_none();
         if needs_render {
             timing.enter(Stage::Rendering);
@@ -1123,6 +1155,7 @@ fn export_frames(
         } else if !config.params.panogif {
             sequence.prefetch_around(frame_idx, config.params.temporal_window as usize + 2);
         }
+        let used_first = first.is_some();
         let out_fb = match first.take() {
             Some(fb) => RenderedFrame::Owned(fb),
             None => render_frame_ref(
@@ -1142,38 +1175,70 @@ fn export_frames(
             if (out_fb.width, out_fb.height) != (width, height) {
                 return Err(canvas_changed(frame_idx));
             }
-            if picker.takes(frame_idx - config.start_frame) {
-                let frame: &FrameBuffer = if scaled {
-                    resize_rgba8_into(&out_fb, out_w, out_h, &mut resize_scratch);
-                    &resize_scratch
-                } else {
-                    &out_fb
-                };
-                timing.enter(Stage::Writing);
-                animation.push(frame, || if cancelled() { Err(CANCELLED.into()) } else { Ok(()) })?;
-            }
-            timing.enter(Stage::Writing);
-        } else if let Some(encoder) = &mut ffmpeg_child {
-            if (out_fb.width, out_fb.height) != (width, height) {
-                return Err(canvas_changed(frame_idx));
-            }
-            let buf = match encoder.take_buffer(pipe_frame_bytes, cancel_flag, || timing.enter(Stage::Writing)) {
-                Ok(Some(buf)) => buf,
-                Ok(None) => return Err(CANCELLED.into()),
-                Err(e) => return Err(encoder.explain(&e)),
-            };
-            let mut buf = buf;
-            let src_fb: &FrameBuffer = if scaled {
+            let frame: &FrameBuffer = if scaled {
                 resize_rgba8_into(&out_fb, out_w, out_h, &mut resize_scratch);
                 &resize_scratch
             } else {
                 &out_fb
             };
+            timing.enter(Stage::Writing);
+            animation.push(frame, || if cancelled() { Err(CANCELLED.into()) } else { Ok(()) })?;
+            timing.enter(Stage::Writing);
+        } else if let Some(encoder) = &mut ffmpeg_child {
+            if (out_fb.width, out_fb.height) != (width, height) {
+                return Err(canvas_changed(frame_idx));
+            }
+            let mut buf = match encoder.take_buffer(pipe_frame_bytes, cancel_flag, || timing.enter(Stage::Writing)) {
+                Ok(Some(buf)) => buf,
+                Ok(None) => return Err(CANCELLED.into()),
+                Err(e) => return Err(encoder.explain(&e)),
+            };
+            let incremental_dirty = out_fb
+                .serial()
+                .zip(out_fb.dirty())
+                .filter(|(serial, _)| *serial > 0 && last_packed_serial == Some(serial.saturating_sub(1)))
+                .map(|(_, rects)| rects);
+            let src_fb: &FrameBuffer = if scaled {
+                if let Some(dirty_rects) = incremental_dirty.filter(|_| has_scaled_master) {
+                    for &rect in dirty_rects {
+                        let mapped = map_dirty_to_scaled(rect, (out_fb.width, out_fb.height), (out_w, out_h));
+                        resize_rgba8_region(&out_fb, out_w, out_h, &mut resize_scratch, mapped);
+                    }
+                } else {
+                    resize_rgba8_into(&out_fb, out_w, out_h, &mut resize_scratch);
+                    has_scaled_master = true;
+                }
+                &resize_scratch
+            } else {
+                &out_fb
+            };
             if pipe_yuv420p {
-                rgba_to_yuv420p(src_fb, pipe_w, pipe_h, &mut buf);
+                if let Some(dirty_rects) = incremental_dirty.filter(|_| has_yuv_master) {
+                    for &rect in dirty_rects {
+                        let yuv_rect = if scaled {
+                            map_dirty_to_scaled(rect, (out_fb.width, out_fb.height), (out_w, out_h))
+                        } else {
+                            rect
+                        };
+                        rgba_to_yuv420p_region(src_fb, pipe_w, pipe_h, &mut yuv_master, yuv_rect);
+                    }
+                } else {
+                    rgba_to_yuv420p(src_fb, pipe_w, pipe_h, &mut yuv_master);
+                    has_yuv_master = true;
+                }
+                buf.copy_from_slice(&yuv_master);
+            } else if pipe_rgb24 {
+                rgba_to_rgb24(src_fb, &mut buf);
             } else {
                 buf.copy_from_slice(src_fb.as_rgba8());
             }
+            last_packed_serial = if let Some(serial) = out_fb.serial() {
+                Some(serial)
+            } else if used_first && first_serial > 0 && first_serial == scratch.canvas_serial {
+                Some(first_serial)
+            } else {
+                None
+            };
             timing.enter(Stage::Writing);
             if let Err(e) = encoder.submit_buffer(buf) {
                 return Err(encoder.explain(&e));
@@ -1213,12 +1278,8 @@ fn export_frames(
             ExportFormat::Mp4H265 | ExportFormat::Mp4Av1 => 0.012,
             _ => 0.0045,
         };
-        let expected_encoded = if cap_fps {
-            ((total as f64) * f64::from(out_fps) / f64::from(fps)).floor().max(1.0) as usize
-        } else {
-            total
-        };
-        encoder.finish(timing, cancel_flag, expected_encoded, cap_fps, seconds_per_frame * pixels)?;
+        let expected_encoded = if cap_fps { picker.count(total) } else { total };
+        encoder.finish(timing, cancel_flag, expected_encoded, false, seconds_per_frame * pixels)?;
     }
     partial.map_or(Ok(()), PartialFile::commit)
 }
@@ -1376,7 +1437,8 @@ impl AsyncReadAhead {
     fn spawn(
         sequence: Arc<MediaSequence>,
         start_frame: usize,
-        end_exclusive: usize,
+        total: usize,
+        step: f64,
         cancel: Arc<AtomicBool>,
     ) -> Self {
         let cursor = Arc::new(AtomicUsize::new(start_frame));
@@ -1384,29 +1446,70 @@ impl AsyncReadAhead {
         let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
         let thread_cursor = Arc::clone(&cursor);
         let thread_stop = Arc::clone(&stop);
+        let end_exclusive = start_frame.saturating_add(total);
+        let decimated = step > 1.0 + 1e-6;
         let worker = thread::spawn(move || {
             crate::priority::lower_current_thread_priority();
-            let mut prefetched_through = start_frame.saturating_add(1);
-            loop {
-                if thread_stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let current = thread_cursor.load(Ordering::Relaxed);
-                let target = current.saturating_add(1 + Self::AHEAD).min(end_exclusive);
-                if prefetched_through < target {
-                    let next = prefetched_through.max(current.saturating_add(1));
-                    let batch_end = next.saturating_add(Self::BATCH).min(target);
-                    if next < batch_end {
-                        sequence.prefetch(next..batch_end);
-                        prefetched_through = batch_end;
+            if decimated {
+                let mut next_pick = 1usize;
+                let mut batch = Vec::with_capacity(Self::BATCH);
+                let pick_frame = |k: usize| start_frame.saturating_add((k as f64 * step).round() as usize);
+                loop {
+                    if thread_stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let current = thread_cursor.load(Ordering::Relaxed);
+                    let mut in_flight = 0usize;
+                    batch.clear();
+                    while next_pick < total && batch.len() < Self::BATCH {
+                        let idx = pick_frame(next_pick);
+                        if idx >= end_exclusive {
+                            next_pick = total;
+                            break;
+                        }
+                        if idx <= current {
+                            next_pick += 1;
+                            continue;
+                        }
+                        if in_flight >= Self::AHEAD {
+                            break;
+                        }
+                        batch.push(idx);
+                        next_pick += 1;
+                        in_flight += 1;
+                    }
+                    if !batch.is_empty() {
+                        sequence.prefetch_indices(&batch);
                         continue;
                     }
-                    prefetched_through = target;
+                    if next_pick >= total || pick_frame(next_pick) >= end_exclusive {
+                        break;
+                    }
+                    let _ = wake_rx.recv_timeout(Duration::from_millis(50));
                 }
-                if prefetched_through >= end_exclusive {
-                    break;
+            } else {
+                let mut prefetched_through = start_frame.saturating_add(1);
+                loop {
+                    if thread_stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let current = thread_cursor.load(Ordering::Relaxed);
+                    let target = current.saturating_add(1 + Self::AHEAD).min(end_exclusive);
+                    if prefetched_through < target {
+                        let next = prefetched_through.max(current.saturating_add(1));
+                        let batch_end = next.saturating_add(Self::BATCH).min(target);
+                        if next < batch_end {
+                            sequence.prefetch(next..batch_end);
+                            prefetched_through = batch_end;
+                            continue;
+                        }
+                        prefetched_through = target;
+                    }
+                    if prefetched_through >= end_exclusive {
+                        break;
+                    }
+                    let _ = wake_rx.recv_timeout(Duration::from_millis(50));
                 }
-                let _ = wake_rx.recv_timeout(Duration::from_millis(50));
             }
         });
         Self {
@@ -1449,14 +1552,91 @@ struct VideoEncoder {
     error_reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
 }
 
+#[cfg(windows)]
+fn create_large_pipe(buffer_bytes: u32) -> io::Result<(Stdio, fs::File)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::ptr;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut std::ffi::c_void,
+        b_inherit_handle: i32,
+    }
+
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(
+            h_read_pipe: *mut *mut std::ffi::c_void,
+            h_write_pipe: *mut *mut std::ffi::c_void,
+            lp_pipe_attributes: *const SecurityAttributes,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(
+            h_object: *mut std::ffi::c_void,
+            dw_mask: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    let mut read_raw: *mut std::ffi::c_void = ptr::null_mut();
+    let mut write_raw: *mut std::ffi::c_void = ptr::null_mut();
+    // SAFETY: valid out pointers and initialized SECURITY_ATTRIBUTES.
+    let ok = unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, buffer_bytes) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreatePipe returned two uniquely owned valid handles.
+    let (read_handle, write_handle) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(read_raw),
+            OwnedHandle::from_raw_handle(write_raw),
+        )
+    };
+    // Prevent the child process from inheriting the write end so dropping it sends EOF.
+    // SAFETY: write_raw is a valid open handle owned by write_handle.
+    let ok = unsafe { SetHandleInformation(write_raw, HANDLE_FLAG_INHERIT, 0) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((Stdio::from(read_handle), fs::File::from(write_handle)))
+}
+
 impl VideoEncoder {
     fn spawn(
         command: &mut Command,
         encoded_frames: Arc<AtomicUsize>,
         frame_bytes: usize,
     ) -> io::Result<Self> {
-        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-        let mut stdin = child.stdin.take().expect("FFmpeg input uses stdin");
+        #[cfg(windows)]
+        let custom_pipe = {
+            let pipe_bytes = frame_bytes.clamp(256 * 1024, 2 * 1024 * 1024) as u32;
+            create_large_pipe(pipe_bytes).ok()
+        };
+        #[cfg(not(windows))]
+        let custom_pipe: Option<(Stdio, fs::File)> = None;
+
+        let (stdin_stdio, custom_writer) = match custom_pipe {
+            Some((r, w)) => (r, Some(w)),
+            None => (Stdio::piped(), None),
+        };
+        let spawned = command.stdin(stdin_stdio).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        // Release the parent's copy of any custom pipe read handle stored on `command`
+        // so stdin writes see BrokenPipe as soon as the child exits, even if the caller
+        // keeps `command` alive.
+        command.stdin(Stdio::null());
+        let mut child = spawned?;
+        let mut stdin: Box<dyn Write + Send> = match custom_writer {
+            Some(w) => Box::new(w),
+            None => Box::new(child.stdin.take().expect("FFmpeg input uses stdin")),
+        };
         let stdout = child.stdout.take().expect("FFmpeg progress uses stdout");
         let mut stderr = child.stderr.take().expect("FFmpeg diagnostics use stderr");
         // Deep enough to go on drawing while the GPU encoder starts.
@@ -1714,9 +1894,41 @@ fn save_jpeg_with_quality(fb: &FrameBuffer, path: &Path, quality: u8) -> Result<
     encoder.encode(&rgb, fb.width, fb.height, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())
 }
 
+/// Convert an RGBA8 buffer to packed `rgb24` in parallel (for opaque ProRes pipes).
+fn rgba_to_rgb24(src: &FrameBuffer, dst: &mut Vec<u8>) {
+    use rayon::prelude::*;
+    let (w, h) = (src.width as usize, src.height as usize);
+    dst.resize(w * h * 3, 0);
+    let src_pixels = src.data.as_chunks::<4>().0;
+    dst.par_chunks_exact_mut(w * 3)
+        .zip(src_pixels.par_chunks_exact(w))
+        .for_each(|(out_row, in_row)| {
+            for (out_px, &[r, g, b, _]) in out_row.as_chunks_mut::<3>().0.iter_mut().zip(in_row) {
+                *out_px = [r, g, b];
+            }
+        });
+}
+
 /// Convert an RGBA8 buffer to limited-range BT.709 `yuv420p` in parallel,
 /// black-padding the extra column/row when the source has odd dimensions.
 fn rgba_to_yuv420p(src: &FrameBuffer, enc_w: u32, enc_h: u32, dst: &mut Vec<u8>) {
+    rgba_to_yuv420p_region(
+        src,
+        enc_w,
+        enc_h,
+        dst,
+        crate::ofx::OfxRectI { x1: 0, y1: 0, x2: enc_w as i32, y2: enc_h as i32 },
+    );
+}
+
+/// Like [`rgba_to_yuv420p`], but only converts the 2×2-aligned region covering `region`.
+fn rgba_to_yuv420p_region(
+    src: &FrameBuffer,
+    enc_w: u32,
+    enc_h: u32,
+    dst: &mut Vec<u8>,
+    region: crate::ofx::OfxRectI,
+) {
     use rayon::prelude::*;
     debug_assert!(enc_w >= 2 && enc_h >= 2 && enc_w.is_multiple_of(2) && enc_h.is_multiple_of(2));
     debug_assert!(enc_w >= src.width && enc_h >= src.height);
@@ -1727,6 +1939,17 @@ fn rgba_to_yuv420p(src: &FrameBuffer, enc_w: u32, enc_h: u32, dst: &mut Vec<u8>)
     let y_len = ew * eh;
     let uv_len = cw * ch;
     dst.resize(y_len + uv_len * 2, 0);
+
+    let x0 = (region.x1.max(0) as usize) & !1;
+    let y0 = (region.y1.max(0) as usize) & !1;
+    let x1 = ((region.x2.max(0) as usize).saturating_add(1) & !1).min(ew);
+    let y1 = ((region.y2.max(0) as usize).saturating_add(1) & !1).min(eh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let span = x1 - x0;
+    let (cx0, cx1, cy0, cy1) = (x0 / 2, x1 / 2, y0 / 2, y1 / 2);
+
     let (y_plane, uv_planes) = dst.split_at_mut(y_len);
     let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
     // Nothing here needs more than 16 bits, so that compilers can use as many
@@ -1747,38 +1970,62 @@ fn rgba_to_yuv420p(src: &FrameBuffer, enc_w: u32, enc_h: u32, dst: &mut Vec<u8>)
     }
 
     let rows = src.data.as_chunks::<4>().0;
-    let black = vec![[0u8; 4]; ew];
-    y_plane
+    let black = vec![[0u8; 4]; span];
+    y_plane[y0 * ew..y1 * ew]
         .par_chunks_exact_mut(ew * 2)
-        .zip(u_plane.par_chunks_exact_mut(cw))
-        .zip(v_plane.par_chunks_exact_mut(cw))
+        .zip(u_plane[cy0 * cw..cy1 * cw].par_chunks_exact_mut(cw))
+        .zip(v_plane[cy0 * cw..cy1 * cw].par_chunks_exact_mut(cw))
         .enumerate()
         .for_each_init(|| (Vec::new(), Vec::new()), |(top, bottom), (pair, ((y_pair, u_row), v_row))| {
-            // A row of the picture, padded with black if it is too short.
-            fn padded<'a>(rows: &'a [[u8; 4]], y: usize, (sw, sh, ew): (usize, usize, usize), black: &'a [[u8; 4]], spare: &'a mut Vec<[u8; 4]>) -> &'a [[u8; 4]] {
-                if y >= sh {
+            // A slice of row `y` over `[x0..x1]`, padded with black if past the source edge.
+            fn padded_slice<'a>(
+                rows: &'a [[u8; 4]],
+                y: usize,
+                (sw, sh, x0, x1): (usize, usize, usize, usize),
+                black: &'a [[u8; 4]],
+                spare: &'a mut Vec<[u8; 4]>,
+            ) -> &'a [[u8; 4]] {
+                if y >= sh || x0 >= sw {
                     return black;
                 }
-                let row = &rows[y * sw..][..sw];
-                if sw == ew {
-                    return row;
+                if x1 <= sw {
+                    return &rows[y * sw + x0..y * sw + x1];
                 }
                 spare.clear();
-                spare.extend_from_slice(row);
-                spare.resize(ew, [0; 4]);
+                spare.extend_from_slice(&rows[y * sw + x0..y * sw + sw]);
+                spare.resize(x1 - x0, [0; 4]);
                 spare
             }
-            let top = padded(rows, pair * 2, (sw, sh, ew), &black, top);
-            let bottom = padded(rows, pair * 2 + 1, (sw, sh, ew), &black, bottom);
+            let row_y = y0 + pair * 2;
+            let top = padded_slice(rows, row_y, (sw, sh, x0, x1), &black, top);
+            let bottom = padded_slice(rows, row_y + 1, (sw, sh, x0, x1), &black, bottom);
             let (y_top, y_bottom) = y_pair.split_at_mut(ew);
-            luma(y_top, top);
-            luma(y_bottom, bottom);
-            chroma(u_row, v_row, top, bottom);
+            luma(&mut y_top[x0..x1], top);
+            luma(&mut y_bottom[x0..x1], bottom);
+            chroma(&mut u_row[cx0..cx1], &mut v_row[cx0..cx1], top, bottom);
         });
 }
 
+/// Map a source-space dirty rectangle into destination scaled coordinates with ±1 px padding.
+fn map_dirty_to_scaled(
+    rect: crate::ofx::OfxRectI,
+    (src_w, src_h): (u32, u32),
+    (dst_w, dst_h): (u32, u32),
+) -> crate::ofx::OfxRectI {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return crate::ofx::OfxRectI { x1: 0, y1: 0, x2: dst_w as i32, y2: dst_h as i32 };
+    }
+    let sx = f64::from(dst_w) / f64::from(src_w);
+    let sy = f64::from(dst_h) / f64::from(src_h);
+    crate::ofx::OfxRectI {
+        x1: ((f64::from(rect.x1) * sx).floor() as i32 - 1).clamp(0, dst_w as i32),
+        y1: ((f64::from(rect.y1) * sy).floor() as i32 - 1).clamp(0, dst_h as i32),
+        x2: ((f64::from(rect.x2) * sx).ceil() as i32 + 1).clamp(0, dst_w as i32),
+        y2: ((f64::from(rect.y2) * sy).ceil() as i32 + 1).clamp(0, dst_h as i32),
+    }
+}
+
 fn resize_rgba8_into(src: &FrameBuffer, dst_w: u32, dst_h: u32, dst: &mut FrameBuffer) {
-    use rayon::prelude::*;
     let (src_w, src_h) = (src.width as usize, src.height as usize);
     let (dw, dh) = (dst_w as usize, dst_h as usize);
     if src_w == 0 || src_h == 0 || dw == 0 || dh == 0 {
@@ -1791,8 +2038,49 @@ fn resize_rgba8_into(src: &FrameBuffer, dst_w: u32, dst_h: u32, dst: &mut FrameB
     dst.width = dst_w;
     dst.height = dst_h;
     dst.data.resize(dw * dh * 4, 0);
+    resize_rgba8_region(
+        src,
+        dst_w,
+        dst_h,
+        dst,
+        crate::ofx::OfxRectI { x1: 0, y1: 0, x2: dst_w as i32, y2: dst_h as i32 },
+    );
+}
+
+fn resize_rgba8_region(
+    src: &FrameBuffer,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut FrameBuffer,
+    dst_region: crate::ofx::OfxRectI,
+) {
+    use rayon::prelude::*;
+    let (src_w, src_h) = (src.width as usize, src.height as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    if src_w == 0 || src_h == 0 || dw == 0 || dh == 0 {
+        return;
+    }
+    let dx0 = dst_region.x1.max(0) as usize;
+    let dy0 = dst_region.y1.max(0) as usize;
+    let dx1 = (dst_region.x2.max(0) as usize).min(dw);
+    let dy1 = (dst_region.y2.max(0) as usize).min(dh);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
+    debug_assert_eq!((dst.width, dst.height), (dst_w, dst_h));
+
     if src_w == dw && src_h == dh {
-        dst.data.copy_from_slice(&src.data);
+        let src_data = &src.data;
+        let row_bytes = (dx1 - dx0) * 4;
+        dst.data[dy0 * dw * 4..dy1 * dw * 4]
+            .par_chunks_mut(dw * 4)
+            .enumerate()
+            .for_each(|(row_off, row)| {
+                let y = dy0 + row_off;
+                let s = (y * src_w + dx0) * 4;
+                let d = dx0 * 4;
+                row[d..d + row_bytes].copy_from_slice(&src_data[s..s + row_bytes]);
+            });
         return;
     }
 
@@ -1800,70 +2088,78 @@ fn resize_rgba8_into(src: &FrameBuffer, dst_w: u32, dst_h: u32, dst: &mut FrameB
     if dw < src_w || dh < src_h {
         let scale_x = src_w as f64 / dw as f64;
         let scale_y = src_h as f64 / dh as f64;
-        dst.data.par_chunks_mut(dw * 4).enumerate().for_each(|(dy, row)| {
-            let sy0 = (dy as f64 * scale_y).max(0.0);
-            let sy1 = ((dy + 1) as f64 * scale_y).min(src_h as f64);
-            let iy0 = sy0.floor() as usize;
-            let iy1 = (sy1.ceil() as usize).min(src_h);
-            for dx in 0..dw {
-                let sx0 = (dx as f64 * scale_x).max(0.0);
-                let sx1 = ((dx + 1) as f64 * scale_x).min(src_w as f64);
-                let ix0 = sx0.floor() as usize;
-                let ix1 = (sx1.ceil() as usize).min(src_w);
-                let mut acc = [0.0f32; 4];
-                let mut w_sum = 0.0f32;
-                for sy in iy0..iy1 {
-                    let wy = ((sy as f64 + 1.0).min(sy1) - (sy as f64).max(sy0)).max(0.0) as f32;
-                    let row_off = sy * src_w * 4;
-                    for sx in ix0..ix1 {
-                        let wx = ((sx as f64 + 1.0).min(sx1) - (sx as f64).max(sx0)).max(0.0) as f32;
-                        let w = wx * wy;
-                        let o = row_off + sx * 4;
-                        acc[0] += f32::from(src_data[o]) * w;
-                        acc[1] += f32::from(src_data[o + 1]) * w;
-                        acc[2] += f32::from(src_data[o + 2]) * w;
-                        acc[3] += f32::from(src_data[o + 3]) * w;
-                        w_sum += w;
+        dst.data[dy0 * dw * 4..dy1 * dw * 4]
+            .par_chunks_mut(dw * 4)
+            .enumerate()
+            .for_each(|(row_off, row)| {
+                let dy = dy0 + row_off;
+                let sy0 = (dy as f64 * scale_y).max(0.0);
+                let sy1 = ((dy + 1) as f64 * scale_y).min(src_h as f64);
+                let iy0 = sy0.floor() as usize;
+                let iy1 = (sy1.ceil() as usize).min(src_h);
+                for dx in dx0..dx1 {
+                    let sx0 = (dx as f64 * scale_x).max(0.0);
+                    let sx1 = ((dx + 1) as f64 * scale_x).min(src_w as f64);
+                    let ix0 = sx0.floor() as usize;
+                    let ix1 = (sx1.ceil() as usize).min(src_w);
+                    let mut acc = [0.0f32; 4];
+                    let mut w_sum = 0.0f32;
+                    for sy in iy0..iy1 {
+                        let wy = ((sy as f64 + 1.0).min(sy1) - (sy as f64).max(sy0)).max(0.0) as f32;
+                        let r_off = sy * src_w * 4;
+                        for sx in ix0..ix1 {
+                            let wx = ((sx as f64 + 1.0).min(sx1) - (sx as f64).max(sx0)).max(0.0) as f32;
+                            let w = wx * wy;
+                            let o = r_off + sx * 4;
+                            acc[0] += f32::from(src_data[o]) * w;
+                            acc[1] += f32::from(src_data[o + 1]) * w;
+                            acc[2] += f32::from(src_data[o + 2]) * w;
+                            acc[3] += f32::from(src_data[o + 3]) * w;
+                            w_sum += w;
+                        }
+                    }
+                    let inv = if w_sum > 0.0 { 1.0 / w_sum } else { 0.0 };
+                    let out_o = dx * 4;
+                    row[out_o] = (acc[0] * inv + 0.5).clamp(0.0, 255.0) as u8;
+                    row[out_o + 1] = (acc[1] * inv + 0.5).clamp(0.0, 255.0) as u8;
+                    row[out_o + 2] = (acc[2] * inv + 0.5).clamp(0.0, 255.0) as u8;
+                    row[out_o + 3] = (acc[3] * inv + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            });
+    } else {
+        dst.data[dy0 * dw * 4..dy1 * dw * 4]
+            .par_chunks_mut(dw * 4)
+            .enumerate()
+            .for_each(|(row_off, row)| {
+                let dy = dy0 + row_off;
+                let sy = ((dy as f64 + 0.5) * src_h as f64 / dh as f64 - 0.5).clamp(0.0, (src_h - 1) as f64);
+                let y0 = sy.floor() as usize;
+                let y1 = (y0 + 1).min(src_h - 1);
+                let wy = (sy - y0 as f64) as f32;
+                let iwy = 1.0 - wy;
+                for dx in dx0..dx1 {
+                    let sx = ((dx as f64 + 0.5) * src_w as f64 / dw as f64 - 0.5).clamp(0.0, (src_w - 1) as f64);
+                    let x0 = sx.floor() as usize;
+                    let x1 = (x0 + 1).min(src_w - 1);
+                    let wx = (sx - x0 as f64) as f32;
+                    let iwx = 1.0 - wx;
+                    let (o00, o10, o01, o11) = (
+                        (y0 * src_w + x0) * 4,
+                        (y0 * src_w + x1) * 4,
+                        (y1 * src_w + x0) * 4,
+                        (y1 * src_w + x1) * 4,
+                    );
+                    let (w00, w10, w01, w11) = (iwx * iwy, wx * iwy, iwx * wy, wx * wy);
+                    let out_o = dx * 4;
+                    for c in 0..4 {
+                        let v = f32::from(src_data[o00 + c]) * w00
+                            + f32::from(src_data[o10 + c]) * w10
+                            + f32::from(src_data[o01 + c]) * w01
+                            + f32::from(src_data[o11 + c]) * w11;
+                        row[out_o + c] = (v + 0.5).clamp(0.0, 255.0) as u8;
                     }
                 }
-                let inv = if w_sum > 0.0 { 1.0 / w_sum } else { 0.0 };
-                let out_o = dx * 4;
-                row[out_o] = (acc[0] * inv + 0.5).clamp(0.0, 255.0) as u8;
-                row[out_o + 1] = (acc[1] * inv + 0.5).clamp(0.0, 255.0) as u8;
-                row[out_o + 2] = (acc[2] * inv + 0.5).clamp(0.0, 255.0) as u8;
-                row[out_o + 3] = (acc[3] * inv + 0.5).clamp(0.0, 255.0) as u8;
-            }
-        });
-    } else {
-        dst.data.par_chunks_mut(dw * 4).enumerate().for_each(|(dy, row)| {
-            let sy = ((dy as f64 + 0.5) * src_h as f64 / dh as f64 - 0.5).clamp(0.0, (src_h - 1) as f64);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(src_h - 1);
-            let wy = (sy - y0 as f64) as f32;
-            let iwy = 1.0 - wy;
-            for dx in 0..dw {
-                let sx = ((dx as f64 + 0.5) * src_w as f64 / dw as f64 - 0.5).clamp(0.0, (src_w - 1) as f64);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(src_w - 1);
-                let wx = (sx - x0 as f64) as f32;
-                let iwx = 1.0 - wx;
-                let (o00, o10, o01, o11) = (
-                    (y0 * src_w + x0) * 4,
-                    (y0 * src_w + x1) * 4,
-                    (y1 * src_w + x0) * 4,
-                    (y1 * src_w + x1) * 4,
-                );
-                let (w00, w10, w01, w11) = (iwx * iwy, wx * iwy, iwx * wy, wx * wy);
-                let out_o = dx * 4;
-                for c in 0..4 {
-                    let v = f32::from(src_data[o00 + c]) * w00
-                        + f32::from(src_data[o10 + c]) * w10
-                        + f32::from(src_data[o01 + c]) * w01
-                        + f32::from(src_data[o11 + c]) * w11;
-                    row[out_o + c] = (v + 0.5).clamp(0.0, 255.0) as u8;
-                }
-            }
-        });
+            });
     }
 }
 
@@ -2358,7 +2654,9 @@ mod tests {
         command.args(["-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-i", "-", "-c:v", "no_such_codec"])
             .arg(folder.join("out.mp4"));
         let mut encoder = VideoEncoder::spawn(&mut command, Arc::default(), 64 * 64 * 4).unwrap();
-        let error = (0..10_000).find_map(|_| encoder.write_frame(&[0; 64 * 64 * 4]).err()).expect("FFmpeg gives up");
+        let error = (0..10_000).find_map(|_| {
+            encoder.write_frame(&[0; 64 * 64 * 4]).err()
+        }).expect("FFmpeg gives up");
         let reason = encoder.explain(&error);
         assert!(reason.contains("no_such_codec"), "{reason}");
         fs::remove_dir_all(folder).unwrap();
@@ -2492,5 +2790,120 @@ mod tests {
             fs::remove_file(file).unwrap();
         }
         fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn rgba_to_yuv420p_region_matches_full_conversion_including_odd_dims() {
+        let mut a = FrameBuffer::from_rgba8_vec(19, 13, (0..19 * 13 * 4).map(|i| (i * 37 % 256) as u8).collect());
+        let mut yuv = Vec::new();
+        rgba_to_yuv420p(&a, 20, 14, &mut yuv);
+
+        let dirty = crate::ofx::OfxRectI { x1: 3, y1: 5, x2: 19, y2: 13 };
+        for y in dirty.y1..dirty.y2 {
+            for x in dirty.x1..dirty.x2 {
+                let o = ((y * 19 + x) * 4) as usize;
+                a.data[o] = a.data[o].wrapping_add(73);
+                a.data[o + 1] = a.data[o + 1].wrapping_add(29);
+                a.data[o + 2] = a.data[o + 2].wrapping_add(111);
+            }
+        }
+        rgba_to_yuv420p_region(&a, 20, 14, &mut yuv, dirty);
+
+        let mut full = Vec::new();
+        rgba_to_yuv420p(&a, 20, 14, &mut full);
+        assert_eq!(yuv, full);
+    }
+
+    #[test]
+    fn resize_rgba8_region_matches_full_resize() {
+        let mut src = FrameBuffer::from_rgba8_vec(20, 14, (0..20 * 14 * 4).map(|i| (i * 53 % 256) as u8).collect());
+        let mut dst = FrameBuffer::new(0, 0);
+        resize_rgba8_into(&src, 9, 6, &mut dst);
+
+        let dirty = crate::ofx::OfxRectI { x1: 5, y1: 3, x2: 16, y2: 11 };
+        for y in dirty.y1..dirty.y2 {
+            for x in dirty.x1..dirty.x2 {
+                let o = ((y * 20 + x) * 4) as usize;
+                src.data[o] = src.data[o].wrapping_add(97);
+                src.data[o + 1] = src.data[o + 1].wrapping_add(41);
+            }
+        }
+        let mapped = map_dirty_to_scaled(dirty, (20, 14), (9, 6));
+        resize_rgba8_region(&src, 9, 6, &mut dst, mapped);
+
+        let mut full = FrameBuffer::new(0, 0);
+        resize_rgba8_into(&src, 9, 6, &mut full);
+        assert_eq!(dst.data, full.data);
+    }
+
+    #[test]
+    fn rgba_to_rgb24_strips_alpha() {
+        let src = FrameBuffer::from_rgba8_vec(3, 2, vec![
+            1, 2, 3, 4,   5, 6, 7, 8,   9, 10, 11, 12,
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+        ]);
+        let mut out = Vec::new();
+        rgba_to_rgb24(&src, &mut out);
+        assert_eq!(out, vec![
+            1, 2, 3, 5, 6, 7, 9, 10, 11,
+            13, 14, 15, 17, 18, 19, 21, 22, 23,
+        ]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn large_windows_pipe_transfers_data_and_signals_eof() {
+        let (read_stdio, mut writer) = create_large_pipe(256 * 1024).unwrap();
+        let mut child = Command::new("findstr")
+            .arg("restframe")
+            .stdin(read_stdio)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let payload = b"restframe-large-pipe-ok\r\n";
+        writer.write_all(payload).unwrap();
+        drop(writer);
+        let mut got = Vec::new();
+        stdout.read_to_end(&mut got).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn fps_capped_panogif_export_uses_pre_render_decimation_and_dirty_rects() {
+        use super::super::sequence::ImageSequence;
+        let folder = folder("fps-cap-panogif");
+        let source = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(160, 120, 24)));
+        for full_canvas in [false, true] {
+            let mut params = GuiParams { panogif: true, ..GuiParams::default() };
+            params.pano.solver = crate::solver::TrackSolver::KltRotationBa;
+            params.pano.canvas = crate::panogif::CanvasMode::Medoid;
+            params.pano.full_canvas = full_canvas;
+            let cfg = ExportConfig {
+                output_dir: folder.clone(),
+                filename: format!("cap_{full_canvas}"),
+                format: ExportFormat::Mp4H264,
+                retain_audio: false,
+                start_frame: 0,
+                end_frame: 23,
+                params,
+                options: ExportOptions {
+                    fps_cap: FrameRateCap::Fps12,
+                    ..ExportOptions::default()
+                },
+            };
+            let handle = start_export(Arc::clone(&source), cfg).unwrap();
+            let event = last_event(&handle);
+            assert_eq!(event.error, None, "full_canvas={full_canvas}");
+            assert_eq!(handle.encoded_frames(), Some(12), "full_canvas={full_canvas}");
+            let file = folder.join(format!("cap_{full_canvas}.mp4"));
+            assert!(fs::metadata(&file).unwrap().len() > 0);
+            handle.wait();
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 }

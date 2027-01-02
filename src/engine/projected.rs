@@ -356,6 +356,10 @@ pub(super) struct CanvasCache {
     key: CanvasCacheKey,
     revealed: usize,
     live_rect: Option<OfxRectI>,
+    serial: u64,
+    /// Dirty regions in output-buffer-local coordinates (`0..out_w, 0..out_h`),
+    /// or `None` when the whole buffer was redrawn.
+    last_dirty: Option<Vec<OfxRectI>>,
     buffer: FrameBuffer,
 }
 
@@ -399,7 +403,7 @@ pub(super) fn render_ref<'a>(
     scratch: &'a mut PipelineScratch,
     current: &FrameBuffer,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<&'a FrameBuffer> {
+) -> Option<(&'a FrameBuffer, u64, Option<&'a [OfxRectI]>)> {
     let size = (current.width as usize, current.height as usize);
     let opts = options(params);
     let len = source.source_len();
@@ -628,7 +632,7 @@ fn draw_ref<'a>(
     scratch: &'a mut PipelineScratch,
     current: &FrameBuffer,
     (lo, hi): (usize, usize),
-) -> Option<&'a FrameBuffer> {
+) -> Option<(&'a FrameBuffer, u64, Option<&'a [OfxRectI]>)> {
     let opts = options(params);
     let shot = scratch.shot.as_mut()?;
     let path = shot.path.with_correction(opts.lens);
@@ -676,18 +680,25 @@ fn draw_ref<'a>(
         Arc::ptr_eq(&cache.plate, plate)
             && cache.key == cache_key
             && opts.diagnostic != Diagnostic::Tracks
-            && (revealed == cache.revealed || revealed == cache.revealed + 1)
+            && revealed >= cache.revealed
+            && revealed - cache.revealed <= 8
     });
+
+    scratch.canvas_serial = scratch.canvas_serial.wrapping_add(1).max(1);
+    let next_serial = scratch.canvas_serial;
 
     if can_incremental {
         let cache = scratch.canvas_cache.as_mut().unwrap();
-        let reveal_rect = (revealed == cache.revealed + 1)
-            .then(|| plan.frame_rect(revealed))
-            .flatten();
-        let dirty = merge_dirty_rects(&[cache.live_rect, curr_live_rect, reveal_rect], area);
+        let mut raw_dirty = Vec::with_capacity(2 + (revealed - cache.revealed));
+        raw_dirty.push(cache.live_rect);
+        raw_dirty.push(curr_live_rect);
+        for r in (cache.revealed + 1)..=revealed {
+            raw_dirty.push(plan.frame_rect(r));
+        }
+        let dirty = merge_dirty_rects(&raw_dirty, area);
         let mut writer = cache.buffer.writer();
         writer.bounds = area;
-        for rect in dirty {
+        for &rect in &dirty {
             plate.render_region(
                 &writer,
                 rect,
@@ -701,8 +712,19 @@ fn draw_ref<'a>(
                 1.,
             );
         }
+        let local_dirty: Vec<OfxRectI> = dirty
+            .into_iter()
+            .map(|r| OfxRectI {
+                x1: r.x1 - area.x1,
+                y1: r.y1 - area.y1,
+                x2: r.x2 - area.x1,
+                y2: r.y2 - area.y1,
+            })
+            .collect();
         cache.revealed = revealed;
         cache.live_rect = curr_live_rect;
+        cache.serial = next_serial;
+        cache.last_dirty = Some(local_dirty);
     } else {
         let mut buffer = match scratch.canvas_cache.take() {
             Some(existing) if existing.buffer.width == out_w && existing.buffer.height == out_h => {
@@ -728,6 +750,8 @@ fn draw_ref<'a>(
             key: cache_key,
             revealed,
             live_rect: curr_live_rect,
+            serial: next_serial,
+            last_dirty: None,
             buffer,
         });
     }
@@ -760,7 +784,10 @@ fn draw_ref<'a>(
             )
         }),
     });
-    scratch.canvas_cache.as_ref().map(|c| &c.buffer)
+    scratch
+        .canvas_cache
+        .as_ref()
+        .map(|c| (&c.buffer, c.serial, c.last_dirty.as_deref()))
 }
 
 #[cfg(test)]
@@ -1262,5 +1289,46 @@ mod tests {
         params.pano.canvas = CanvasMode::FirstWriter;
         render_frame(0, &source, &params, &mut scratch).unwrap();
         assert!(!source.alive.get());
+    }
+
+    #[test]
+    fn dirty_rect_cache_handles_multi_frame_reveal_steps() {
+        let mut params = GuiParams::default();
+        params.pano.solver = TrackSolver::KltRotationBa;
+        params.pano.canvas = CanvasMode::Medoid;
+        params.pano.full_canvas = false;
+        params.panogif_show_live = true;
+        params.pano.live = LiveCompositeMode::FullBox;
+
+        for step in [2usize, 3] {
+            let mut cached = PipelineScratch::default();
+            let mut reference = PipelineScratch::default();
+            let mut prev_serial = 0u64;
+            for frame_idx in (0..Walk.source_len()).step_by(step) {
+                let got = super::super::pipeline::render_frame_ref(
+                    frame_idx,
+                    &Walk,
+                    &params,
+                    &mut cached,
+                    None,
+                )
+                .unwrap();
+                let serial = got.serial().unwrap();
+                assert!(serial > prev_serial);
+                if frame_idx > 0 {
+                    assert!(
+                        got.dirty().is_some(),
+                        "expected incremental dirty rects at frame {frame_idx} (step {step})"
+                    );
+                } else {
+                    assert!(got.dirty().is_none());
+                }
+                prev_serial = serial;
+
+                reference.canvas_cache = None;
+                let want = render_frame(frame_idx, &Walk, &params, &mut reference).unwrap();
+                assert_eq!(got.data, want.data, "frame {frame_idx} step {step}");
+            }
+        }
     }
 }

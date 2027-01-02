@@ -275,6 +275,8 @@ pub struct PipelineScratch {
     pub(super) shot: Option<super::projected::Shot>,
     /// Reused canvas buffer for dirty-rect updates across consecutive frames.
     pub(super) canvas_cache: Option<super::projected::CanvasCache>,
+    /// Strictly monotonic counter for `CanvasCache` renders on this scratch.
+    pub(super) canvas_serial: u64,
     /// Where other renders of the same clip look for `shot`, and leave theirs.
     pub shared: Option<Arc<super::shared::SharedSetup>>,
     panogif_model: Option<TrackModel>,
@@ -451,6 +453,13 @@ pub trait FrameSource {
 
     /// A hint that these frames are about to be read, one after another.
     fn prefetch(&self, _frames: std::ops::Range<usize>) {}
+
+    /// A hint that these specific frame indices are about to be read.
+    fn prefetch_indices(&self, indices: &[usize]) {
+        for &index in indices {
+            self.prefetch(index..index + 1);
+        }
+    }
 }
 
 /// Asks for the next few frames whenever a pass over a clip runs out of them, so
@@ -1255,7 +1264,11 @@ fn photo_into_anchor(
 /// A rendered frame either borrowed from `PipelineScratch`'s persistent canvas
 /// cache or freshly owned.
 pub(crate) enum RenderedFrame<'a> {
-    Borrowed(&'a FrameBuffer),
+    Borrowed {
+        frame: &'a FrameBuffer,
+        serial: u64,
+        dirty: Option<&'a [OfxRectI]>,
+    },
     Owned(FrameBuffer),
 }
 
@@ -1263,7 +1276,7 @@ impl std::ops::Deref for RenderedFrame<'_> {
     type Target = FrameBuffer;
     fn deref(&self) -> &FrameBuffer {
         match self {
-            Self::Borrowed(fb) => fb,
+            Self::Borrowed { frame, .. } => frame,
             Self::Owned(fb) => fb,
         }
     }
@@ -1272,8 +1285,22 @@ impl std::ops::Deref for RenderedFrame<'_> {
 impl RenderedFrame<'_> {
     pub(crate) fn into_owned(self) -> FrameBuffer {
         match self {
-            Self::Borrowed(fb) => fb.clone(),
+            Self::Borrowed { frame, .. } => frame.clone(),
             Self::Owned(fb) => fb,
+        }
+    }
+
+    pub(crate) fn serial(&self) -> Option<u64> {
+        match self {
+            Self::Borrowed { serial, .. } => Some(*serial),
+            Self::Owned(_) => None,
+        }
+    }
+
+    pub(crate) fn dirty(&self) -> Option<&[OfxRectI]> {
+        match self {
+            Self::Borrowed { dirty, .. } => *dirty,
+            Self::Owned(_) => None,
         }
     }
 }
@@ -1331,7 +1358,7 @@ pub(crate) fn render_panogif_frame_ref<'a>(
         scratch.panogif = PanoGif::new();
         scratch.panogif_key = None;
         return super::projected::render_ref(current_index, source, params, scratch, &current_fb, &|| is_cancelled(cancel))
-            .map(RenderedFrame::Borrowed);
+            .map(|(frame, serial, dirty)| RenderedFrame::Borrowed { frame, serial, dirty });
     }
     scratch.shot = None;
     scratch.canvas_cache = None;

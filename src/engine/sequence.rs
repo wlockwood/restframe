@@ -240,6 +240,23 @@ impl ImageSequence {
             let _ = self.get_or_load(index);
         });
     }
+
+    /// Decode these specific frame indices in parallel.
+    pub fn prefetch_indices(&self, indices: &[usize]) {
+        use rayon::prelude::*;
+        let count = self.frame_count();
+        let missing: Vec<usize> = {
+            let cache = self.cache.lock().unwrap();
+            indices
+                .iter()
+                .copied()
+                .filter(|&index| index < count && !cache.contains_key(index))
+                .collect()
+        };
+        missing.into_par_iter().for_each(|index| {
+            let _ = self.get_or_load(index);
+        });
+    }
 }
 
 /// Unified media source representation supporting image folders, video files, and synthetic demos.
@@ -374,6 +391,13 @@ impl FrameSource for MediaSequence {
         match self {
             Self::ImageSeq(s) | Self::Demo(s) => s.prefetch_range(frames),
             Self::Video(v) => v.prefetch_range(frames),
+        }
+    }
+
+    fn prefetch_indices(&self, indices: &[usize]) {
+        match self {
+            Self::ImageSeq(s) | Self::Demo(s) => s.prefetch_indices(indices),
+            Self::Video(v) => v.prefetch_indices(indices),
         }
     }
 }

@@ -465,12 +465,41 @@ impl VideoSequence {
     }
 
     fn load_frame_file(path: &Path) -> Option<FrameBuffer> {
-        if !path.exists() {
-            return None;
+        use image::ImageDecoder;
+        let file = fs::File::open(path).ok()?;
+        let decoder = image::codecs::png::PngDecoder::new(std::io::BufReader::new(file)).ok()?;
+        let (w, h) = decoder.dimensions();
+        match decoder.color_type() {
+            image::ColorType::Rgb8 => {
+                let pixels = (w as usize).checked_mul(h as usize)?;
+                let rgb_len = pixels.checked_mul(3)?;
+                let rgba_len = pixels.checked_mul(4)?;
+                let mut data = vec![0u8; rgba_len];
+                decoder.read_image(&mut data[..rgb_len]).ok()?;
+                // Expand RGB8 -> RGBA8 in-place backwards to avoid a second allocation.
+                for i in (0..pixels).rev() {
+                    let s = i * 3;
+                    let d = i * 4;
+                    let (r, g, b) = (data[s], data[s + 1], data[s + 2]);
+                    data[d] = r;
+                    data[d + 1] = g;
+                    data[d + 2] = b;
+                    data[d + 3] = 255;
+                }
+                Some(FrameBuffer::from_rgba8_vec(w, h, data))
+            }
+            image::ColorType::Rgba8 => {
+                let rgba_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+                let mut data = vec![0u8; rgba_len];
+                decoder.read_image(&mut data).ok()?;
+                Some(FrameBuffer::from_rgba8_vec(w, h, data))
+            }
+            _ => {
+                let img = image::DynamicImage::from_decoder(decoder).ok()?.to_rgba8();
+                let (w, h) = img.dimensions();
+                Some(FrameBuffer::from_rgba8_vec(w, h, img.into_raw()))
+            }
         }
-        let img = image::open(path).ok()?.to_rgba8();
-        let (w, h) = img.dimensions();
-        Some(FrameBuffer::from_rgba8_vec(w, h, img.into_raw()))
     }
 
     /// Retrieve a frame from cache or read the extracted frame from disk.
@@ -509,6 +538,23 @@ impl VideoSequence {
         let missing: Vec<usize> = {
             let cache = self.cache.lock().unwrap();
             (frames.start..frames.end.min(self.frame_count())).filter(|&index| !cache.contains_key(index)).collect()
+        };
+        missing.into_par_iter().filter(|&index| self.is_ready(index)).for_each(|index| {
+            let _ = self.get_or_load(index);
+        });
+    }
+
+    /// Decode these specific frame indices in parallel, except those FFmpeg still has to write.
+    pub fn prefetch_indices(&self, indices: &[usize]) {
+        use rayon::prelude::*;
+        let count = self.frame_count();
+        let missing: Vec<usize> = {
+            let cache = self.cache.lock().unwrap();
+            indices
+                .iter()
+                .copied()
+                .filter(|&index| index < count && !cache.contains_key(index))
+                .collect()
         };
         missing.into_par_iter().filter(|&index| self.is_ready(index)).for_each(|index| {
             let _ = self.get_or_load(index);
@@ -592,6 +638,10 @@ impl FrameSource for VideoSequence {
 
     fn prefetch(&self, frames: std::ops::Range<usize>) {
         self.prefetch_range(frames);
+    }
+
+    fn prefetch_indices(&self, indices: &[usize]) {
+        self.prefetch_indices(indices);
     }
 }
 
@@ -1000,5 +1050,37 @@ TAG:rotate=90
         assert!(cache.contains_key(1));
         assert!(cache.contains_key(2));
         assert!(cache.contains_key(4));
+    }
+
+    #[test]
+    fn load_frame_file_matches_image_open_for_rgb_rgba_and_gray() {
+        let dir = std::env::temp_dir().join(format!("restframe-png-decode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rgb_path = dir.join("rgb.png");
+        let rgb = image::RgbImage::from_fn(7, 5, |x, y| {
+            image::Rgb([(x * 35) as u8, (y * 50) as u8, ((x + y) * 20) as u8])
+        });
+        rgb.save(&rgb_path).unwrap();
+
+        let rgba_path = dir.join("rgba.png");
+        let rgba = image::RgbaImage::from_fn(7, 5, |x, y| {
+            image::Rgba([(x * 30) as u8, (y * 45) as u8, 123, (x * 40) as u8])
+        });
+        rgba.save(&rgba_path).unwrap();
+
+        let gray_path = dir.join("gray.png");
+        let gray = image::GrayImage::from_fn(7, 5, |x, y| image::Luma([(x * 25 + y * 30) as u8]));
+        gray.save(&gray_path).unwrap();
+
+        for path in [&rgb_path, &rgba_path, &gray_path] {
+            let expected = image::open(path).unwrap().to_rgba8();
+            let got = VideoSequence::load_frame_file(path).unwrap();
+            assert_eq!((got.width, got.height), expected.dimensions(), "{path:?}");
+            assert_eq!(got.data, expected.into_raw(), "{path:?}");
+        }
+        assert!(VideoSequence::load_frame_file(&dir.join("missing.png")).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
