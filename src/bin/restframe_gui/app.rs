@@ -4570,25 +4570,46 @@ mod tests {
         hover.settle();
         hover.check("Crop unknown subject");
 
-        let canvas = hover.app.shown_canvas().unwrap();
-        // Trigger subject search and check tooltips with subject found (both clear and clipped).
-        hover.app.request_subject_search();
-        let started = Instant::now();
-        while hover.app.cropping.as_ref().is_some_and(|t| matches!(t.subject_state(), crop_tool::SubjectState::Searching)) {
-            assert!(started.elapsed().as_secs() < 60, "subject search timed out");
-            hover.frame_of(vec![]);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        if let Some(tool) = &mut hover.app.cropping {
-            if matches!(tool.subject_state(), crop_tool::SubjectState::NotFound) {
-                // Ensure the Found UI branch is always tooltip-checked even if synthetic clip has no subject.
-                tool.set_subject_for_test(crop_tool::SubjectState::NotFound);
+        // The demo has no subject that stands out.
+        let search = |hover: &mut Hover| {
+            hover.app.request_subject_search();
+            let started = Instant::now();
+            while hover.app.cropping.as_ref().is_some_and(|t| matches!(t.subject_state(), crop_tool::SubjectState::Searching)) {
+                assert!(started.elapsed().as_secs() < 60, "subject search timed out");
+                hover.frame_of(vec![]);
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-        }
-        hover.check("Crop after subject search");
+            hover.app.cropping.as_ref().unwrap().subject_state()
+        };
+        assert_eq!(search(&mut hover), crop_tool::SubjectState::NotFound);
+        hover.check("Crop without a subject");
 
-        hover.app.params.pano.crop = CropArea::new(restframe::ofx::OfxRectI { x1: 10, y1: 10, x2: 90, y2: 60 }, canvas);
-        hover.check("Crop with manual rect");
+        let folder = std::env::temp_dir().join(format!("restframe-crop-tips-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in 0..8 {
+            image::RgbaImage::from_fn(160, 96, |x, y| {
+                let left = 30 + 8 * n;
+                if (left..left + 12).contains(&x) && (40..60).contains(&y) {
+                    return image::Rgba([230, 20, 20, 255]);
+                }
+                let l = (50 + (x / 8 * 37 + y / 8 * 53) % 90) as u8;
+                image::Rgba([l, l, l, 255])
+            }).save(folder.join(format!("{n}.png"))).unwrap();
+        }
+        let clip = ImageSequence::from_directory(&folder).unwrap();
+        hover.app.adopt_sequence(MediaSequence::ImageSeq(clip), 24.0);
+        hover.settle();
+        hover.app.start_cropping();
+        hover.settle();
+        let found = search(&mut hover);
+        assert!(matches!(found, crop_tool::SubjectState::Found(_)), "{found:?}");
+        std::fs::remove_dir_all(&folder).unwrap();
+        hover.settle();
+        hover.check("Crop with the subject inside");
+
+        let canvas = hover.app.shown_canvas().unwrap();
+        hover.app.params.pano.crop = CropArea::new(restframe::ofx::OfxRectI { x1: 10, y1: 10, x2: 50, y2: 50 }, canvas);
+        hover.check("Crop that cuts into the subject");
     }
 
     #[test]

@@ -586,11 +586,6 @@ impl CropTool {
         self.subject
     }
 
-    #[cfg(test)]
-    pub fn set_subject_for_test(&mut self, state: SubjectState) {
-        self.subject = state;
-    }
-
     /// The settings to draw the preview with meanwhile: the finished panorama,
     /// all of it.
     pub fn preview(mut params: GuiParams) -> GuiParams {
