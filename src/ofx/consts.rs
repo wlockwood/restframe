@@ -88,7 +88,8 @@ pub const IE_PROP_REGION_OF_DEFINITION: &CStr = c"OfxImageEffectPropRegionOfDefi
 pub const IE_PROP_PROJECT_SIZE: &CStr = c"OfxImageEffectPropProjectSize";
 pub const IE_PROP_PROJECT_OFFSET: &CStr = c"OfxImageEffectPropProjectOffset";
 pub const IE_PROP_PROJECT_EXTENT: &CStr = c"OfxImageEffectPropProjectExtent";
-pub const IE_PROP_PROJECT_PIXEL_ASPECT_RATIO: &CStr = c"OfxImageEffectPropProjectPixelAspectRatio";
+// The string really has no "Project" in it.
+pub const IE_PROP_PROJECT_PIXEL_ASPECT_RATIO: &CStr = c"OfxImageEffectPropPixelAspectRatio";
 pub const IE_PROP_FRAME_RATE: &CStr = c"OfxImageEffectPropFrameRate";
 
 /// `GetRegionsOfInterest` / `GetFramesNeeded` build their out-args property
@@ -156,8 +157,8 @@ pub const COMPONENT_ALPHA: &CStr = c"OfxImageComponentAlpha";
 pub const COMPONENT_NONE: &CStr = c"OfxImageComponentNone";
 
 pub const IMAGE_OPAQUE: &CStr = c"OfxImageOpaque";
-pub const IMAGE_PRE_MULTIPLIED: &CStr = c"OfxImagePreMultiplied";
-pub const IMAGE_UNPRE_MULTIPLIED: &CStr = c"OfxImageUnPreMultiplied";
+pub const IMAGE_PRE_MULTIPLIED: &CStr = c"OfxImageAlphaPremultiplied";
+pub const IMAGE_UNPRE_MULTIPLIED: &CStr = c"OfxImageAlphaUnPremultiplied";
 
 // --- Parameters -------------------------------------------------------------
 
