@@ -287,9 +287,11 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                 let p = PathBuf::from(&raw_args[i]);
                 if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                     let known = ExportFormat::from_str_loose(ext);
-                    args.format = Some(known.ok_or_else(|| {
+                    let known = known.ok_or_else(|| {
                         format!("--output-file cannot end in .{ext}. Use .gif, .webp, .mp4, .mov, .png, .tif or .jpg")
-                    })?);
+                    })?;
+                    // Several formats end in .mp4, and --format may have named one.
+                    args.format = args.format.filter(|format| format.extension() == known.extension()).or(Some(known));
                 }
                 args.output_file = Some(p);
             }
@@ -1170,6 +1172,14 @@ mod tests {
         assert_eq!(args.input_files, [PathBuf::from("a.png"), PathBuf::from("-b.png")]);
         assert_eq!(args.output_file, Some(PathBuf::from("out.gif")));
         assert!(read("--videos a.mp4 b.mp4 -o out.gif").is_err());
+    }
+
+    #[test]
+    fn the_order_of_format_and_output_does_not_matter() {
+        for line in ["--dir in --format mp4-h265 -o a.mp4", "--dir in -o a.mp4 --format mp4-h265"] {
+            assert_eq!(read(line).unwrap().format, Some(ExportFormat::Mp4H265), "{line}");
+        }
+        assert_eq!(read("--dir in --format gif -o a.mp4").unwrap().format, Some(ExportFormat::Mp4H264));
     }
 
     #[test]
