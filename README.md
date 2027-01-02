@@ -261,7 +261,7 @@ Switch to **Border Fill (experimental)** for rotation, zoom, temporal search, wi
 ### Media & Export Support
 
 - **Video Files**: Open MP4, MOV, MKV, AVI, WebM with automatic audio stream extraction and asynchronous background decoding.
-- **Image Sequences**: Open folders of numbered PNG, JPEG, TIFF, or OpenEXR frames with an in-RAM LRU cache.
+- **Image Sequences**: Open folders of numbered PNG, JPEG, TIFF, or OpenEXR frames with an in-RAM LRU cache. Photos are turned upright as the EXIF tag of the first one says.
 - **Built-in Demo**: Launches with a synthetic animated moving sequence when no footage is loaded.
 - **Batch Sequence & Video Exporter**: An export never replaces a file it is made from. It stops with an error instead.
   - **Animated GIF (`.gif`)**: One palette for the whole clip, chosen from a sample of its frames. Frames are compressed in parallel, and pixels that hardly change are not stored again. At most 50 fps, because browsers slow down faster GIFs.

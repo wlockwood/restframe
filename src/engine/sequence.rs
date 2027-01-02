@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 use super::pipeline::{FrameBuffer, FrameSource, TrackFrame};
 use super::video::{cached_frame_budget, AudioInfo, LruCache, VideoSequence};
 use crate::progress::Progress;
+use image::metadata::Orientation;
+use image::ImageDecoder;
 
 /// Natural string comparison for filenames with embedded numbers (e.g. `img_2.png` < `img_10.png`).
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -68,6 +70,9 @@ pub struct ImageSequence {
     cache: Mutex<LruCache<FrameBuffer>>,
     max_cached_frames: usize,
     pub is_synthetic: bool,
+    /// That of the first picture, for all of them. A camera that is tilted far
+    /// changes its mind in the middle of a burst, and the scene must not turn.
+    orientation: Orientation,
 }
 
 impl ImageSequence {
@@ -109,7 +114,8 @@ impl ImageSequence {
         }
 
         // Verify and load the first frame to determine dimensions
-        let first_frame = Self::load_file_from_disk(&file_paths[0])?;
+        let orientation = Self::orientation_of(&file_paths[0]);
+        let first_frame = Self::load_file_from_disk(&file_paths[0], orientation)?;
         let (w, h) = (first_frame.width, first_frame.height);
 
         let max_cached_frames = cached_frame_budget(w, h);
@@ -133,6 +139,7 @@ impl ImageSequence {
             cache: Mutex::new(cache),
             max_cached_frames,
             is_synthetic: false,
+            orientation,
         })
     }
 
@@ -161,6 +168,7 @@ impl ImageSequence {
             cache: Mutex::new(cache),
             max_cached_frames,
             is_synthetic: true,
+            orientation: Orientation::NoTransforms,
         }
     }
 
@@ -173,8 +181,17 @@ impl ImageSequence {
         self.cache.lock().unwrap().len()
     }
 
-    fn load_file_from_disk(path: &Path) -> Option<FrameBuffer> {
-        let img = image::open(path).ok()?.to_rgba8();
+    /// How a picture has to be turned to be upright.
+    fn orientation_of(path: &Path) -> Orientation {
+        image::ImageReader::open(path).ok()
+            .and_then(|reader| reader.into_decoder().ok()?.orientation().ok())
+            .unwrap_or(Orientation::NoTransforms)
+    }
+
+    fn load_file_from_disk(path: &Path, orientation: Orientation) -> Option<FrameBuffer> {
+        let mut img = image::open(path).ok()?;
+        img.apply_orientation(orientation);
+        let img = img.to_rgba8();
         let (w, h) = img.dimensions();
         Some(FrameBuffer::from_rgba8_vec(w, h, img.into_raw()))
     }
@@ -194,7 +211,7 @@ impl ImageSequence {
         let fb = if self.is_synthetic {
             generate_synthetic_frame(self.width, self.height, index)
         } else {
-            Self::load_file_from_disk(&self.file_paths[index])?
+            Self::load_file_from_disk(&self.file_paths[index], self.orientation)?
         };
 
         let arc_fb = Arc::new(fb);
@@ -467,5 +484,29 @@ mod tests {
         }
         // By length alone, the longer spelling of a smaller name came last.
         assert_eq!(natural_cmp("x0001", "x1a"), Ordering::Less);
+    }
+
+    #[test]
+    fn photos_are_turned_upright_together() {
+        use image::ImageEncoder;
+        let folder = std::env::temp_dir().join(format!("restframe-upright-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        // Wider than high as stored, and dark on the left.
+        let stored = image::RgbImage::from_fn(64, 32, |x, _| image::Rgb([if x < 32 { 10 } else { 240 }; 3]));
+        // EXIF with one tag: 6 is a quarter turn to the right, 1 is none.
+        for (name, tag) in [("a.jpg", 6u8), ("b.jpg", 1)] {
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(fs::File::create(folder.join(name)).unwrap());
+            let exif = [b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[tag, 0, 0, 0, 0, 0, 0, 0]].concat();
+            encoder.set_exif_metadata(exif).unwrap();
+            encoder.write_image(&stored, 64, 32, image::ExtendedColorType::Rgb8).unwrap();
+        }
+        let sequence = ImageSequence::from_directory(&folder).unwrap();
+        assert_eq!((sequence.width, sequence.height), (32, 64));
+        for index in 0..2 {
+            let frame = sequence.get_or_load(index).unwrap();
+            assert_eq!((frame.width, frame.height), (32, 64));
+            assert!(frame.data[0] < 60 && frame.data[frame.data.len() - 4] > 200);
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 }
