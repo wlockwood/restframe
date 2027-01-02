@@ -451,6 +451,7 @@ fn prepare(
     let SolveKey { size, len, affine, .. } = *key;
     if !scratch.shot.as_ref().is_some_and(|s| s.key == *key) {
         scratch.shot = None;
+        scratch.canvas_cache = None;
         let path = if affine.is_some() {
             let mut poses = vec![Some(Mat3::IDENTITY)];
             for n in lo..hi {
@@ -509,6 +510,8 @@ fn prepare(
     let path = shot.path.with_correction(opts.lens);
     if !shot.plate.as_ref().is_some_and(|p| p.0 == plate_key) {
         shot.plate = None;
+        // It holds the old plate too, and both together can take gigabytes.
+        scratch.canvas_cache = None;
         shot.subject = None;
         shot.trim = None;
         let progress = &scratch.progress;
@@ -1219,5 +1222,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Fails to see the old plate once the first frame of the next one is read.
+    struct Watched {
+        still: Still,
+        old: std::cell::RefCell<std::sync::Weak<CleanPlate>>,
+        alive: Cell<bool>,
+    }
+
+    impl FrameSource for Watched {
+        fn source_len(&self) -> usize {
+            self.still.source_len()
+        }
+        fn get_frame(&self, i: isize) -> Option<Arc<FrameBuffer>> {
+            self.alive.set(self.old.borrow().upgrade().is_some());
+            self.still.get_frame(i)
+        }
+        fn get_track_frame(&self, i: isize) -> Option<Arc<TrackFrame>> {
+            self.still.get_track_frame(i)
+        }
+    }
+
+    #[test]
+    fn the_old_plate_is_gone_before_the_next_one_is_built() {
+        let mut fb = FrameBuffer::new(160, 96);
+        for (i, pixel) in fb.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let l = (i as u32).wrapping_mul(2654435761).to_be_bytes()[0];
+            *pixel = [l, l, l, 255];
+        }
+        let still = Still { frame: Arc::new(fb), reads: Cell::new(0), tracks: Cell::new(0) };
+        let source = Watched { still, old: Default::default(), alive: Cell::new(false) };
+        let mut params = GuiParams::default();
+        params.pano.solver = TrackSolver::KltRotationBa;
+        params.pano.canvas = CanvasMode::Medoid;
+        let mut scratch = PipelineScratch::default();
+        render_frame(0, &source, &params, &mut scratch).unwrap();
+        *source.old.borrow_mut() = Arc::downgrade(&scratch.shot.as_ref().unwrap().plate.as_ref().unwrap().1);
+        params.pano.canvas = CanvasMode::FirstWriter;
+        render_frame(0, &source, &params, &mut scratch).unwrap();
+        assert!(!source.alive.get());
     }
 }
