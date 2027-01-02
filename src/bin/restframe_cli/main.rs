@@ -65,6 +65,7 @@ struct CliArgs {
 
     progress_json: bool,
     cancel_file: Option<PathBuf>,
+    benchmark: bool,
 }
 
 impl Default for CliArgs {
@@ -99,6 +100,7 @@ impl Default for CliArgs {
 
             progress_json: false,
             cancel_file: None,
+            benchmark: false,
         }
     }
 }
@@ -166,6 +168,7 @@ fn print_help() {
     println!("    --no-download            Never download anything. Setting RESTFRAME_NO_DOWNLOAD=1 does the same");
     #[cfg(feature = "ml")]
     println!("    --ml-check               Time the ML models on each device here, and exit");
+    println!("    --benchmark              Run a ~30-second CPU, GPU, memory, and disk benchmark for Restframe, and exit");
     println!("    --motion-mode <MODE>     Motion alignment mode (default: hybrid). Others select affine-lk");
     println!("                             Choices: hybrid, estimated, analytic");
     println!("    --track-model <MODEL>    Photometric tracking model (default: auto). Others select affine-lk");
@@ -359,6 +362,7 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                 restframe::solver::ml::check();
                 std::process::exit(0);
             }
+            "--benchmark" => args.benchmark = true,
             #[cfg(feature = "ml")]
             "--ml-download" | "--ml-download-superpoint" => {
                 only_get_models = true;
@@ -498,6 +502,9 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
         get_models(superpoint, None)?;
         println!("The AI models are installed.");
         std::process::exit(0);
+    }
+    if args.benchmark {
+        return Ok(args);
     }
     if args.mode == CliMode::PanoGif && may_download && source_exists(&args) {
         let tracking = if solver_given { args.pano.solver == TrackSolver::SuperPointLightGlueBa } else { !asks_for_affine(&args) };
@@ -945,6 +952,11 @@ fn run() -> i32 {
     if let Err(e) = handler {
         eprintln!("Ctrl+C will not clean up temporary files ({e})");
     }
+    if args.benchmark {
+        restframe::priority::init_low_priority_rayon_pool();
+        let completed = restframe::engine::benchmark::run(&cancel_flag);
+        return i32::from(!completed);
+    }
     // Before unpacking a video, which may need the space.
     restframe::engine::leftovers::remove();
     // Watcher thread for cancellation file
@@ -1127,6 +1139,15 @@ mod tests {
         ] {
             assert!(read(line).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn benchmark_flag_skips_source_requirements() {
+        let args = read("--benchmark").unwrap();
+        assert!(args.benchmark);
+        let with_dir = read("--benchmark --ml-models-dir models").unwrap();
+        assert!(with_dir.benchmark);
+        assert_eq!(with_dir.models_dir, Some(PathBuf::from("models")));
     }
 
     #[test]

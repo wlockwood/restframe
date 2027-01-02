@@ -543,6 +543,178 @@ pub fn check() {
     check_masks();
 }
 
+pub(crate) struct TrackingBench {
+    pub model: &'static str,
+    pub backend: &'static str,
+    pub is_cpu: bool,
+    pub detect_ms: f64,
+    pub match_ms: f64,
+    pub matches: usize,
+    pub open_ms: f64,
+}
+
+pub(crate) struct MaskBench {
+    pub backend: &'static str,
+    pub is_cpu: bool,
+    pub mask_ms: f64,
+    pub open_ms: f64,
+}
+
+pub(crate) struct MlBench {
+    pub runtime_error: Option<String>,
+    pub models_dir: Option<PathBuf>,
+    pub tracking: Option<Result<TrackingBench, String>>,
+    pub masking: Option<Result<MaskBench, String>>,
+    pub notes: Vec<String>,
+}
+
+/// Time the installed ML models on the best working backend for the system benchmark.
+/// Never downloads anything and respects `cancel` between inferences.
+pub(crate) fn benchmark(cancel: &std::sync::atomic::AtomicBool) -> MlBench {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let mut out = MlBench {
+        runtime_error: runtime_error(),
+        models_dir: options::models_dir(),
+        tracking: None,
+        masking: None,
+        notes: Vec::new(),
+    };
+    if out.runtime_error.is_some() {
+        return out;
+    }
+    let Some(dir) = out.models_dir.clone() else {
+        return out;
+    };
+
+    let choice = device_choice();
+    let base_backends = plan_backends(choice, available_eps());
+
+    if let Some(kind) = Detector::installed(&dir) {
+        let mut last_err = None;
+        for &backend in &base_backends {
+            if cancel.load(Ordering::Relaxed) {
+                last_err = Some("cancelled".to_string());
+                break;
+            }
+            match Matcher::time_budgeted(&dir, kind, backend, Duration::from_secs_f64(2.5), cancel) {
+                Ok(res) => {
+                    out.tracking = Some(Ok(res));
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    if !backend.is_cpu() {
+                        out.notes.push(format!(
+                            "{} tracking unavailable on {}: {err}",
+                            kind.file,
+                            backend.label()
+                        ));
+                    }
+                    last_err = Some(err);
+                }
+            }
+        }
+        if out.tracking.is_none() {
+            if let Some(err) = last_err {
+                out.tracking = Some(Err(err));
+            }
+        }
+    }
+
+    let mask_path = dir.join("modnet.onnx");
+    if mask_path.is_file() && !cancel.load(Ordering::Relaxed) {
+        let mut backends = base_backends;
+        if matches!(choice, DeviceChoice::Auto | DeviceChoice::Npu | DeviceChoice::QnnHtp)
+            && npu_copy(&mask_path).is_some()
+        {
+            backends.insert(0, Backend::Npu);
+        }
+        const SIDE: usize = MASK_SIDE;
+        let data: Vec<f32> = (0..3 * SIDE * SIDE)
+            .map(|i| {
+                let (x, y) = (
+                    (i % SIDE) as f32 / SIDE as f32 - 0.5,
+                    (i / SIDE % SIDE) as f32 / SIDE as f32 - 0.5,
+                );
+                let head = x * x + (y + 0.15) * (y + 0.15) < 0.015;
+                let body = y > 0.0 && x.abs() < 0.1 + 0.3 * y;
+                if head || body {
+                    0.6 - 0.3 * (i / SIDE / SIDE) as f32
+                } else {
+                    -0.5 + 0.3 * y
+                }
+            })
+            .collect();
+        let run_once = |net: &mut Session| -> ort::Result<()> {
+            let input = TensorRef::from_array_view(([1, 3, SIDE, SIDE], &*data))?;
+            let out = net.run(ort::inputs![input])?;
+            let _ = out[0].try_extract_tensor::<f32>()?;
+            Ok(())
+        };
+        let mut last_err = None;
+        for backend in backends {
+            if cancel.load(Ordering::Relaxed) {
+                last_err = Some("cancelled".to_string());
+                break;
+            }
+            let started = Instant::now();
+            let attempt = open(&mask_path, &mask_sizes(), backend).and_then(|mut net| {
+                run_once(&mut net)?;
+                let open_ms = started.elapsed().as_secs_f64() * 1e3;
+                let loop_start = Instant::now();
+                let mut runs = 0usize;
+                let budget = Duration::from_secs_f64(2.0);
+                while runs < 30 {
+                    if runs >= 3 && (cancel.load(Ordering::Relaxed) || loop_start.elapsed() >= budget) {
+                        break;
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    run_once(&mut net)?;
+                    runs += 1;
+                }
+                if runs == 0 {
+                    return Err(ort::Error::new("cancelled"));
+                }
+                let mask_ms = loop_start.elapsed().as_secs_f64() * 1e3 / runs as f64;
+                Ok(MaskBench {
+                    backend: backend.label(),
+                    is_cpu: backend.is_cpu(),
+                    mask_ms,
+                    open_ms,
+                })
+            });
+            match attempt {
+                Ok(res) => {
+                    out.masking = Some(Ok(res));
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if !backend.is_cpu() {
+                        out.notes.push(format!(
+                            "modnet.onnx unavailable on {}: {msg}",
+                            backend.label()
+                        ));
+                    }
+                    last_err = Some(msg);
+                }
+            }
+        }
+        if out.masking.is_none() {
+            if let Some(err) = last_err {
+                out.masking = Some(Err(err));
+            }
+        }
+    }
+
+    out
+}
+
 fn check_tracking() {
     let installed = options::models_dir().and_then(|dir| Some((Detector::installed(&dir)?, dir)));
     let Some((kind, dir)) = installed else {
@@ -926,6 +1098,95 @@ impl Matcher {
         }
         let count = (FRAMES - 2) as f64;
         Ok((find / count, pair / count, found / (FRAMES - 2)))
+    }
+
+    fn time_budgeted(
+        dir: &Path,
+        kind: &'static Detector,
+        backend: Backend,
+        budget: std::time::Duration,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<TrackingBench, String> {
+        use std::sync::atomic::Ordering;
+
+        const SIZE: (usize, usize) = (360, 480);
+        const FRAMES: usize = 12;
+        let frames: Vec<_> = (0..FRAMES)
+            .map(|n| TrackFrame {
+                width: SIZE.0 as u32,
+                height: SIZE.1 as u32,
+                luma: (0..SIZE.0 * SIZE.1)
+                    .map(|i| {
+                        let (x, y) = ((i % SIZE.0 + 3 * n) / 12, i / SIZE.0 / 12);
+                        ((x * 7919 + y * 104_729).wrapping_mul(2_654_435_761) >> 13) as u8
+                    })
+                    .collect(),
+                scale: 1.0,
+            })
+            .collect();
+        let open_start = Instant::now();
+        let [detector, glue] = Self::models(dir, kind, Some(SIZE)).map(|(path, sizes)| {
+            open(&path, &sizes, backend).map(|session| Model {
+                session,
+                backend,
+                path,
+                sizes,
+                pace: Pace {
+                    runs: Pace::RUNS,
+                    best: 0.0,
+                },
+            })
+        });
+        let error = |e: ort::Error| e.to_string();
+        let mut matcher = Self {
+            kind,
+            detector: detector.map_err(error)?,
+            glue: glue.map_err(error)?,
+            cache: VecDeque::new(),
+        };
+        let open_ms = open_start.elapsed().as_secs_f64() * 1e3;
+        let mut run = |a: usize, b: usize| {
+            let started = Instant::now();
+            let found = matcher
+                .matches((a, 1.0), (b, 1.0), &frames[a], &frames[b])
+                .map(|found| found.len());
+            let moved = matcher.detector.backend != backend || matcher.glue.backend != backend;
+            match found {
+                Some(found) if !moved => Ok((started.elapsed().as_secs_f64() * 1e3, found)),
+                _ => Err("it could not run".to_string()),
+            }
+        };
+        // Warmup also compiles the models on DirectML/QNN/CUDA.
+        run(0, 1)?;
+        let loop_start = Instant::now();
+        let (mut find, mut pair, mut found, mut done) = (0.0, 0.0, 0usize, 0usize);
+        for b in 2..FRAMES {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if b >= 4 && loop_start.elapsed() >= budget {
+                break;
+            }
+            let first = run(b - 1, b)?;
+            let again = run(b - 1, b)?;
+            find += (first.0 - again.0).max(0.0);
+            pair += again.0;
+            found += again.1;
+            done += 1;
+        }
+        if done == 0 {
+            return Err("cancelled".to_string());
+        }
+        let count = done as f64;
+        Ok(TrackingBench {
+            model: kind.file,
+            backend: backend.label(),
+            is_cpu: backend.is_cpu(),
+            detect_ms: find / count,
+            match_ms: pair / count,
+            matches: found / done,
+            open_ms,
+        })
     }
 
     pub(super) fn matches(

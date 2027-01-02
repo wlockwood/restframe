@@ -18,6 +18,7 @@ pub mod mesh;
 pub mod timeline;
 pub mod timing;
 pub mod batch;
+pub mod benchmark;
 #[cfg(feature = "ml")]
 pub mod downloads;
 /// A build without ML has nothing to get.

@@ -89,6 +89,9 @@ cargo test
 
 # Run kernel micro-benchmarks at 1080p and 4K:
 cargo run --release --example bench
+
+# Run a ~30-second CPU, GPU, memory, and disk benchmark for Restframe:
+cargo run --release --bin restframe-cli -- --benchmark
 ```
 
 ---
