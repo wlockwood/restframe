@@ -16,8 +16,8 @@ use restframe::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
 use restframe::engine::downloads::{self, Download};
 use restframe::engine::timeline::Timeline;
 use restframe::engine::export::{
-    save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat, ExportOptions,
-    ExportProgress, ExportQuality, ExportSpeed, FrameRateCap, MaxResolution,
+    refuse_to_replace_source, save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat,
+    ExportOptions, ExportProgress, ExportQuality, ExportSpeed, FrameRateCap, MaxResolution,
 };
 use restframe::engine::pipeline::{render_consensus_panorama, FrameSource, GuiParams, PipelineScratch};
 use restframe::engine::sequence::{ImageSequence, MediaSequence};
@@ -736,6 +736,7 @@ fn render_static_consensus_panorama(
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<(), String> {
     const CANCELLED: &str = "Operation cancelled by host";
+    refuse_to_replace_source(&sequence, [output_path.to_path_buf()])?;
     let cancelled = || cancel_flag.load(Ordering::Relaxed);
     let mut scratch = PipelineScratch::default();
     emit_share(json_mode, 0.0, 0, 1, 0.0, "Reading the source", false, None);

@@ -116,7 +116,7 @@ fn stem_of(path: &Path) -> String {
 }
 
 /// Compares paths the way the file system does.
-fn path_key(path: &Path) -> String {
+pub(super) fn path_key(path: &Path) -> String {
     let full = fs::canonicalize(path).unwrap_or_else(|_| {
         // Not there yet, so resolve the folder that will hold it.
         match (path.parent().map(fs::canonicalize), path.file_name()) {

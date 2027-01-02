@@ -4,6 +4,7 @@ use crate::progress::{PhasePlan, Progress, Stage};
 use crate::viewer::{Color, Scene, FOOTAGE};
 use super::timing::{export_phases, render_plan, unpack_seconds, Workload};
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender};
 
 use super::leftovers::{self, Unfinished, PARTIAL_MARK};
+use super::batch::path_key;
 use super::ffmpeg::{hardware_encoder, Hardware, HardwareEncoder, VideoCodec};
 use super::gif::{self, GifWriter, PaletteBuilder};
 use super::ordered::FramePicker;
@@ -475,6 +477,19 @@ pub fn start_export_shared(
     start_export_timed(sequence, config, Arc::default(), Arc::new(Progress::new(Vec::new())), Some(setup))
 }
 
+/// Fails if one of `targets` is a file that `sequence` is made from.
+pub fn refuse_to_replace_source(sequence: &MediaSequence, targets: impl IntoIterator<Item = PathBuf>) -> Result<(), String> {
+    // Only what is there can be a source, and usually nothing is.
+    let mut existing = targets.into_iter().filter(|target| target.exists()).peekable();
+    if existing.peek().is_none() {
+        return Ok(());
+    }
+    let sources: HashSet<String> = sequence.files().iter().map(|path| path_key(path)).collect();
+    existing.find(|target| sources.contains(&path_key(target))).map_or(Ok(()), |target| Err(format!(
+        "The result would replace {}, which it is made from. Choose another name or folder", target.display(),
+    )))
+}
+
 /// Export as the last part of work that `timing` already covers.
 pub(super) fn start_export_timed(
     sequence: Arc<MediaSequence>,
@@ -488,6 +503,13 @@ pub(super) fn start_export_timed(
             "There is nothing to export, because the first frame ({}) comes after the last ({})",
             config.start_frame, config.end_frame,
         ));
+    }
+    let end = config.end_frame.min(sequence.frame_count().saturating_sub(1));
+    let target = |name: String| config.output_dir.join(format!("{name}.{}", config.format.extension()));
+    if config.format.is_video() {
+        refuse_to_replace_source(&sequence, std::iter::once(target(config.filename.clone())))?;
+    } else {
+        refuse_to_replace_source(&sequence, (config.start_frame..=end).map(|n| target(format!("{}_{n:05}", config.filename))))?;
     }
     if !config.output_dir.exists() {
         fs::create_dir_all(&config.output_dir)
@@ -1848,6 +1870,31 @@ mod tests {
             let drawn = render_frame_cancellable(index, source.as_ref(), &params, &mut scratch, None).unwrap();
             let written = image::open(folder.join(format!("shot_{index:05}.png"))).unwrap().to_rgba8();
             assert!(written.into_raw() == drawn.data, "frame {index}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_export_never_replaces_its_source() {
+        let folder = folder("itself");
+        let names: Vec<_> = (0..4).map(|n| folder.join(format!("shot_{n:05}.png"))).collect();
+        for name in &names {
+            image::RgbaImage::from_pixel(32, 32, image::Rgba([90, 90, 90, 255])).save(name).unwrap();
+        }
+        let before = fs::read(&names[0]).unwrap();
+        let source = Arc::new(MediaSequence::ImageSeq(super::super::sequence::ImageSequence::from_directory(&folder).unwrap()));
+        let error = |config| start_export(Arc::clone(&source), config).err();
+        assert!(error(config(&folder, ExportFormat::PngSequence, 0..=usize::MAX)).unwrap().contains("shot_00000.png"));
+        // The same folder by another name.
+        let roundabout = folder.join("..").join(folder.file_name().unwrap());
+        assert!(error(config(&roundabout, ExportFormat::PngSequence, 2..=3)).unwrap().contains("shot_00002.png"));
+        if cfg!(windows) {
+            let other_case = ExportConfig { filename: "SHOT".into(), ..config(&folder, ExportFormat::PngSequence, 0..=3) };
+            assert!(error(other_case).is_some());
+        }
+        assert_eq!(fs::read(&names[0]).unwrap(), before);
+        for okay in [config(&folder, ExportFormat::JpegSequence, 0..=3), config(&folder.join("new"), ExportFormat::PngSequence, 0..=3)] {
+            assert_eq!(last_event(&start_export(Arc::clone(&source), okay).unwrap()).error, None);
         }
         fs::remove_dir_all(folder).unwrap();
     }

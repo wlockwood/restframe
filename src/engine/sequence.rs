@@ -289,6 +289,15 @@ impl MediaSequence {
         }
     }
 
+    /// The files this is made from.
+    pub(super) fn files(&self) -> &[PathBuf] {
+        match self {
+            Self::ImageSeq(s) => &s.file_paths,
+            Self::Video(v) => std::slice::from_ref(&v.metadata.path),
+            Self::Demo(_) => &[],
+        }
+    }
+
     pub fn extraction_status(&self) -> Option<(usize, usize, bool)> {
         match self {
             Self::Video(v) => Some((v.extracted_frame_count(), v.frame_count(), v.is_extraction_done())),
