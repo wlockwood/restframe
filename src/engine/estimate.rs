@@ -283,7 +283,7 @@ pub fn format_range(est: &SizeEstimate) -> String {
 /// Contextual opinion or suggestion for the chosen format and settings.
 pub fn advice(
     format: ExportFormat,
-    _options: ExportOptions,
+    options: ExportOptions,
     est: &SizeEstimate,
     is_panogif: bool,
     batch_count: usize,
@@ -311,6 +311,15 @@ pub fn advice(
             warning: false,
             text: "Great GIF replacement: full color, transparency, and 5–30× smaller files.",
         }),
+        ExportFormat::Mp4H264
+            if options.speed != ExportSpeed::Small
+                && est.out_width.max(est.out_height) > 4096 =>
+        {
+            Some(FormatAdvice {
+                warning: true,
+                text: "Canvases over 4096 px exceed H.264 GPU encoder limits and fall back to slower CPU encoding. Choose MP4 (H.265) (GPU up to 8192 px, 2–3× smaller) or set Max size to 3840 px.",
+            })
+        }
         ExportFormat::Mp4H264
             if is_panogif
                 && (est.out_width as u64 * est.out_height as u64 >= 1_500_000
@@ -465,6 +474,30 @@ mod tests {
         assert_eq!(opts.scaled_dimensions(1280, 720, false), (1280, 720));
         let opts720 = ExportOptions { max_edge: MaxResolution::Px720, ..ExportOptions::default() };
         assert_eq!(opts720.scaled_dimensions(1280, 720, false), (720, 405));
+    }
+
+    #[test]
+    fn advice_warns_on_h264_over_4096_gpu_limit() {
+        let wide = panogif_input(5000, 2000, 300, 30.0, ExportFormat::Mp4H264);
+        let est_wide = estimate_size(&wide);
+        let adv = advice(ExportFormat::Mp4H264, wide.options, &est_wide, true, 1).unwrap();
+        assert!(adv.warning && adv.text.contains("4096"));
+
+        let capped_opts = ExportOptions { max_edge: MaxResolution::Px3840, ..ExportOptions::default() };
+        let capped = EstimateInput { options: capped_opts, ..wide };
+        let est_capped = estimate_size(&capped);
+        let adv_capped = advice(ExportFormat::Mp4H264, capped_opts, &est_capped, true, 1);
+        assert!(adv_capped.is_some_and(|a| !a.warning));
+
+        let small_opts = ExportOptions { speed: ExportSpeed::Small, ..ExportOptions::default() };
+        let est_small = estimate_size(&EstimateInput { options: small_opts, ..wide });
+        let adv_small = advice(ExportFormat::Mp4H264, small_opts, &est_small, true, 1);
+        assert!(adv_small.is_some_and(|a| !a.warning));
+
+        let h265 = EstimateInput { format: ExportFormat::Mp4H265, ..wide };
+        let est_h265 = estimate_size(&h265);
+        let adv_h265 = advice(ExportFormat::Mp4H265, h265.options, &est_h265, true, 1);
+        assert!(adv_h265.is_some_and(|a| !a.warning));
     }
 
     #[test]
