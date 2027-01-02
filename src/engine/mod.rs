@@ -2,6 +2,7 @@
 
 pub mod export;
 pub mod ffmpeg;
+pub mod leftovers;
 pub mod pipeline;
 pub mod sequence;
 pub mod shared;

@@ -12,6 +12,7 @@ use std::thread;
 use super::pipeline::{FrameBuffer, FrameSource, TrackFrame};
 use crate::progress::{Progress, Stage};
 use super::ffmpeg::FrameSync;
+use super::leftovers;
 use crate::viewer::{Grey, Scene, FOOTAGE};
 
 #[derive(Clone, Debug)]
@@ -132,18 +133,7 @@ impl VideoSequence {
             meta.frame_count = ((meta.duration_secs * f64::from(fps)).round() as usize).max(1);
         }
 
-        // A batch and the preview can open videos in the same millisecond.
-        static OPENED: AtomicUsize = AtomicUsize::new(0);
-        let session_id = format!(
-            "restframe_vid_{}_{}_{}",
-            std::process::id(),
-            OPENED.fetch_add(1, Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        );
-        let temp_dir = std::env::temp_dir().join(session_id);
+        let temp_dir = leftovers::temp_path(leftovers::VIDEO, "");
         fs::create_dir_all(&temp_dir)
             .map_err(|e| format!("Failed to create temp directory for video: {}", e))?;
 
@@ -277,7 +267,7 @@ impl VideoSequence {
         full_meta.audio = audio.join().unwrap_or_default();
 
         if extraction_done.load(Ordering::Acquire) && !first_frame_path.exists() {
-            let _ = fs::remove_dir_all(&temp_dir);
+            let _ = leftovers::delete(&temp_dir);
             let reason = extraction_error.lock().unwrap().take().unwrap_or_else(|| "no frames found".into());
             return Err(format!("FFmpeg could not extract any frames ({reason})"));
         }
@@ -533,27 +523,25 @@ fn count_extracted(folder: &Path) -> usize {
     }).count()
 }
 
-impl Drop for VideoSequence {
-    fn drop(&mut self) {
+impl VideoSequence {
+    /// Stop unpacking and delete the frames, even if other threads still hold
+    /// this video. They cannot get any more frames from it.
+    pub fn discard(&self) {
         if let Ok(mut lock) = self.child_proc.lock() {
             if let Some(mut c) = lock.take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
         }
-        // Gigabytes of frames, so do not give up on a momentary scanner lock.
-        for attempt in 0..10 {
-            match fs::remove_dir_all(&self.temp_dir) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    if attempt == 9 {
-                        eprintln!("Could not delete {} ({e})", self.temp_dir.display());
-                    } else {
-                        thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                }
-                _ => break,
-            }
+        if let Err(e) = leftovers::delete(&self.temp_dir) {
+            eprintln!("Could not delete {} ({e})", self.temp_dir.display());
         }
+    }
+}
+
+impl Drop for VideoSequence {
+    fn drop(&mut self) {
+        self.discard();
     }
 }
 

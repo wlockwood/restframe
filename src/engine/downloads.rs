@@ -361,6 +361,16 @@ impl Drop for Part {
     }
 }
 
+/// Delete what was left of any download, also of files that are there by now.
+pub(super) fn remove_all_leftovers() {
+    let models = DISK.iter().chain(&MODNET).chain(&SUPERPOINT);
+    for (folder, items) in [(models_dir(), models.collect::<Vec<_>>()), (runtime_folder(), RUNTIME.iter().collect())] {
+        for (folder, item) in folder.iter().flat_map(|folder| items.iter().map(move |item| (folder, item))) {
+            remove_leftovers(&folder.join(item.file));
+        }
+    }
+}
+
 /// Delete what a Restframe that was ended midway left of a file.
 fn remove_leftovers(path: &Path) {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };

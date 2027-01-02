@@ -29,6 +29,10 @@ fn app_icon() -> egui::IconData {
 
 fn main() -> eframe::Result<()> {
     restframe::priority::init_low_priority_rayon_pool();
+    std::thread::spawn(|| {
+        restframe::priority::lower_current_thread_priority();
+        restframe::engine::leftovers::remove();
+    });
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

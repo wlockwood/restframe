@@ -913,6 +913,8 @@ fn run() -> i32 {
     if let Err(e) = handler {
         eprintln!("Ctrl+C will not clean up temporary files ({e})");
     }
+    // Before unpacking a video, which may need the space.
+    restframe::engine::leftovers::remove();
     // Watcher thread for cancellation file
     if let Some(cancel_path) = args.cancel_file.take() {
         let cancel_flag = Arc::clone(&cancel_flag);

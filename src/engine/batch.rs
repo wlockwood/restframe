@@ -15,8 +15,9 @@ use crossbeam_channel::RecvTimeoutError;
 use rayon::prelude::*;
 
 use super::export::{
-    rename_with_retry, start_export_timed, ExportConfig, ExportFormat, PARTIAL_MARK,
+    rename_with_retry, start_export_timed, ExportConfig, ExportFormat,
 };
+use super::leftovers::{Unfinished, PARTIAL_MARK};
 use super::pipeline::GuiParams;
 use super::sequence::{natural_cmp, MediaSequence};
 use super::timeline::Timeline;
@@ -297,10 +298,10 @@ fn process(
     let mut params = settings.params;
     params.debug = DebugView::Off;
     let staging = (!is_video).then(|| {
-        StagingFolder(folder.join(format!("{name}{PARTIAL_MARK}{}", std::process::id())))
+        StagingFolder(Unfinished::new(folder.join(format!("{name}{PARTIAL_MARK}{}", std::process::id()))))
     });
     let config = ExportConfig {
-        output_dir: staging.as_ref().map_or(folder, |staging| &staging.0).to_path_buf(),
+        output_dir: staging.as_ref().map_or(folder, |staging| staging.0.path()).to_path_buf(),
         filename: name.clone(),
         format: settings.format,
         retain_audio: settings.retain_audio,
@@ -341,18 +342,19 @@ fn check_writable(folder: &Path) -> io::Result<()> {
 }
 
 /// Image sequences are built in a folder of their own and moved in one step.
-struct StagingFolder(PathBuf);
+struct StagingFolder(Unfinished);
 
 impl StagingFolder {
     fn install(self, output: &Path, name: &str) -> Result<(), String> {
-        let retired = self.0.with_file_name(format!("{name}{PARTIAL_MARK}{}-old", std::process::id()));
+        let finished = self.0.finished();
+        let retired = finished.with_file_name(format!("{name}{PARTIAL_MARK}{}-old", std::process::id()));
         let replacing = output.exists();
         let moved = (|| {
             if replacing {
                 check_replaceable(output, name)?;
                 rename_with_retry(output, &retired).map_err(|e| e.to_string())?;
             }
-            rename_with_retry(&self.0, output).map_err(|e| {
+            rename_with_retry(&finished, output).map_err(|e| {
                 if replacing {
                     let _ = rename_with_retry(&retired, output);
                 }
@@ -360,23 +362,16 @@ impl StagingFolder {
             })
         })();
         if let Err(reason) = moved {
-            let kept = self.0.clone();
-            std::mem::forget(self);
             return Err(format!(
                 "The frames are finished but could not be moved to {} ({reason}). They are at {}",
-                output.display(), kept.display(),
+                output.display(), finished.display(),
             ));
         }
         if replacing {
-            let _ = fs::remove_dir_all(&retired);
+            // The new frames are in place, so nobody needs the old ones.
+            drop(Unfinished::new(retired));
         }
         Ok(())
-    }
-}
-
-impl Drop for StagingFolder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -411,8 +406,14 @@ fn check_disk() -> Result<(), String> {
     }
 }
 
+/// Available disk space on the drive holding `folder` (or its nearest existing parent).
+pub fn free_space(folder: &Path) -> Option<u64> {
+    let existing = folder.ancestors().find(|dir| dir.exists())?;
+    free_bytes(existing)
+}
+
 #[cfg(windows)]
-fn free_bytes(folder: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(folder: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -430,7 +431,7 @@ fn free_bytes(folder: &Path) -> Option<u64> {
 
 /// Elsewhere a full disk still fails the video, through FFmpeg's exit status.
 #[cfg(not(windows))]
-fn free_bytes(_: &Path) -> Option<u64> {
+pub(crate) fn free_bytes(_: &Path) -> Option<u64> {
     None
 }
 
@@ -550,13 +551,14 @@ mod tests {
         dir.file("clip_restframe/clip_restframe_00001.png");
         dir.file("new/clip_restframe_00000.png");
         let output = dir.0.join("clip_restframe");
-        StagingFolder(dir.0.join("new")).install(&output, "clip_restframe").unwrap();
+        let staging = || StagingFolder(Unfinished::new(dir.0.join("new")));
+        staging().install(&output, "clip_restframe").unwrap();
         assert!(!output.join("clip_restframe_00001.png").exists());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 
         dir.file("clip_restframe/holiday.png");
         dir.file("new/clip_restframe_00000.png");
-        assert!(StagingFolder(dir.0.join("new")).install(&output, "clip_restframe").is_err());
+        assert!(staging().install(&output, "clip_restframe").is_err());
         assert!(output.join("holiday.png").exists());
         assert!(dir.0.join("new/clip_restframe_00000.png").exists());
     }
