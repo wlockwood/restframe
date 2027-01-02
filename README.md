@@ -265,7 +265,8 @@ Switch to **Border Fill (experimental)** for rotation, zoom, temporal search, wi
 - **Built-in Demo**: Launches with a synthetic animated moving sequence when no footage is loaded.
 - **Batch Sequence & Video Exporter**: An export never replaces a file it is made from. It stops with an error instead.
   - **Animated GIF (`.gif`)**: One palette for the whole clip, chosen from a sample of its frames. Frames are compressed in parallel, and pixels that hardly change are not stored again. At most 50 fps, because browsers slow down faster GIFs.
-  - **Video Containers**: MP4 (H.264 / AAC), MP4 (H.265 / AAC), QuickTime MOV (ProRes 422 HQ / PCM Audio) with audio stream multiplexing.
+  - **Animated WebP (`.webp`)**: Full color and see-through areas, in smaller files than GIF.
+  - **Video Containers**: MP4 (H.264 / AAC), MP4 (H.265 / AAC), MP4 (AV1 / AAC), QuickTime MOV (ProRes 422 / PCM Audio, or 422 HQ at high quality) with audio stream multiplexing.
   - **Image Sequences**: Lossless PNG, high-quality JPEG, and uncompressed TIFF. Sound is saved beside them as a WAV file of the exported frames.
 
 In the app, an export uses the camera path, panorama, subject and loop that the preview has already worked out. If the preview is still working on them, the export waits and shows that progress as its own. Settings changed since then only repeat the steps they affect. **Re-fold canvas** starts over for both. Batches, the CLI, and Affine LK with the other Panogif options at their defaults work everything out themselves.

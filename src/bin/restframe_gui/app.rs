@@ -3854,7 +3854,7 @@ impl RestframeGuiApp {
                                             (FallbackFill::Diffuse, "Diffuse", "Spread the surrounding colors into the gap as a soft blur. The least distracting choice for most clips."),
                                             (FallbackFill::Extend, "Extend", "Stretch the edge of the picture outward. Big gaps show streaks."),
                                             (FallbackFill::Mirror, "Mirror", "Reflect the picture at its edge."),
-                                            (FallbackFill::Transparent, "Transparent", "Leave the gap empty, so you can fill it in another program. Stays see-through in GIF, PNG and TIFF exports. Other formats show black."),
+                                            (FallbackFill::Transparent, "Transparent", "Leave the gap empty, so you can fill it in another program. Stays see-through in GIF, WebP, PNG and TIFF exports. Other formats show black."),
                                         ] {
                                             changed |= ui.radio_value(&mut self.params.fallback, fallback, label)
                                                 .tip(Tip::new(tip).picture(Picture::Fallback(fallback)))

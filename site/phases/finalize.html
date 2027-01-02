@@ -79,7 +79,7 @@
             </figure>
             <figure class="shot narrow" data-name="MP4">
               <img src="../img/format-mp4.webp" width="960" height="600" alt="The same picture with smooth colors." loading="lazy">
-              <figcaption><strong>MP4.</strong> Smooth colors, and less than a fifth of the size. H.265 and ProRes look the same here.</figcaption>
+              <figcaption><strong>MP4.</strong> Smooth colors, and much smaller. H.265 and ProRes look the same here.</figcaption>
             </figure>
           </div>
         </div>
@@ -87,14 +87,27 @@
         <div class="scroll"><table>
           <thead><tr><th scope="col">Format</th><th scope="col">Size</th><th scope="col">Good for</th></tr></thead>
           <tbody>
-            <tr><th scope="row">GIF<br><code>gif</code></th><td>4.5 MB</td><td>Chats and web pages. Repeats by itself. No sound.</td></tr>
-            <tr><th scope="row">MP4, H.264<br><code>mp4</code></th><td>0.8 MB</td><td>Nearly everything. Plays on almost any device.</td></tr>
-            <tr><th scope="row">MP4, H.265<br><code>mp4-h265</code></th><td>0.6 MB</td><td>Smaller files. Some older devices and browsers cannot play it.</td></tr>
-            <tr><th scope="row">MOV, ProRes 422 HQ<br><code>mov-prores</code></th><td>50.1 MB</td><td>Editing in programs such as DaVinci Resolve or Final Cut.</td></tr>
+            <tr><th scope="row">GIF<br><code>gif</code></th><td>3.0 MB</td><td>Chats and web pages. Repeats by itself. No sound.</td></tr>
+            <tr><th scope="row">WebP<br><code>webp</code></th><td>2.0 MB</td><td>Chats and web pages. Full color and see-through areas. No sound.</td></tr>
+            <tr><th scope="row">MP4, H.264<br><code>mp4</code></th><td>0.6 MB</td><td>Nearly everything. Plays on almost any device.</td></tr>
+            <tr><th scope="row">MP4, H.265<br><code>mp4-h265</code></th><td>0.5 MB</td><td>Smaller files. Some older devices and browsers cannot play it.</td></tr>
+            <tr><th scope="row">MP4, AV1<br><code>mp4-av1</code></th><td>0.5 MB</td><td>Very small files. Plays in current browsers and newer devices.</td></tr>
+            <tr><th scope="row">MOV, ProRes 422<br><code>mov-prores</code></th><td>33.6 MB</td><td>Editing in programs such as DaVinci Resolve or Final Cut.</td></tr>
             <tr><th scope="row">PNG, TIFF or JPEG<br><code>png</code>, <code>tiff</code>, <code>jpeg</code></th><td>One file per frame</td><td>Editing frame by frame. PNG and TIFF lose no quality.</td></tr>
           </tbody>
         </table></div>
-        <p class="note">Real footage has more detail and noise than this drawn scene, so expect larger files. The time shares come from six real videos and are listed in <code>docs/progress-timing.md</code> in the source folder.</p>
+        <p class="note">The sizes are at the default quality, with FFmpeg's software encoders. Encoding H.264 or H.265 on a graphics card makes larger files. Real footage has more detail and noise than this drawn scene, so expect larger files. The time shares come from six real videos and are listed in <code>docs/progress-timing.md</code> in the source folder.</p>
+      </div>
+
+      <div class="setting" id="output">
+        <h3>Output options</h3>
+        <p class="where">App: Export › Output options · Command line: <code>--quality</code>, <code>--encode-speed</code>, <code>--max-size</code>, <code>--max-fps</code></p>
+        <ul>
+          <li><strong>Quality</strong> is <code>compact</code>, <code>balanced</code> or <code>high</code>. PNG and TIFF always keep full quality. For MOV, <code>high</code> makes ProRes 422 HQ.</li>
+          <li><strong>Speed</strong> is <code>fast</code>, <code>balanced</code> or <code>small</code>, for MP4 and WebP. Slower encoding makes smaller files.</li>
+          <li><strong>Max size</strong> limits the longest side to <code>3840</code>, <code>1920</code>, <code>1280</code> or <code>720</code> pixels. It never enlarges.</li>
+          <li><strong>Frame rate</strong> limits videos and animations to <code>30</code>, <code>24</code>, <code>15</code> or <code>12</code> frames per second. Image sequences keep every frame.</li>
+        </ul>
       </div>
 
       <div class="setting" id="audio">
