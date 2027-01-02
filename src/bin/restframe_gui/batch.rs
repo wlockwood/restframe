@@ -493,8 +493,7 @@ impl BatchPanel {
             ui.label("Format");
             export_format_combo(ui, "batch_fmt_combo", format);
         });
-        ui.checkbox(retain_audio, "Keep audio")
-            .tip("Keep the sound of each video. Works for MP4 and MOV; image sequences save a .wav beside them. GIF and WebP have no sound.");
+        crate::output_ui::show_audio(ui, *format, None, retain_audio);
         ui.checkbox(&mut self.overwrite, "Replace existing results")
             .tip("Make every result again and overwrite the old ones. When off, videos that already have a result are skipped, even if you have changed the settings.");
 

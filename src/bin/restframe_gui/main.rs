@@ -5,6 +5,7 @@
 
 mod ai_setup;
 mod app;
+mod export_preview;
 mod batch;
 mod crop_tool;
 mod job_view;

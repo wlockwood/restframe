@@ -68,6 +68,54 @@ pub(crate) fn export_format_combo(ui: &mut egui::Ui, salt: &str, format: &mut Ex
         .tip("The kind of file to save. H.264 plays everywhere. H.265 and AV1 make much smaller panogifs. WebP is a much smaller alternative to GIF.");
 }
 
+/// A batch may contain clips both with and without audio.
+pub(crate) fn show_audio(ui: &mut egui::Ui, format: ExportFormat, source_audio: Option<bool>, keep: &mut bool) {
+    if !format.supports_audio() {
+        let name = if format == ExportFormat::Webp { "WebP" } else { "GIF" };
+        ui.label(format!("No audio track — {name} is silent."))
+            .tip("Choose MP4 or MOV to include sound in the video.");
+    } else if source_audio == Some(false) {
+        ui.label("No audio — the source is silent.")
+            .tip("There is no audio track to export.");
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(keep, "Keep audio")
+                .tip("Include sound from the selected frames when the source has audio.");
+            let status = match (*keep, format.is_video(), source_audio) {
+                (false, _, _) => "Export without audio",
+                (true, true, Some(_)) => "Audio track included in video",
+                (true, false, Some(_)) => "Audio saved as a separate WAV",
+                (true, true, None) => "Audio track in video if available",
+                (true, false, None) => "Separate WAV if audio is available",
+            };
+            ui.label(status);
+        });
+    }
+}
+
+#[test]
+fn output_audio_follows_format_and_source_without_changing_preference() {
+    use ExportFormat::*;
+    let ctx = egui::Context::default();
+    for (format, source, keep, expected) in [
+        (Mp4H264, Some(true), true, "Audio track included in video"),
+        (MovProRes, Some(true), false, "Export without audio"),
+        (Mp4Av1, Some(false), true, "No audio — the source is silent."),
+        (Gif, Some(true), true, "No audio track — GIF is silent."),
+        (Webp, None, true, "No audio track — WebP is silent."),
+        (JpegSequence, Some(true), true, "Audio saved as a separate WAV"),
+        (PngSequence, None, true, "Separate WAV if audio is available"),
+        (Mp4H265, None, true, "Audio track in video if available"),
+    ] {
+        let mut preference = keep;
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| show_audio(ui, format, source, &mut preference));
+        });
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == expected)), "{expected}");
+        assert_eq!(preference, keep);
+    }
+}
+
 /// Collapsible section for controlling quality, encoding speed, max dimensions and frame rate.
 pub(crate) fn show_output_options(
     ui: &mut egui::Ui,
@@ -81,8 +129,8 @@ pub(crate) fn show_output_options(
         format!("Output options · {}", options.summary())
     };
     egui::CollapsingHeader::new(title)
-        .id_salt((salt, "output_options"))
-        .default_open(false)
+        .id_salt((salt, "encoding_options"))
+        .default_open(salt == "export")
         .show(ui, |ui| {
             ui.add_space(2.0);
             egui::Grid::new((salt, "output_options_grid"))

@@ -1066,6 +1066,7 @@ pub struct RestframeGuiApp {
 
     // Export UI state
     show_export_panel: bool,
+    sample: crate::export_preview::Preview,
     /// When the export panel was last asked for, on egui's clock.
     export_called_at: Option<f64>,
     export_dir: PathBuf,
@@ -1229,6 +1230,7 @@ impl RestframeGuiApp {
             decode_wait: None,
             current_cancel_token: Arc::new(AtomicBool::new(false)),
             show_export_panel: false,
+            sample: crate::export_preview::Preview::new(),
             export_called_at: None,
             batch: BatchPanel::new(export_dir.clone()),
             show_batch_panel: false,
@@ -1457,17 +1459,9 @@ impl RestframeGuiApp {
                     crate::output_ui::export_format_combo(ui, "export_fmt_combo", &mut self.export_format);
                 });
 
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.export_retain_audio, "🔊 Retain Audio Track")
-                        .tip("Keep the sound of the original clip. Works for MP4 and MOV; image sequences save a .wav beside them. GIF and WebP have no sound.");
-                    if let Some(audio) = seq.audio_info() {
-                        ui.label(format!("({} audio found)", audio.codec.to_uppercase()))
-                            .tip("Your clip has sound, stored in this format.");
-                    } else {
-                        ui.label("(No audio stream in source)")
-                            .tip("Your clip has no sound to keep.");
-                    }
-                });
+                crate::output_ui::show_audio(
+                    ui, self.export_format, Some(seq.audio_info().is_some()), &mut self.export_retain_audio,
+                );
 
                 let last = seq.frame_count().saturating_sub(1);
                 let trimming = self.params.panogif && self.params.pano.trim_loop;
@@ -1513,6 +1507,25 @@ impl RestframeGuiApp {
                     self.export_format,
                     &mut self.export_options,
                 );
+
+                let config = ExportConfig {
+                    output_dir: Default::default(),
+                    filename: String::new(),
+                    format: self.export_format,
+                    retain_audio: false,
+                    start_frame: if trimming { 0 } else { self.export_start },
+                    end_frame: if trimming { last } else { self.export_end },
+                    params: self.params,
+                    options: self.export_options,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.sample.enabled, "Preview export (silent)")
+                        .tip("Loop the first 30 encoded frames without sound. The preview scales to 1024 px after encoding. Turn off to see the editor again.");
+                    if self.sample.enabled && !self.batch.is_running() {
+                        self.sample.update(ui.ctx(), seq, &self.setup, config.clone());
+                        ui.small(self.sample.status());
+                    }
+                });
 
                 let (est_frames, frames_estimated) = if trimming {
                     match self.loop_trim {
@@ -1577,12 +1590,8 @@ impl RestframeGuiApp {
                         let config = ExportConfig {
                             output_dir: self.export_dir.clone(),
                             filename: self.export_filename.clone(),
-                            format: self.export_format,
                             retain_audio: self.export_retain_audio,
-                            start_frame: if trimming { 0 } else { self.export_start },
-                            end_frame: if trimming { last } else { self.export_end },
-                            params: self.params,
-                            options: self.export_options,
+                            ..config
                         };
                         let folder = config.output_dir.clone();
                         let filename = if config.format.is_video() {
@@ -2263,6 +2272,7 @@ impl RestframeGuiApp {
     /// The three loaders each carried their own copy of this, which is how the
     /// failure paths came to differ from one another.
     fn adopt_sequence(&mut self, seq: MediaSequence, fps: f32) {
+        self.sample.clear();
         let count = seq.frame_count();
         self.playback_fps = fps;
         self.params.rotation_degrees = self.source_rotation();
@@ -2387,6 +2397,7 @@ impl RestframeGuiApp {
     /// Show the export panel, and point it out: it is on the far side of the
     /// window from the toolbar. Asking again points it out again.
     fn open_export(&mut self, ctx: &egui::Context) {
+        self.set_playing(false);
         self.show_export_panel = true;
         self.export_called_at = Some(ctx.input(|i| i.time));
     }
@@ -2829,7 +2840,8 @@ impl RestframeGuiApp {
         // Input is read into plain values first and acted on afterwards, so
         // nothing reaches back into `ctx` while its input lock is held.
         if !ctx.wants_keyboard_input() {
-            let total = self.sequence.as_ref().map_or(0, |s| s.frame_count());
+            let sample = self.sample.position();
+            let (current, total) = sample.unwrap_or_else(|| (self.current_frame, self.sequence.as_ref().map_or(0, |s| s.frame_count())));
             let last = total.saturating_sub(1);
             let mut seek: Option<usize> = None;
             let mut toggle_play = false;
@@ -2856,10 +2868,10 @@ impl RestframeGuiApp {
                 toggle_crop = !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::C);
 
                 if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::Comma) {
-                    seek = Some(self.current_frame.saturating_sub(step));
+                    seek = Some(current.saturating_sub(step));
                 }
                 if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Period) {
-                    seek = Some((self.current_frame + step).min(last));
+                    seek = Some((current + step).min(last));
                 }
                 if i.key_pressed(Key::Home) {
                     seek = Some(0);
@@ -2903,7 +2915,9 @@ impl RestframeGuiApp {
             if accept && !self.show_settings {
                 self.end_cropping(Ending::Done);
             }
-            if toggle_play {
+            if toggle_play && sample.is_some() {
+                self.sample.toggle();
+            } else if toggle_play {
                 let now_playing = !self.is_playing;
                 self.set_playing(now_playing);
             }
@@ -2912,7 +2926,11 @@ impl RestframeGuiApp {
                 self.audio_player.set_muted(muted);
             }
             if let Some(frame) = seek {
-                self.seek_to(frame);
+                if sample.is_some() {
+                    self.sample.seek(frame);
+                } else {
+                    self.seek_to(frame);
+                }
             }
             if let Some(mode) = pick_view {
                 if !self.params.panogif && self.view_mode != mode {
@@ -3144,6 +3162,10 @@ impl RestframeGuiApp {
         // Bottom Timeline & Playback Panel
         egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
             ui.add_space(6.0);
+            if self.sample.position().is_some() {
+                self.sample.timeline(ui);
+                return;
+            }
             let seq_info = self.sequence.as_ref().map(|s| {
                 (s.frame_count(), s.audio_info().map(|a| a.codec.clone()))
             });
@@ -3890,6 +3912,14 @@ impl RestframeGuiApp {
                 });
             });
         self.point_out_export(ctx, side_panel.response.rect);
+        if self.sample.position().is_some() && self.is_playing {
+            self.set_playing(false);
+        }
+        if !self.show_export_panel || !self.sample.enabled || self.export_handle.is_some()
+            || self.batch.is_running() || self.sequence.is_none()
+        {
+            self.sample.clear();
+        }
 
         // Center Viewport Panel
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -3949,6 +3979,12 @@ impl RestframeGuiApp {
                 }
             }
 
+            if let Some(tex) = self.sample.frame(ctx) {
+                let bounds = image_rect(rect, tex.size_vec2(), self.zoom, self.pan);
+                self.fit_basis = Some((bounds.width() / self.zoom, tex.size_vec2().x));
+                painter.image(tex.id(), bounds, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                return;
+            }
             if let Some(tex) = &self.result_texture {
                 let img_w = tex.size_vec2().x;
                 let img_h = tex.size_vec2().y;
@@ -4155,6 +4191,53 @@ impl RestframeGuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn export_preview_updates_with_the_controls() {
+        use restframe::engine::export::ExportQuality;
+        let ctx = egui::Context::default();
+        let mut hover = Hover { app: RestframeGuiApp::new_with_context(&ctx, None), ctx, time: 0.0 };
+        hover.app.params.panogif = false;
+        hover.app.adopt_sequence(MediaSequence::Demo(ImageSequence::synthetic_demo(192, 108, 10)), 24.0);
+        hover.app.open_export(&hover.ctx);
+        hover.app.export_format = ExportFormat::JpegSequence;
+        let mut raster = crate::raster::Raster::default();
+        for (quality, end) in [(ExportQuality::Compact, 9), (ExportQuality::High, 3)] {
+            hover.app.export_options.quality = quality;
+            hover.app.export_end = end;
+            let started = Instant::now();
+            let first = hover.frame_of(vec![]);
+            raster.update(&first.textures_delta);
+            assert!(hover.app.sample.frame(&hover.ctx).is_none());
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let output = hover.frame_of(vec![]);
+                raster.update(&output.textures_delta);
+                let status = hover.app.sample.status();
+                assert!(started.elapsed().as_secs() < 60 && !status.contains("unavailable"), "{status}");
+                if hover.app.sample.frame(&hover.ctx).is_none() { continue; }
+                assert!(status.starts_with(&format!("{} frames", end + 1)), "{status}");
+                let output = hover.frame_of(vec![]);
+                raster.update(&output.textures_delta);
+                for field in ["Quality", "Speed", "Max size", "Frame rate", "Silent preview", "Audio saved as a separate WAV"] {
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == field)), "{field}");
+                }
+                if let Some(folder) = std::env::var_os("RESTFRAME_VIEW_DIR") {
+                    let shapes = hover.ctx.tessellate(output.shapes, output.pixels_per_point);
+                    raster.draw(&shapes, (1360, 1100)).save(PathBuf::from(folder).join(format!("preview-{end}.png"))).unwrap();
+                }
+                hover.press(egui::Key::End);
+                assert_eq!(hover.app.sample.position(), Some((end, end + 1)));
+                hover.press(egui::Key::ArrowLeft);
+                assert_eq!(hover.app.sample.position(), Some((end - 1, end + 1)));
+                break;
+            }
+        }
+        hover.app.show_export_panel = false;
+        hover.frame_of(vec![]);
+        assert!(hover.app.sample.frame(&hover.ctx).is_none());
+    }
 
     #[test]
     fn opening_export_and_drag_hover_keep_the_editor_visible() {
