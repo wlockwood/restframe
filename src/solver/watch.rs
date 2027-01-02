@@ -33,7 +33,7 @@ const FAR: usize = 30;
 /// The first match that is shown has to be this [`telling`], which takes a move
 /// by about a tenth of the frame, unless none turns up for this long.
 const TELLING: f64 = 0.07;
-const PATIENCE: Duration = Duration::from_millis(900);
+const PATIENCE: Duration = Duration::from_millis(400);
 
 /// Solver coordinates to fractions of the frame.
 fn unit(coords: Coordinates) -> Mat3 {

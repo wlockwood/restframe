@@ -32,9 +32,13 @@ pub const CLOSE_UP: f32 = 3.0;
 /// the result.
 const COMPARE: f32 = 1.0;
 const JOIN: f32 = 0.7;
-/// Once the work has moved on, the comparison is cut to this, and the result
-/// stays for this long.
+/// Once the work has moved on, the comparison is cut to this, the rest runs
+/// `HURRY` times as fast, and the result stays for `RESULT` at that pace.
 const BRIEFLY: f32 = 0.5;
+const HURRY: f32 = 2.0;
+const RESULT: f32 = 1.3;
+/// The shortest arrow that still shows where it points.
+const MIN_ARROW: f32 = 28.0;
 const WHOLE: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 
 /// Whether to show the work, and how large.
@@ -70,14 +74,18 @@ struct Shown {
     textures: Vec<egui::TextureHandle>,
     since: Instant,
     change: Change,
-    /// Seconds of the comparison of two frames that were left out.
-    skipped: f32,
+    /// When the work moved on from two frames that are still moving together,
+    /// and how far along they were to be by then.
+    hurried: Option<(Instant, f32)>,
 }
 
 impl Shown {
     /// How far along the picture is, in seconds.
     fn age(&self) -> f32 {
-        self.since.elapsed().as_secs_f32() + self.skipped
+        self.hurried.map_or_else(
+            || self.since.elapsed().as_secs_f32(),
+            |(since, age)| age + since.elapsed().as_secs_f32() * HURRY,
+        )
     }
 
     /// Whether this is a pair of frames that is still moving together. If so,
@@ -86,10 +94,12 @@ impl Shown {
         if !matches!(self.picture.scene, Scene::Matched(_)) {
             return false;
         }
-        if self.skipped == 0.0 {
-            self.skipped = (COMPARE - self.age().max(BRIEFLY)).max(0.0);
+        if self.hurried.is_none() {
+            // What is left of the comparison, if it was up for less than that.
+            let left = (BRIEFLY - self.age()).max(0.0) * HURRY;
+            self.hurried = Some((Instant::now(), self.age().max(COMPARE - left)));
         }
-        self.age() < COMPARE + JOIN + BRIEFLY
+        self.age() < COMPARE + JOIN + RESULT
     }
 }
 
@@ -178,7 +188,7 @@ impl JobView {
         let last = self.shown.take();
         let change = last.as_ref().map_or(Change::Cut, |last| change(&last.picture.scene, &picture.scene));
         self.before = last.and_then(|last| last.textures.into_iter().next());
-        self.shown = Some(Shown { picture, textures, since: Instant::now(), change, skipped: 0.0 });
+        self.shown = Some(Shown { picture, textures, since: Instant::now(), change, hurried: None });
         true
     }
 
@@ -436,7 +446,7 @@ fn describe(picture: &Picture, run: &ProgressSnapshot, age: f32) -> (String, Str
 fn tell(movement: Movement) -> String {
     let mut parts = Vec::new();
     for (share, forth, back) in [(movement.right, "right", "left"), (movement.down, "down", "up")] {
-        let percent = (share.abs() * 100.0).round();
+        let percent = percent(share);
         if percent >= 1.0 {
             parts.push(format!("{percent}% {}", if share > 0.0 { forth } else { back }));
         }
@@ -591,11 +601,45 @@ fn show_match(painter: &egui::Painter, room: Rect, matched: &Matched, textures: 
         }
     }
 
-    // From the middle of the earlier view to the middle of the later one.
-    if let Some((a, b)) = earlier((0.5, 0.5)).zip(later((0.5, 0.5))).filter(|(a, b)| leave < 1.0 && a.distance(*b) > 14.0) {
-        for (width, color) in [(5.0_f32, Color32::from_black_alpha(170)), (2.0, Color32::WHITE)] {
-            painter.arrow(a, b - a, Stroke::new(width, color.gamma_multiply(1.0 - leave)));
+    // From the middle of the earlier view to the middle of the later one, as they
+    // will be. It does not wait for that, as a short job can be over before.
+    let arrow = (((age - COMPARE) / JOIN - 0.5) * 3.0).clamp(0.0, 1.0);
+    if let Some(from) = pair.place((0.5, 0.5)).filter(|_| arrow > 0.0) {
+        show_movement(painter, together(from), together((0.5, 0.5)), moved(pair.movement()), arrow);
+    }
+}
+
+/// Whether the caption has a movement to tell of, apart from turns and zooms.
+fn moved(movement: Movement) -> bool {
+    percent(movement.right).max(percent(movement.down)) >= 1.0
+}
+
+fn percent(share: f64) -> f64 {
+    (share.abs() * 100.0).round()
+}
+
+/// An arrow from `a` to `b`, or a ring if the view stayed where it was. A short
+/// arrow is drawn longer, as it would be too small to read. The caption has the
+/// real distance.
+fn show_movement(painter: &egui::Painter, a: Pos2, b: Pos2, moved: bool, strength: f32) {
+    const HEAD: f32 = 15.0;
+    // White on black stands out from any picture.
+    let (back, front) = (Color32::BLACK.gamma_multiply(strength), Color32::WHITE.gamma_multiply(strength));
+    let (middle, way) = (a + (b - a) * 0.5, (b - a).normalized());
+    if !moved || way == egui::Vec2::ZERO {
+        for (width, color) in [(7.0_f32, back), (3.0, front)] {
+            painter.circle_stroke(middle, 9.0, Stroke::new(width, color));
         }
+        return;
+    }
+    let half = way * (a.distance(b).max(MIN_ARROW) / 2.0);
+    let (from, tip) = (middle - half, middle + half);
+    for (edge, color) in [(2.0_f32, back), (0.0, front)] {
+        let neck = tip - way * HEAD;
+        painter.line_segment([from - way * edge, neck + way], Stroke::new(4.0 + 2.0 * edge, color));
+        // The edge is wider at the tip, which is sharp.
+        let (neck, tip, side) = (neck - way * edge, tip + way * (edge * 2.0), way.rot90() * (HEAD * 0.5 + edge * 1.6));
+        painter.add(Shape::convex_polygon(vec![tip, neck + side, neck - side], color, Stroke::NONE));
     }
 }
 
@@ -789,6 +833,40 @@ mod tests {
     }
 
     #[test]
+    fn every_movement_in_the_caption_gets_an_arrow() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        let gray = Arc::new(Grey { width: 160, height: 90, luma: vec![235; 160 * 90] });
+        // The bright pixels inside the dark edge, left and right of the middle.
+        let drawn = |right: f64| {
+            let pair = Pair { earlier: gray.clone(), later: gray.clone(), frames: (0, 40), warp: Mat3::translation(-right, 0.0) };
+            let matched = Matched { pair, joins: Vec::new(), agree: (20, 24) };
+            let ctx = egui::Context::default();
+            let textures = load(&ctx, &Scene::Matched(Box::new(matched.clone())));
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let output = ctx.run(input, |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                show_match(&painter, screen, &matched, [textures[0].id(), textures[1].id()], COMPARE + JOIN + 0.5);
+            });
+            let mut raster = crate::raster::Raster::default();
+            raster.update(&output.textures_delta);
+            let image = raster.draw(&ctx.tessellate(output.shapes, 1.0), (300, 200));
+            let dark = |x: u32, y: u32| image.get_pixel(x, y).0[0] < 60;
+            // How far the dark edge reaches above the middle line, on each side.
+            [142..146u32, 154..158].map(|side| side.flat_map(|x| (80..100).map(move |y| (x, y)))
+                .filter(|&(x, y)| dark(x, y)).map(|(_, y)| 100 - y).max().unwrap_or(0))
+        };
+        for right in [0.01, 0.04, 0.25] {
+            let ([left, head], [tail, other]) = (drawn(right), drawn(-right));
+            assert!(left > 0 && tail > 0 && head > 0 && other > 0, "no arrow for {right}");
+            if right < 0.1 {
+                assert!(head > left && tail > other, "{right} points the wrong way: {left} {head}, {tail} {other}");
+            }
+        }
+        let [left, right] = drawn(0.0);
+        assert!(left.abs_diff(right) <= 2 && left > 4, "no ring: {left} {right}");
+    }
+
+    #[test]
     fn a_match_lands_even_if_the_work_has_moved_on() {
         let (ctx, job) = (egui::Context::default(), Arc::new(Progress::default()));
         let mut view = JobView::default();
@@ -804,11 +882,11 @@ mod tests {
         while shows_match(&view) {
             view.follow(&ctx, &job);
             let age = view.shown.as_ref().unwrap().age();
-            assert!(!shows_match(&view) || age < COMPARE + JOIN + BRIEFLY + 0.5, "{age}");
+            assert!(!shows_match(&view) || age < COMPARE + JOIN + RESULT + 0.5, "{age}");
             std::thread::sleep(Duration::from_millis(10));
         }
         let took = started.elapsed().as_secs_f32();
-        assert!((JOIN + BRIEFLY * 1.5..JOIN + BRIEFLY * 2.0 + 0.5).contains(&took), "{took}");
+        assert!(((JOIN + RESULT) / HURRY + BRIEFLY * 0.5..(JOIN + RESULT) / HURRY + BRIEFLY + 0.5).contains(&took), "{took}");
     }
 
     fn view_pair() -> Scene {
