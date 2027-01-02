@@ -273,6 +273,8 @@ pub struct PipelineScratch {
     pub panorama: Panorama,
     pub panogif: PanoGif,
     pub(super) shot: Option<super::projected::Shot>,
+    /// Reused canvas buffer for dirty-rect updates across consecutive frames.
+    pub(super) canvas_cache: Option<super::projected::CanvasCache>,
     /// Where other renders of the same clip look for `shot`, and leave theirs.
     pub shared: Option<Arc<super::shared::SharedSetup>>,
     panogif_model: Option<TrackModel>,
@@ -351,6 +353,10 @@ pub struct PanogifStats {
     pub missing_pose: bool,
     pub projection: panogif::Projection,
     pub crop: SubjectCrop,
+    /// Where the subject moves across the shot, once it has been searched for.
+    pub subject: Option<panogif::SubjectExtent>,
+    /// True once subject detection has run on this panorama.
+    pub subject_searched: bool,
     /// The part of the canvas that is shown, however it was chosen.
     pub area: OfxRectI,
     /// How far lens correction moved the corners, as a fraction of their
@@ -390,6 +396,8 @@ impl PipelineScratch {
             missing_pose: false,
             projection: panogif::Projection::Planar,
             crop: SubjectCrop::Off,
+            subject: None,
+            subject_searched: false,
             area: plan.rect(),
             lens: None,
         })
@@ -1244,14 +1252,41 @@ fn photo_into_anchor(
     }
 }
 
-/// Render one frame of progressive-panorama ("panogif") mode.
-pub fn render_panogif_frame(
+/// A rendered frame either borrowed from `PipelineScratch`'s persistent canvas
+/// cache or freshly owned.
+pub(crate) enum RenderedFrame<'a> {
+    Borrowed(&'a FrameBuffer),
+    Owned(FrameBuffer),
+}
+
+impl std::ops::Deref for RenderedFrame<'_> {
+    type Target = FrameBuffer;
+    fn deref(&self) -> &FrameBuffer {
+        match self {
+            Self::Borrowed(fb) => fb,
+            Self::Owned(fb) => fb,
+        }
+    }
+}
+
+impl RenderedFrame<'_> {
+    pub(crate) fn into_owned(self) -> FrameBuffer {
+        match self {
+            Self::Borrowed(fb) => fb.clone(),
+            Self::Owned(fb) => fb,
+        }
+    }
+}
+
+/// Render one frame of progressive-panorama ("panogif") mode, borrowing the
+/// persistent canvas buffer when possible.
+pub(crate) fn render_panogif_frame_ref<'a>(
     current_index: usize,
     source: &impl FrameSource,
     params: &GuiParams,
-    scratch: &mut PipelineScratch,
+    scratch: &'a mut PipelineScratch,
     cancel: Option<&AtomicBool>,
-) -> Option<FrameBuffer> {
+) -> Option<RenderedFrame<'a>> {
     // The canvas is sized for the whole shot, so all of it has to be there. How
     // long the shot is may only be known then.
     if !source.wait_for(None, &scratch.progress, &|| is_cancelled(cancel)) {
@@ -1295,9 +1330,11 @@ pub fn render_panogif_frame(
     if !super::projected::legacy(params) {
         scratch.panogif = PanoGif::new();
         scratch.panogif_key = None;
-        return super::projected::render(current_index, source, params, scratch, &current_fb, &|| is_cancelled(cancel));
+        return super::projected::render_ref(current_index, source, params, scratch, &current_fb, &|| is_cancelled(cancel))
+            .map(RenderedFrame::Borrowed);
     }
     scratch.shot = None;
+    scratch.canvas_cache = None;
     if scratch.panogif_model != Some(params.track_model) {
         scratch.panogif_key = None;
         scratch.panogif_model = Some(params.track_model);
@@ -1411,7 +1448,37 @@ pub fn render_panogif_frame(
         bg_color,
     );
 
-    Some(dst_fb)
+    Some(RenderedFrame::Owned(dst_fb))
+}
+
+/// Render one frame of progressive-panorama ("panogif") mode.
+pub fn render_panogif_frame(
+    current_index: usize,
+    source: &impl FrameSource,
+    params: &GuiParams,
+    scratch: &mut PipelineScratch,
+    cancel: Option<&AtomicBool>,
+) -> Option<FrameBuffer> {
+    render_panogif_frame_ref(current_index, source, params, scratch, cancel).map(RenderedFrame::into_owned)
+}
+
+/// Render a single frame with cancellation support, borrowing from
+/// `scratch.canvas_cache` on projected panogif renders.
+pub(crate) fn render_frame_ref<'a>(
+    current_index: usize,
+    source: &impl FrameSource,
+    params: &GuiParams,
+    scratch: &'a mut PipelineScratch,
+    cancel: Option<&AtomicBool>,
+) -> Option<RenderedFrame<'a>> {
+    if is_cancelled(cancel) {
+        return None;
+    }
+    scratch.progress.viewer().set_clip(source.source_len());
+    if params.panogif {
+        return render_panogif_frame_ref(current_index, source, params, scratch, cancel);
+    }
+    render_frame_non_panogif(current_index, source, params, scratch, cancel).map(RenderedFrame::Owned)
 }
 
 /// Render a single frame with cancellation support.
@@ -1422,13 +1489,16 @@ pub fn render_frame_cancellable(
     scratch: &mut PipelineScratch,
     cancel: Option<&AtomicBool>,
 ) -> Option<FrameBuffer> {
-    if is_cancelled(cancel) {
-        return None;
-    }
-    scratch.progress.viewer().set_clip(source.source_len());
-    if params.panogif {
-        return render_panogif_frame(current_index, source, params, scratch, cancel);
-    }
+    render_frame_ref(current_index, source, params, scratch, cancel).map(RenderedFrame::into_owned)
+}
+
+fn render_frame_non_panogif(
+    current_index: usize,
+    source: &impl FrameSource,
+    params: &GuiParams,
+    scratch: &mut PipelineScratch,
+    cancel: Option<&AtomicBool>,
+) -> Option<FrameBuffer> {
     let source = &Patient { source, progress: Arc::clone(&scratch.progress), cancel };
     let current_fb = source.get_frame(current_index as isize)?;
     let w = current_fb.width as usize;

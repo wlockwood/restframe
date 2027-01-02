@@ -471,6 +471,10 @@ impl ProjectedPlan {
             y2: self.h as i32,
         }
     }
+
+    pub fn frame_rect(&self, frame: usize) -> Option<OfxRectI> {
+        self.frames.get(frame).copied().flatten().map(|g| g.rect)
+    }
 }
 
 #[cfg(test)]

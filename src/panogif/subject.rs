@@ -42,6 +42,17 @@ pub(crate) fn even_span(lo: i32, hi: i32, limit: i32) -> (i32, i32) {
 }
 
 impl SubjectExtent {
+    /// Tight pixel bounds of where the subject moves across the shot, with even
+    /// sides where the canvas allows.
+    pub fn tight_bounds(&self, canvas: (usize, usize)) -> OfxRectI {
+        self.crop(0.0, canvas)
+    }
+
+    /// Typical size of the subject in a single frame, in canvas pixels.
+    pub fn size(&self) -> f64 {
+        self.size
+    }
+
     /// The area to show, with `room` times the subject's size on every side.
     /// Its sides are even where the canvas allows, as video encoders require.
     pub fn crop(&self, room: f32, canvas: (usize, usize)) -> OfxRectI {

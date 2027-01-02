@@ -912,11 +912,41 @@ impl CleanPlate {
         background: Rgba,
         live_exposure_strength: f32,
     ) {
+        self.render_region(
+            dst,
+            dst.bounds,
+            frame,
+            revealed,
+            live,
+            path,
+            mode,
+            diagnostic,
+            background,
+            live_exposure_strength,
+        );
+    }
+
+    /// Like [`render`](Self::render), but only writes pixels inside `dst.bounds ∩ region`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_region(
+        &self,
+        dst: &RowWriter<u8>,
+        region: OfxRectI,
+        frame: usize,
+        revealed: usize,
+        live: Option<&ImageView<'_, u8>>,
+        path: &CameraPath,
+        mode: LiveCompositeMode,
+        diagnostic: Diagnostic,
+        background: Rgba,
+        live_exposure_strength: f32,
+    ) {
         let w = self.plan.w;
-        let x0 = dst.bounds.x1.max(0) as usize;
-        let y0 = dst.bounds.y1.max(0) as usize;
-        let x1 = (dst.bounds.x2.max(0) as usize).min(w);
-        let y1 = (dst.bounds.y2.max(0) as usize).min(self.plan.h);
+        let clip = dst.bounds.intersect(&region);
+        let x0 = clip.x1.max(0) as usize;
+        let y0 = clip.y1.max(0) as usize;
+        let x1 = (clip.x2.max(0) as usize).min(w);
+        let y1 = (clip.y2.max(0) as usize).min(self.plan.h);
         if x1 <= x0 || y1 <= y0 {
             return;
         }

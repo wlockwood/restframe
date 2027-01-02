@@ -150,6 +150,66 @@ impl GuiParams {
 }
 
 impl PipelineScratch {
+    /// Find where the subject moves across the already-built panorama without
+    /// rebuilding the plate or tracking. Reuses cached results via `SharedSetup`.
+    pub fn find_subject(
+        &mut self,
+        source: &impl FrameSource,
+        params: &GuiParams,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Option<SubjectExtent>> {
+        let opts = options(params);
+        let shot = self.shot.as_mut()?;
+        let lo = shot.stats.as_ref()?.run_lo as usize;
+        if let Some(found) = shot.subject {
+            self.progress.reuse(&[Stage::Subject]);
+            if let Some(stats) = &mut shot.stats {
+                stats.subject = found;
+                stats.subject_searched = true;
+            }
+            return Some(found);
+        }
+        let shared = self.shared.clone();
+        let turn = match &shared {
+            Some(shared) => Some(shared.turn(&self.progress, cancelled)?),
+            None => None,
+        };
+        if let Some(other) = turn.as_ref().and_then(|turn| turn.take()) {
+            let same = |a: &Shot, b: &Shot| {
+                a.key == b.key
+                    && a.plate.as_ref().map(|p| &p.0) == b.plate.as_ref().map(|p| &p.0)
+            };
+            if same(shot, &other) && other.subject.is_some() {
+                shot.subject = other.subject;
+            }
+        }
+        if let Some(found) = shot.subject {
+            self.progress.reuse(&[Stage::Subject]);
+            if let Some(stats) = &mut shot.stats {
+                stats.subject = found;
+                stats.subject_searched = true;
+            }
+            if let Some(turn) = turn {
+                turn.finish(Some(shot));
+            }
+            return Some(found);
+        }
+        let found = search_subject(shot, &self.progress, source, opts, lo, cancelled);
+        if let Some(subject) = found {
+            if !cancelled() {
+                shot.subject = Some(subject);
+                if let Some(stats) = &mut shot.stats {
+                    stats.subject = subject;
+                    stats.subject_searched = true;
+                }
+            }
+        }
+        if let Some(turn) = turn {
+            turn.finish(Some(shot));
+        }
+        found.filter(|_| !cancelled())
+    }
+
     /// Find the frames in `range` that loop best, with `params` as last given to
     /// a panogif render, whose camera path and panorama this uses. The result
     /// counts source frames. `None` if cancelled, not rendered, or too short.
@@ -279,14 +339,67 @@ fn tracking_image(fb: &FrameBuffer) -> TrackFrame {
     }
 }
 
-pub(super) fn render(
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CanvasCacheKey {
+    area: OfxRectI,
+    bg: [u32; 4],
+    live: LiveCompositeMode,
+    diagnostic: Diagnostic,
+    show_live: bool,
+    lens: bool,
+}
+
+/// Persistent rendered canvas buffer allowing incremental dirty-rect updates
+/// across consecutive frames when only the live frame and/or reveal advances.
+pub(super) struct CanvasCache {
+    plate: Arc<CleanPlate>,
+    key: CanvasCacheKey,
+    revealed: usize,
+    live_rect: Option<OfxRectI>,
+    buffer: FrameBuffer,
+}
+
+fn merge_dirty_rects(rects: &[Option<OfxRectI>], bounds: OfxRectI) -> Vec<OfxRectI> {
+    let mut out: Vec<OfxRectI> = rects
+        .iter()
+        .flatten()
+        .map(|r| r.intersect(&bounds))
+        .filter(|r| !r.is_empty())
+        .collect();
+    let area_of = |r: &OfxRectI| i64::from(r.width()) * i64::from(r.height());
+    let union_of = |a: &OfxRectI, b: &OfxRectI| OfxRectI {
+        x1: a.x1.min(b.x1),
+        y1: a.y1.min(b.y1),
+        x2: a.x2.max(b.x2),
+        y2: a.y2.max(b.y2),
+    };
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                let u = union_of(&out[i], &out[j]);
+                let overlaps = !out[i].intersect(&out[j]).is_empty();
+                if overlaps || area_of(&u) <= area_of(&out[i]) + area_of(&out[j]) {
+                    out[i] = u;
+                    out.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn render_ref<'a>(
     index: usize,
     source: &impl FrameSource,
     params: &GuiParams,
-    scratch: &mut PipelineScratch,
+    scratch: &'a mut PipelineScratch,
     current: &FrameBuffer,
     cancelled: &(dyn Fn() -> bool + Sync),
-) -> Option<FrameBuffer> {
+) -> Option<&'a FrameBuffer> {
     let size = (current.width as usize, current.height as usize);
     let opts = options(params);
     let len = source.source_len();
@@ -321,7 +434,7 @@ pub(super) fn render(
     } else {
         prepare(source, params, scratch, current, &key, (lo, hi), cancelled)?;
     }
-    draw(index, params, scratch, current, (lo, hi))
+    draw_ref(index, params, scratch, current, (lo, hi))
 }
 
 /// Do the steps for `params` that `scratch` has not done yet.
@@ -462,41 +575,57 @@ fn prepare(
     scratch.progress.reuse(&[Stage::Panorama]);
     let plate = &shot.plate.as_ref()?.1;
     if opts.follows_subject() && shot.subject.is_none() {
-        let progress = &scratch.progress;
-        progress.enter(Stage::Subject);
-        #[cfg(feature = "ml")]
-        let mut matting = (opts.canvas != CanvasMode::Ml && super::options::ml_available(true))
-            .then(|| solver::ml::Matting::new(&super::options::models_dir()?))
-            .flatten();
-        let subject = plate.find_subject(|n| {
-            if cancelled() {
-                return None;
-            }
-            let pixels = source.get_frame((n + lo) as isize)?;
-            #[cfg(feature = "ml")]
-            let matte = matting.as_mut().and_then(|m| m.mask(&pixels));
-            #[cfg(not(feature = "ml"))]
-            let matte = None;
-            progress.advance(Stage::Subject);
-            Some(PlateFrame { pixels, matte })
-        });
-        if cancelled() {
-            return None;
-        }
+        let subject = search_subject(shot, &scratch.progress, source, opts, lo, cancelled)?;
         shot.subject = Some(subject);
     }
+    let _ = plate;
     scratch.progress.reuse(&[Stage::Subject]);
     Some(())
 }
 
-/// Draw one frame once everything is prepared.
-fn draw(
+fn search_subject(
+    shot: &Shot,
+    progress: &Progress,
+    source: &impl FrameSource,
+    opts: super::options::PanoOptions,
+    lo: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<Option<SubjectExtent>> {
+    let plate = &shot.plate.as_ref()?.1;
+    progress.enter(Stage::Subject);
+    #[cfg(feature = "ml")]
+    let mut matting = (opts.canvas != CanvasMode::Ml && super::options::ml_available(true))
+        .then(|| solver::ml::Matting::new(&super::options::models_dir()?))
+        .flatten();
+    #[cfg(not(feature = "ml"))]
+    let _ = opts;
+    let subject = plate.find_subject(|n| {
+        if cancelled() {
+            return None;
+        }
+        let pixels = source.get_frame((n + lo) as isize)?;
+        #[cfg(feature = "ml")]
+        let matte = matting.as_mut().and_then(|m| m.mask(&pixels));
+        #[cfg(not(feature = "ml"))]
+        let matte = None;
+        progress.advance(Stage::Subject);
+        Some(PlateFrame { pixels, matte })
+    });
+    if cancelled() {
+        return None;
+    }
+    Some(subject)
+}
+
+/// Draw one frame once everything is prepared, reusing the persistent canvas
+/// buffer and updating only dirty rectangles when possible.
+fn draw_ref<'a>(
     index: usize,
     params: &GuiParams,
-    scratch: &mut PipelineScratch,
+    scratch: &'a mut PipelineScratch,
     current: &FrameBuffer,
     (lo, hi): (usize, usize),
-) -> Option<FrameBuffer> {
+) -> Option<&'a FrameBuffer> {
     let opts = options(params);
     let shot = scratch.shot.as_mut()?;
     let path = shot.path.with_correction(opts.lens);
@@ -516,33 +645,90 @@ fn draw(
             if opts.crop_subject { SubjectCrop::NotFound } else { SubjectCrop::Off },
         ),
     };
-    let mut dst = FrameBuffer::new(area.width() as u32, area.height() as u32);
-    // The plate draws the part of the canvas that the destination covers.
-    let mut writer = dst.writer();
-    writer.bounds = area;
     let bg = match params.panogif_bg_mode {
         1 => [0.12, 0.12, 0.14, 1.0],
         2 => [0.; 4],
         _ => [0., 0., 0., 1.],
     };
+    let show_live = params.panogif_show_live
+        || matches!(
+            opts.diagnostic,
+            Diagnostic::ForegroundMatte | Diagnostic::SeamDiff
+        );
+    let live_view = show_live.then(|| current.view());
     let n = index - lo;
     let revealed = if opts.full_canvas || opts.trim_loop { hi - lo } else { n };
-    plate.render(
-        &writer,
-        n,
-        revealed,
-        (params.panogif_show_live
-            || matches!(
+    let curr_live_rect = show_live.then(|| plan.frame_rect(n)).flatten();
+    let cache_key = CanvasCacheKey {
+        area,
+        bg: bg.map(f32::to_bits),
+        live: opts.live,
+        diagnostic: opts.diagnostic,
+        show_live,
+        lens: opts.lens,
+    };
+
+    let (out_w, out_h) = (area.width() as u32, area.height() as u32);
+    let can_incremental = scratch.canvas_cache.as_ref().is_some_and(|cache| {
+        Arc::ptr_eq(&cache.plate, plate)
+            && cache.key == cache_key
+            && opts.diagnostic != Diagnostic::Tracks
+            && (revealed == cache.revealed || revealed == cache.revealed + 1)
+    });
+
+    if can_incremental {
+        let cache = scratch.canvas_cache.as_mut().unwrap();
+        let reveal_rect = (revealed == cache.revealed + 1)
+            .then(|| plan.frame_rect(revealed))
+            .flatten();
+        let dirty = merge_dirty_rects(&[cache.live_rect, curr_live_rect, reveal_rect], area);
+        let mut writer = cache.buffer.writer();
+        writer.bounds = area;
+        for rect in dirty {
+            plate.render_region(
+                &writer,
+                rect,
+                n,
+                revealed,
+                live_view.as_ref(),
+                path,
+                opts.live,
                 opts.diagnostic,
-                Diagnostic::ForegroundMatte | Diagnostic::SeamDiff
-            ))
-        .then_some(&current.view()),
-        path,
-        opts.live,
-        opts.diagnostic,
-        bg,
-        1.,
-    );
+                bg,
+                1.,
+            );
+        }
+        cache.revealed = revealed;
+        cache.live_rect = curr_live_rect;
+    } else {
+        let mut buffer = match scratch.canvas_cache.take() {
+            Some(existing) if existing.buffer.width == out_w && existing.buffer.height == out_h => {
+                existing.buffer
+            }
+            _ => FrameBuffer::new(out_w, out_h),
+        };
+        let mut writer = buffer.writer();
+        writer.bounds = area;
+        plate.render(
+            &writer,
+            n,
+            revealed,
+            live_view.as_ref(),
+            path,
+            opts.live,
+            opts.diagnostic,
+            bg,
+            1.,
+        );
+        scratch.canvas_cache = Some(CanvasCache {
+            plate: Arc::clone(plate),
+            key: cache_key,
+            revealed,
+            live_rect: curr_live_rect,
+            buffer,
+        });
+    }
+
     let good = path.inliers[n].len();
     let all = good + path.outliers[n].len();
     shot.stats = Some(PanogifStats {
@@ -554,6 +740,8 @@ fn draw(
         missing_pose: plan.frames[n].is_none(),
         projection: plan.projection,
         crop,
+        subject: shot.subject.flatten(),
+        subject_searched: shot.subject.is_some(),
         area,
         lens: path.lens.map(|lens| lens.corner_shift()),
         run_lo: lo as i64,
@@ -569,7 +757,7 @@ fn draw(
             )
         }),
     });
-    Some(dst)
+    scratch.canvas_cache.as_ref().map(|c| &c.buffer)
 }
 
 #[cfg(test)]
@@ -794,6 +982,38 @@ mod tests {
     }
 
     #[test]
+    fn find_subject_reuses_built_panorama_and_exposes_stats() {
+        let mut params = GuiParams::default();
+        params.pano.solver = TrackSolver::KltRotationBa;
+        params.pano.canvas = CanvasMode::Medoid;
+        let setup = Arc::<super::super::shared::SharedSetup>::default();
+        let mut scratch = PipelineScratch::default();
+        scratch.shared = Some(Arc::clone(&setup));
+        let full = render_frame(5, &Walk, &params, &mut scratch).unwrap();
+        let stats_before = scratch.panogif_stats().unwrap();
+        assert!(!stats_before.subject_searched);
+        assert!(stats_before.subject.is_none());
+
+        let found = scratch.find_subject(&Walk, &params, &|| false).unwrap();
+        assert!(found.is_some(), "expected moving subject on Walk");
+        let stats_after = scratch.panogif_stats().unwrap();
+        assert!(stats_after.subject_searched);
+        assert_eq!(stats_after.subject, found);
+        let canvas = (full.width as usize, full.height as usize);
+        let tight = found.unwrap().tight_bounds(canvas);
+        assert!(!tight.is_empty());
+        assert!(found.unwrap().size() > 0.0);
+
+        // Second scratch sharing setup reuses the cached subject without recomputing.
+        let mut second = PipelineScratch::default();
+        second.shared = Some(Arc::clone(&setup));
+        render_frame(5, &Walk, &params, &mut second).unwrap();
+        let stats_second = second.panogif_stats().unwrap();
+        assert!(stats_second.subject_searched);
+        assert_eq!(stats_second.subject, found);
+    }
+
+    #[test]
     fn cropping_by_hand_shows_that_part_of_the_canvas() {
         for solver in [TrackSolver::KltRotationBa, TrackSolver::AffineLk] {
             let mut params = GuiParams::default();
@@ -958,6 +1178,46 @@ mod tests {
         for pair in pairs {
             assert_eq!(pair.frames.1, pair.frames.0 + 1);
             assert_lined_up(pair);
+        }
+    }
+
+    #[test]
+    fn dirty_rect_cache_matches_fresh_full_renders_byte_for_byte() {
+        let configs = [
+            (false, true, LiveCompositeMode::FullBox, Diagnostic::None),
+            (true, true, LiveCompositeMode::FullBox, Diagnostic::None),
+            (false, false, LiveCompositeMode::FullBox, Diagnostic::None),
+            (true, false, LiveCompositeMode::FullBox, Diagnostic::None),
+            (false, true, LiveCompositeMode::FeatheredBox, Diagnostic::None),
+            (true, true, LiveCompositeMode::SubjectCutout, Diagnostic::None),
+            (false, true, LiveCompositeMode::FullBox, Diagnostic::Tracks),
+        ];
+        for (full_canvas, show_live, live, diagnostic) in configs {
+            let mut params = GuiParams::default();
+            params.pano.solver = TrackSolver::KltRotationBa;
+            params.pano.canvas = CanvasMode::Medoid;
+            params.pano.full_canvas = full_canvas;
+            params.panogif_show_live = show_live;
+            params.pano.live = live;
+            params.pano.diagnostic = diagnostic;
+
+            let mut cached = PipelineScratch::default();
+            let mut reference = PipelineScratch::default();
+            for frame_idx in 0..Walk.source_len() {
+                let got = render_frame(frame_idx, &Walk, &params, &mut cached).unwrap();
+                // Drop cached canvas buffer on reference to force a full redraw every frame.
+                reference.canvas_cache = None;
+                let want = render_frame(frame_idx, &Walk, &params, &mut reference).unwrap();
+                assert_eq!(
+                    (got.width, got.height),
+                    (want.width, want.height),
+                    "dims mismatch frame {frame_idx} ({full_canvas}, {show_live}, {live:?}, {diagnostic:?})"
+                );
+                assert!(
+                    got.data == want.data,
+                    "pixel mismatch frame {frame_idx} ({full_canvas}, {show_live}, {live:?}, {diagnostic:?})"
+                );
+            }
         }
     }
 }
