@@ -1,8 +1,14 @@
 ![Restframe](assets/restframe-logo.svg)
 
-# Restframe — Living panoramas from moving shots.
+# Restframe: Hold the world still. Let the frame move.
 
-Restframe makes **panogifs** (living panoramas) and opens in **Panogif** mode. It tracks a camera shot, gradually reveals a stationary panorama and places the current frame or moving subject over it. The GUI and CLI share the same renderer.
+Restframe stabilizes video by pinning the scene in place instead of the frame. As the camera pans, the picture moves across the canvas and leaves what it has already seen behind it, so the shot builds its own panorama while the action keeps playing.
+
+![A sunset clip shown twice. Above, the ordinary video: its frame holds still while the coast slides past. Below, the Restframe version: the coast holds still while the frame moves right, building a wide panorama.](assets/compare-sunset.webp)
+
+<sub>Original clip: [Mixkit](https://mixkit.co/free-stock-video/seabird-flying-over-water-1926/).</sub>
+
+The result is called a **panogif**, and Restframe opens in **Panogif** mode. Save it as a GIF, a video or a set of pictures. The GUI and CLI share the same renderer.
 
 **Border Fill (experimental)** reconstructs uncovered edges after rotation or stabilization using nearby video frames. The DaVinci Resolve OpenFX plugin continues to provide border fill only.
 

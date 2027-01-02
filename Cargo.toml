@@ -3,7 +3,7 @@ name = "restframe"
 version = "0.2.1"
 edition = "2021"
 rust-version = "1.88"
-description = "Living panoramas from moving shots, plus an OpenFX temporal border fill plugin"
+description = "Video stabilization that pins the scene, not the frame, so a moving shot unfolds into a panorama, plus an OpenFX temporal border fill plugin"
 license = "MIT OR Apache-2.0"
 
 [lib]

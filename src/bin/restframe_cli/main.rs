@@ -101,7 +101,7 @@ impl Default for CliArgs {
 }
 
 fn print_help() {
-    println!("Restframe CLI — Living panoramas from moving shots (Panogif & Static Panorama)");
+    println!("Restframe CLI — Video stabilization that pins the scene, not the frame (Panogif & Static Panorama)");
     println!();
     println!("USAGE:");
     println!("    restframe-cli [OPTIONS]");

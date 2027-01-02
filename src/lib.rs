@@ -1,4 +1,4 @@
-//! # Restframe — Living panoramas from moving shots.
+//! # Restframe: Hold the world still. Let the frame move.
 //!
 //! Also includes an OpenFX plugin that removes the black wedges left by an arbitrary rotation
 //! (horizon levelling, a 45-degree dutch, a stabilisation solve) *without*
