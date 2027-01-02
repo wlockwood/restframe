@@ -726,6 +726,12 @@ fn export_frames(
     }
     config.end_frame = config.end_frame.min(count - 1);
     report.total = config.end_frame - config.start_frame + 1;
+    // A panogif has one canvas for all pictures. Find this out before the work, not after it.
+    if let MediaSequence::ImageSeq(images) = sequence.as_ref() {
+        if config.params.panogif {
+            check_same_size(&images.file_paths[config.start_frame..=config.end_frame])?;
+        }
+    }
 
     let mut scratch = PipelineScratch::default();
     scratch.shared = setup;
@@ -1215,6 +1221,23 @@ fn export_frames(
         encoder.finish(timing, cancel_flag, expected_encoded, cap_fps, seconds_per_frame * pixels)?;
     }
     partial.map_or(Ok(()), PartialFile::commit)
+}
+
+/// Fails if the pictures differ in size. One that cannot be read is left for
+/// rendering to report.
+fn check_same_size(files: &[PathBuf]) -> Result<(), String> {
+    let mut first = None;
+    for file in files {
+        let Ok((width, height)) = image::image_dimensions(file) else { continue };
+        let &mut (first_file, w, h) = first.get_or_insert((file, width, height));
+        if (width, height) != (w, h) {
+            return Err(format!(
+                "All pictures must be the same size. {} is {width} × {height} px, but {} is {w} × {h} px",
+                file.display(), first_file.display(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn canvas_changed(frame: usize) -> String {
@@ -1991,6 +2014,33 @@ mod tests {
         fs::create_dir(folder.join("shot.wav")).unwrap();
         assert!(last_event(&start_export(source, config).unwrap()).error.unwrap().contains("sound"));
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_picture_of_another_size_stops_a_panogif_before_any_work() {
+        let (folder, output) = (folder("sizes"), folder("sizes-out"));
+        for (n, (width, height)) in [(160, 96), (160, 96), (96, 160)].into_iter().enumerate() {
+            let picture = image::RgbaImage::from_fn(width, height, |x, y| {
+                let l = (y * width + x).wrapping_mul(2654435761).to_be_bytes()[0];
+                image::Rgba([l, l, l, 255])
+            });
+            picture.save(folder.join(format!("{n}.png"))).unwrap();
+        }
+        let source = Arc::new(MediaSequence::ImageSeq(super::super::sequence::ImageSequence::from_directory(&folder).unwrap()));
+        let mut params = GuiParams { panogif: true, ..GuiParams::default() };
+        params.pano.solver = crate::solver::TrackSolver::KltRotationBa;
+        params.pano.canvas = crate::panogif::CanvasMode::Medoid;
+        let export = |frames| {
+            let config = ExportConfig { params, ..config(&output, ExportFormat::PngSequence, frames) };
+            last_event(&start_export(Arc::clone(&source), config).unwrap()).error
+        };
+        let error = export(0..=2).unwrap();
+        assert!(error.contains("same size") && error.contains("2.png"), "{error}");
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+        // The odd one is not in the way when it is not exported.
+        assert_eq!(export(0..=1), None);
+        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(output).unwrap();
     }
 
     #[test]
