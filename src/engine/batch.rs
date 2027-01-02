@@ -383,7 +383,11 @@ fn check_replaceable(folder: &Path, name: &str) -> Result<(), String> {
         let file = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = file.strip_prefix(name) else { return false };
         let numbered = rest.strip_prefix('_').and_then(|rest| rest.split_once('.'))
-            .is_some_and(|(digits, _)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+            .is_some_and(|(digits, extension)| {
+                // The old frames may be in another format than the new ones.
+                let written = ["png", "jpg", "tiff"].contains(&extension);
+                written && digits.len() >= 5 && digits.bytes().all(|b| b.is_ascii_digit())
+            });
         entry.file_type().is_ok_and(|kind| kind.is_file()) && (numbered || rest == ".wav")
     };
     let entries: Result<Vec<_>, _> = fs::read_dir(folder).and_then(Iterator::collect::<io::Result<_>>)
@@ -564,5 +568,17 @@ mod tests {
         assert!(staging().install(&output, "clip_restframe").is_err());
         assert!(output.join("holiday.png").exists());
         assert!(dir.0.join("new/clip_restframe_00000.png").exists());
+
+        // Somebody's work on a frame has the name of the frame.
+        fs::remove_file(output.join("holiday.png")).unwrap();
+        for name in ["clip_restframe_00000.psd", "clip_restframe_00000.xmp", "clip_restframe_7.png"] {
+            dir.file(&format!("clip_restframe/{name}"));
+            assert!(staging().install(&output, "clip_restframe").is_err(), "{name}");
+            assert!(output.join(name).exists(), "{name}");
+            fs::remove_file(output.join(name)).unwrap();
+        }
+        dir.file("clip_restframe/clip_restframe.wav");
+        dir.file("new/clip_restframe_00000.jpg");
+        staging().install(&output, "clip_restframe").unwrap();
     }
 }
