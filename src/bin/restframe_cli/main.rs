@@ -206,6 +206,11 @@ fn parse_args() -> Result<CliArgs, String> {
     read_args(&raw_args)
 }
 
+/// Whether a list of files ends here. File names may start with one dash.
+fn is_option(arg: &str) -> bool {
+    arg.starts_with("--") || arg == "-o" || arg == "-h"
+}
+
 fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
     let mut args = CliArgs::default();
     let mut solver_given = false;
@@ -233,7 +238,7 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
             "--inputs" => {
                 i += 1;
                 let first = i;
-                while i < raw_args.len() && !raw_args[i].starts_with("--") {
+                while i < raw_args.len() && !is_option(&raw_args[i]) {
                     args.input_files.push(PathBuf::from(&raw_args[i]));
                     i += 1;
                 }
@@ -259,7 +264,7 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
             "--videos" => {
                 i += 1;
                 let first = i;
-                while i < raw_args.len() && !raw_args[i].starts_with("--") {
+                while i < raw_args.len() && !is_option(&raw_args[i]) {
                     args.batch_videos.push(PathBuf::from(&raw_args[i]));
                     i += 1;
                 }
@@ -1157,6 +1162,14 @@ mod tests {
         assert_eq!(args.format, Some(ExportFormat::TiffSequence));
         assert_eq!(read("--dir in --fps 12.5").unwrap().fps, Some(12.5));
         assert!(read("--dir in --start-frame 5 --end-frame 5").is_ok());
+    }
+
+    #[test]
+    fn a_list_of_files_ends_at_a_short_option() {
+        let args = read("--inputs a.png -b.png -o out.gif").unwrap();
+        assert_eq!(args.input_files, [PathBuf::from("a.png"), PathBuf::from("-b.png")]);
+        assert_eq!(args.output_file, Some(PathBuf::from("out.gif")));
+        assert!(read("--videos a.mp4 b.mp4 -o out.gif").is_err());
     }
 
     #[test]
