@@ -231,10 +231,12 @@ impl CleanPlate {
             // would match any other such frame perfectly.
             let thumb = self.plan.frames.get(n).copied().flatten().zip(read(n)).map(|(g, image)| {
                 let mut rgb = still.clone();
-                if let Some(rect) = shrink.snap(g.rect) {
-                    let drawn = self.output(path, rect, live, n, Some(&image));
-                    shrink.paste(&drawn, rect, &mut rgb);
-                    watch(n, &|| Some(placed(&backdrop, area, &drawn, rect)));
+                for &raw in g.rects.as_slice() {
+                    if let Some(rect) = shrink.snap(raw) {
+                        let drawn = self.output(path, rect, live, n, Some(&image));
+                        shrink.paste(&drawn, rect, &mut rgb);
+                        watch(n, &|| Some(placed(&backdrop, area, &drawn, rect)));
+                    }
                 }
                 Thumb::new(shrink.w, rgb)
             });
@@ -399,5 +401,69 @@ mod tests {
         assert_eq!(found(&shot[..4]), None);
         assert_eq!(found(&[]), None);
         assert_eq!(search(&shot, 30.0, &|| true), None);
+    }
+
+    #[test]
+    fn wrapped_360_fuses_laps_and_finds_one_lap_loop() {
+        use std::f64::consts::TAU;
+        use crate::{
+            engine::pipeline::FrameBuffer,
+            math::Mat3,
+            panogif::{CanvasMode, Layout360, PlateFrame, ProjectedPlan, Projection},
+            solver::CameraPath,
+        };
+        let (fw, fh) = (120usize, 60usize);
+        let frames_n = 36usize; // 1.5 laps at 15°/frame
+        let focal = 110.0f64;
+        let yaw = |a: f64| {
+            let (s, c) = a.sin_cos();
+            Mat3 { m: [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]] }
+        };
+        let mut path = CameraPath::from_affine(vec![Some(Mat3::IDENTITY); frames_n], (fw, fh));
+        path.rotations = (0..frames_n).map(|i| Some(yaw(i as f64 * TAU / 24.0))).collect();
+        path.focal = focal;
+        path.sweep = (frames_n - 1) as f64 * TAU / 24.0;
+        let images: Vec<Arc<FrameBuffer>> = (0..frames_n)
+            .map(|i| {
+                let mut fb = FrameBuffer::new(fw as u32, fh as u32);
+                let theta0 = i as f64 * TAU / 24.0;
+                for y in 0..fh {
+                    for x in 0..fw {
+                        let ang = theta0 + (x as f64 - fw as f64 * 0.5).atan2(focal);
+                        let shade = (90.0 + 70.0 * (ang * 5.0).sin() + 40.0 * (y as f64 * 0.2).cos()) as u8;
+                        let k = (y * fw + x) * 4;
+                        fb.data[k..k + 4].copy_from_slice(&[shade, shade, shade, 255]);
+                    }
+                }
+                Arc::new(fb)
+            })
+            .collect();
+        let plan = ProjectedPlan::new_with_layout(
+            &path,
+            OfxRectI { x1: 0, y1: 0, x2: fw as i32, y2: fh as i32 },
+            Projection::Cylindrical,
+            Layout360 { wrap_360: true, seam_degrees: Some(0), ..Layout360::default() },
+            200_000,
+        )
+        .unwrap();
+        assert!(plan.wrapped_360);
+        let plate = CleanPlate::build(plan, &path, CanvasMode::Medoid, None, |i| {
+            Ok::<_, ()>(Some(PlateFrame { pixels: Arc::clone(&images[i]), matte: None }))
+        })
+        .unwrap();
+        let trim = plate
+            .find_loop(
+                &path,
+                plate.plan.rect(),
+                LiveCompositeMode::FullBox,
+                24.0,
+                0..=frames_n - 1,
+                |i| Some(Arc::clone(&images[i])),
+                &|_, _| {},
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(trim.frames(), 24, "expected 1-lap (24-frame) loop, got {trim:?}");
+        assert!(trim.seam < 1.0, "expected seamless 1-lap loop, got {trim:?}");
     }
 }

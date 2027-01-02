@@ -6,6 +6,170 @@ pub(super) fn transpose(r: Mat3) -> Mat3 {
     }
 }
 
+pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+pub(super) fn norm3(a: [f64; 3]) -> Option<[f64; 3]> {
+    let len = dot3(a, a).sqrt();
+    (len.is_finite() && len > 1e-12).then(|| [a[0] / len, a[1] / len, a[2] / len])
+}
+
+pub(super) fn angular_distance(a: Mat3, b: Mat3) -> f64 {
+    let rel = transpose(a) * b;
+    let trace = rel.m[0][0] + rel.m[1][1] + rel.m[2][2];
+    ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos()
+}
+
+pub(super) fn log_so3(r: Mat3) -> [f64; 3] {
+    let trace = r.m[0][0] + r.m[1][1] + r.m[2][2];
+    let cos_t = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0);
+    let theta = cos_t.acos();
+    let v = [
+        r.m[2][1] - r.m[1][2],
+        r.m[0][2] - r.m[2][0],
+        r.m[1][0] - r.m[0][1],
+    ];
+    if theta < 1e-7 {
+        [v[0] * 0.5, v[1] * 0.5, v[2] * 0.5]
+    } else if std::f64::consts::PI - theta > 1e-5 {
+        let s = theta / (2.0 * theta.sin());
+        [v[0] * s, v[1] * s, v[2] * s]
+    } else {
+        // Near pi: extract unit axis from the largest diagonal entry of (R + I)/2.
+        let diag = [
+            ((r.m[0][0] + 1.0) * 0.5).max(0.0),
+            ((r.m[1][1] + 1.0) * 0.5).max(0.0),
+            ((r.m[2][2] + 1.0) * 0.5).max(0.0),
+        ];
+        let k = (0..3).max_by(|&i, &j| diag[i].total_cmp(&diag[j])).unwrap_or(0);
+        let mut axis = [0.0; 3];
+        axis[k] = diag[k].sqrt();
+        if axis[k] > 1e-9 {
+            for j in 0..3 {
+                if j != k {
+                    axis[j] = (r.m[k][j] + r.m[j][k]) / (4.0 * axis[k]);
+                }
+            }
+        }
+        let unit = norm3(axis).unwrap_or([0.0, 1.0, 0.0]);
+        [unit[0] * theta, unit[1] * theta, unit[2] * theta]
+    }
+}
+
+pub(super) fn slerp(a: Mat3, b: Mat3, t: f64) -> Mat3 {
+    let w = log_so3(transpose(a) * b);
+    a * rotate([w[0] * t, w[1] * t, w[2] * t])
+}
+
+fn smallest_eigenvector_3x3(mut a: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..16 {
+        for i in 0..2 {
+            for j in i + 1..3 {
+                if a[i][j].abs() <= 1e-13 {
+                    continue;
+                }
+                let angle = 0.5 * (2.0 * a[i][j]).atan2(a[j][j] - a[i][i]);
+                let (sn, cs) = angle.sin_cos();
+                for k in 0..3 {
+                    let (p, q) = (a[k][i], a[k][j]);
+                    a[k][i] = cs * p - sn * q;
+                    a[k][j] = sn * p + cs * q;
+                    let (p, q) = (v[k][i], v[k][j]);
+                    v[k][i] = cs * p - sn * q;
+                    v[k][j] = sn * p + cs * q;
+                }
+                for k in 0..3 {
+                    let (p, q) = (a[i][k], a[j][k]);
+                    a[i][k] = cs * p - sn * q;
+                    a[j][k] = sn * p + cs * q;
+                }
+            }
+        }
+    }
+    let idx = (0..3).min_by(|&i, &j| a[i][i].total_cmp(&a[j][j]))?;
+    norm3([v[0][idx], v[1][idx], v[2][idx]])
+}
+
+/// Estimate a leveling rotation `R_level` that aligns the pan's horizon plane
+/// with the horizontal equator while keeping the first valid frame near yaw 0.
+pub(super) fn level_rotation(rotations: &[Option<Mat3>], sweep: f64) -> Option<Mat3> {
+    if sweep < 90_f64.to_radians() {
+        return None;
+    }
+    let valid: Vec<Mat3> = rotations.iter().flatten().copied().collect();
+    if valid.len() < 12 {
+        return None;
+    }
+    let y_sum = valid.iter().fold([0.0; 3], |acc, r| {
+        let up = apply(*r, [0.0, 1.0, 0.0]);
+        [acc[0] + up[0], acc[1] + up[1], acc[2] + up[2]]
+    });
+    let y_mean = norm3(y_sum)?;
+    let mut u = y_mean;
+    if sweep >= 240_f64.to_radians() {
+        let zs: Vec<[f64; 3]> = valid.iter().map(|r| apply(*r, [0.0, 0.0, 1.0])).collect();
+        let mut weights = vec![1.0; zs.len()];
+        let mut axis = y_mean;
+        for _ in 0..3 {
+            let w_sum: f64 = weights.iter().sum();
+            if w_sum <= 1e-12 {
+                break;
+            }
+            let z_mean = zs.iter().zip(&weights).fold([0.0; 3], |acc, (z, &w)| {
+                [acc[0] + w * z[0], acc[1] + w * z[1], acc[2] + w * z[2]]
+            });
+            let z_mean = [z_mean[0] / w_sum, z_mean[1] / w_sum, z_mean[2] / w_sum];
+            let mut cov = [[0.0; 3]; 3];
+            for (z, &w) in zs.iter().zip(&weights) {
+                let d = [z[0] - z_mean[0], z[1] - z_mean[1], z[2] - z_mean[2]];
+                for r in 0..3 {
+                    for c in 0..3 {
+                        cov[r][c] += w * d[r] * d[c];
+                    }
+                }
+            }
+            if let Some(mut cand) = smallest_eigenvector_3x3(cov) {
+                if dot3(cand, y_mean) < 0.0 {
+                    cand = [-cand[0], -cand[1], -cand[2]];
+                }
+                axis = cand;
+                // Downweight brief steep tilts (e.g. pitching down at a close subject).
+                let cutoff = 0.25;
+                let median_dot = {
+                    let mut dots: Vec<f64> = zs.iter().map(|z| dot3(*z, axis)).collect();
+                    let mid = dots.len() / 2;
+                    *dots.select_nth_unstable_by(mid, f64::total_cmp).1
+                };
+                for (z, w) in zs.iter().zip(&mut weights) {
+                    let resid = (dot3(*z, axis) - median_dot).abs();
+                    *w = if resid <= cutoff { 1.0 } else { cutoff / resid };
+                }
+            }
+        }
+        if dot3(axis, y_mean) > 0.70 {
+            u = axis;
+        }
+    }
+    let z0 = apply(valid[0], [0.0, 0.0, 1.0]);
+    let proj = dot3(z0, u);
+    let new_z = norm3([z0[0] - proj * u[0], z0[1] - proj * u[1], z0[2] - proj * u[2]])?;
+    let new_x = norm3(cross3(u, new_z))?;
+    let level = Mat3 {
+        m: [new_x, u, new_z],
+    };
+    (angular_distance(level, Mat3::IDENTITY) > 0.005).then_some(level)
+}
+
 pub(super) fn apply(m: Mat3, v: [f64; 3]) -> [f64; 3] {
     m.m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
 }

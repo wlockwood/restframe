@@ -5,8 +5,8 @@ use super::pipeline::{
 use rayon::prelude::*;
 use crate::math::Mat3;
 use crate::panogif::{
-    CanvasMode, CleanPlate, Diagnostic, LiveCompositeMode, LoopTrim, PlateFrame, PlateStep, ProjectedPlan,
-    Projection, SubjectExtent, PANOGIF_BUDGET_CELLS,
+    CanvasMode, CleanPlate, Diagnostic, FrameRects, Layout360, LiveCompositeMode, LoopTrim,
+    PlateFrame, PlateStep, ProjectedPlan, Projection, StructureGuide, SubjectExtent, PANOGIF_BUDGET_CELLS,
 };
 use crate::ofx::OfxRectI;
 use crate::params::MotionMode;
@@ -23,12 +23,14 @@ struct SolveKey {
     size: (usize, usize),
     len: usize,
     solver: TrackSolver,
+    ml_tracking: bool,
     affine: Option<(MotionMode, TrackModel, usize, usize)>,
 }
 
 #[derive(Clone, PartialEq)]
 struct PlateKey {
     projection: Projection,
+    layout_360: Layout360,
     canvas: CanvasMode,
     exposure: bool,
     mesh: bool,
@@ -54,6 +56,8 @@ struct TrimKey {
 pub(super) struct Shot {
     key: SolveKey,
     path: Arc<CameraPath>,
+    /// Observed lines depend on lens correction and the source of foreground masks.
+    structure: Option<(bool, bool, Arc<StructureGuide>)>,
     plate: Option<(PlateKey, Arc<CleanPlate>)>,
     /// Where the subject goes on `plate`, once a crop has asked for it.
     subject: Option<Option<SubjectExtent>>,
@@ -69,6 +73,7 @@ impl Shot {
         let opts = options(params);
         PlateKey {
             projection: opts.projection,
+            layout_360: opts.layout_360,
             canvas: opts.canvas,
             exposure: params.panogif_exposure,
             mesh: opts.mesh,
@@ -355,7 +360,7 @@ pub(super) struct CanvasCache {
     plate: Arc<CleanPlate>,
     key: CanvasCacheKey,
     revealed: usize,
-    live_rect: Option<OfxRectI>,
+    live_rects: FrameRects,
     serial: u64,
     /// Dirty regions in output-buffer-local coordinates (`0..out_w, 0..out_h`),
     /// or `None` when the whole buffer was redrawn.
@@ -417,10 +422,12 @@ pub(super) fn render_ref<'a>(
         )
     });
     let (lo, hi) = affine.map_or((0, len - 1), |(_, _, a, b)| (a, b));
+    let ml_tracking = opts.solver == TrackSolver::AdaptiveBa && super::options::ml_available(false);
     let key = SolveKey {
         size,
         len,
         solver: opts.solver,
+        ml_tracking,
         affine,
     };
     let steps_done = |shot: &Shot| shot.steps_done(&key, params);
@@ -499,6 +506,7 @@ fn prepare(
         scratch.shot = Some(Shot {
             key: key.clone(),
             path: Arc::new(path),
+            structure: None,
             plate: None,
             subject: None,
             trim: None,
@@ -520,12 +528,67 @@ fn prepare(
         shot.trim = None;
         let progress = &scratch.progress;
         progress.set(Stage::Panorama, 0, hi - lo + 1);
-        let build_plan = if opts.mesh {
-            ProjectedPlan::with_mesh_padding
-        } else {
-            ProjectedPlan::new
-        };
-        let mut plan = build_plan(path, current.rect(), opts.projection, PANOGIF_BUDGET_CELLS)?;
+        #[cfg(feature = "ml")]
+        let mut matting = (opts.canvas == CanvasMode::Ml)
+            .then(|| solver::ml::Matting::new(&super::options::models_dir()?))
+            .flatten();
+        #[cfg(feature = "ml")]
+        let mut mattes = Vec::new();
+        #[cfg(not(feature = "ml"))]
+        let mattes = Vec::new();
+        let layout = opts.layout_360;
+        let use_structure = layout.structure_aware && layout.straighten_pct > 0
+            && path.sweep >= 330_f64.to_radians()
+            && matches!(opts.projection, Projection::Auto | Projection::Cylindrical | Projection::Stacked360);
+        let corrected = path.lens.is_some();
+        #[cfg(feature = "ml")]
+        let ml = matting.is_some();
+        #[cfg(not(feature = "ml"))]
+        let ml = false;
+        let detect = use_structure && !shot.structure.as_ref()
+            .is_some_and(|(lens, masks, _)| *lens == corrected && *masks == ml);
+        #[cfg(feature = "ml")]
+        if let Some(model) = matting.as_mut().filter(|_| {
+            detect || path.sweep >= 330_f64.to_radians() && opts.layout_360.seam_degrees.is_none()
+                && match opts.projection {
+                    Projection::Auto => opts.layout_360.wrap_360 && path.closure.verified(),
+                    Projection::Cylindrical => opts.layout_360.wrap_360,
+                    Projection::Stacked360 | Projection::LittlePlanet => true,
+                    Projection::Planar => false,
+                }
+        }) {
+            // Bound the extra decode work and reuse these masks in the plate.
+            mattes.resize(path.rotations.len(), None);
+            let stride = mattes.len().div_ceil(72).max(1);
+            for i in (0..mattes.len()).step_by(stride) {
+                if cancelled() { return None; }
+                if let Some(frame) = source.get_frame((lo+i) as isize) {
+                    mattes[i] = model.mask(&frame);
+                }
+            }
+        }
+        let guide = if use_structure {
+            if detect {
+                let mut guide = StructureGuide::default();
+                // Interleave the same samples as the seam finder with one
+                // intermediate frame. Never decode more than 144 samples.
+                let n = path.rotations.len();
+                let stride = n.div_ceil(72).max(1);
+                for i in (0..n).filter(|i| i % stride == 0 || i % stride == stride / 2) {
+                    if cancelled() { return None; }
+                    let index = (lo + i) as isize;
+                    if let Some(track) = source.get_track_frame(index)
+                        .or_else(|| source.get_frame(index).map(|f| Arc::new(tracking_image(&f))))
+                    {
+                        guide.observe(path, current.rect(), i, &track, mattes.get(i).and_then(Option::as_ref));
+                    }
+                }
+                shot.structure = Some((corrected, ml, Arc::new(guide)));
+            }
+            shot.structure.as_ref().map(|(_, _, guide)| guide.as_ref())
+        } else { None };
+        let mut plan = ProjectedPlan::with_padding(path, current.rect(), opts.projection,
+            layout, PANOGIF_BUDGET_CELLS, if opts.mesh { 8. } else { 0. }, &mattes, guide)?;
         shot.unsupported = plan.frames.iter().filter(|frame| frame.is_none()).count();
         shot.anchor = lo + path.to_anchor.iter().position(Option::is_some)?;
         plan.polish = opts.polish;
@@ -533,10 +596,6 @@ fn prepare(
         if opts.mesh {
             plan.meshes = super::mesh::fit(path, size);
         }
-        #[cfg(feature = "ml")]
-        let mut matting = (opts.canvas == CanvasMode::Ml)
-            .then(|| solver::ml::Matting::new(&super::options::models_dir()?))
-            .flatten();
         let mut ahead = ReadAhead::default();
         let plate = CleanPlate::build_cancellable(
             plan,
@@ -567,7 +626,8 @@ fn prepare(
                     return Ok(None);
                 };
                 #[cfg(feature = "ml")]
-                let matte = matting.as_mut().and_then(|m| m.mask(&pixels));
+                let matte = mattes.get_mut(n).and_then(Option::take)
+                    .or_else(|| matting.as_mut().and_then(|m| m.mask(&pixels)));
                 #[cfg(not(feature = "ml"))]
                 let matte = None;
                 Ok(Some(PlateFrame { pixels, matte }))
@@ -665,7 +725,15 @@ fn draw_ref<'a>(
     let live_view = show_live.then(|| current.view());
     let n = index - lo;
     let revealed = if opts.full_canvas || opts.trim_loop { hi - lo } else { n };
-    let curr_live_rect = show_live.then(|| plan.frame_rect(n)).flatten();
+    let curr_live_rects = if show_live {
+        plan.frames
+            .get(n)
+            .copied()
+            .flatten()
+            .map_or_else(FrameRects::default, |g| g.rects)
+    } else {
+        FrameRects::default()
+    };
     let cache_key = CanvasCacheKey {
         area,
         bg: bg.map(f32::to_bits),
@@ -689,11 +757,17 @@ fn draw_ref<'a>(
 
     if can_incremental {
         let cache = scratch.canvas_cache.as_mut().unwrap();
-        let mut raw_dirty = Vec::with_capacity(2 + (revealed - cache.revealed));
-        raw_dirty.push(cache.live_rect);
-        raw_dirty.push(curr_live_rect);
+        let mut raw_dirty = Vec::with_capacity(8 + (revealed - cache.revealed) * 2);
+        for &r in cache.live_rects.as_slice() {
+            raw_dirty.push(Some(r));
+        }
+        for &r in curr_live_rects.as_slice() {
+            raw_dirty.push(Some(r));
+        }
         for r in (cache.revealed + 1)..=revealed {
-            raw_dirty.push(plan.frame_rect(r));
+            for &rect in plan.frame_rects(r) {
+                raw_dirty.push(Some(rect));
+            }
         }
         let dirty = merge_dirty_rects(&raw_dirty, area);
         let mut writer = cache.buffer.writer();
@@ -722,7 +796,7 @@ fn draw_ref<'a>(
             })
             .collect();
         cache.revealed = revealed;
-        cache.live_rect = curr_live_rect;
+        cache.live_rects = curr_live_rects;
         cache.serial = next_serial;
         cache.last_dirty = Some(local_dirty);
     } else {
@@ -749,7 +823,7 @@ fn draw_ref<'a>(
             plate: Arc::clone(plate),
             key: cache_key,
             revealed,
-            live_rect: curr_live_rect,
+            live_rects: curr_live_rects,
             serial: next_serial,
             last_dirty: None,
             buffer,
@@ -771,6 +845,11 @@ fn draw_ref<'a>(
         subject_searched: shot.subject.is_some(),
         area,
         lens: path.lens.map(|lens| lens.corner_shift()),
+        closure: path.closure,
+        is_360: path.sweep >= 330_f64.to_radians(),
+        wrapped_360: plan.wrapped_360,
+        seam_degrees: plan.seam_degrees,
+        turns: path.sweep / std::f64::consts::TAU,
         run_lo: lo as i64,
         run_hi: hi as i64,
         through: Some((lo + revealed) as i64),

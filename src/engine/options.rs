@@ -1,6 +1,6 @@
 //! Panogif options shared by preview, export and the command line.
 use crate::ofx::OfxRectI;
-use crate::panogif::{even_span, CanvasMode, Diagnostic, LiveCompositeMode, Projection};
+use crate::panogif::{even_span, CanvasMode, Diagnostic, Layout360, LiveCompositeMode, Projection};
 use crate::solver::TrackSolver;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,6 +47,7 @@ impl CropArea {
 pub struct PanoOptions {
     pub solver: TrackSolver,
     pub projection: Projection,
+    pub layout_360: Layout360,
     pub canvas: CanvasMode,
     /// Show the finished canvas on every frame instead of revealing it.
     pub full_canvas: bool,
@@ -72,6 +73,7 @@ impl Default for PanoOptions {
         Self {
             solver: TrackSolver::AffineLk,
             projection: Projection::Auto,
+            layout_360: Layout360::default(),
             canvas: CanvasMode::FirstWriter,
             full_canvas: false,
             live: LiveCompositeMode::FullBox,
@@ -98,11 +100,7 @@ impl PanoOptions {
     /// machine.
     pub fn recommended() -> Self {
         Self {
-            solver: if ml_available(false) {
-                TrackSolver::SuperPointLightGlueBa
-            } else {
-                TrackSolver::KltRotationBa
-            },
+            solver: TrackSolver::AdaptiveBa,
             canvas: if ml_available(true) {
                 CanvasMode::Ml
             } else {
@@ -198,6 +196,11 @@ pub fn ml_available(matte: bool) -> bool {
 pub type Choice<T> = (T, &'static str, &'static str);
 
 pub const SOLVERS: &[Choice<TrackSolver>] = &[
+    (
+        TrackSolver::AdaptiveBa,
+        "adaptive-ba",
+        "Adaptive (Auto + DIS) + BA",
+    ),
     (TrackSolver::AffineLk, "affine-lk", "Affine LK (legacy)"),
     (TrackSolver::KltRotationBa, "klt-ba", "KLT + rotation BA"),
     (TrackSolver::DisKeyframeBa, "dis-ba", "DIS keyframes + BA"),
@@ -216,6 +219,8 @@ pub const PROJECTIONS: &[Choice<Projection>] = &[
     (Projection::Auto, "auto", "Auto"),
     (Projection::Planar, "planar", "Planar"),
     (Projection::Cylindrical, "cylindrical", "Cylindrical"),
+    (Projection::Stacked360, "stacked-360", "Stacked 360°"),
+    (Projection::LittlePlanet, "little-planet", "Little Planet"),
 ];
 pub const CANVASES: &[Choice<CanvasMode>] = &[
     (CanvasMode::FirstWriter, "first-writer", "First view"),

@@ -491,11 +491,17 @@ fn turn(projection: Projection) -> Option<RgbaImage> {
     let focal = 170.0f64;
     let (cx, cy) = (f64::from(FRAME.0) / 2.0, f64::from(FRAME.1) / 2.0);
     let lens = Mat3 { m: [[focal, 0.0, cx], [0.0, focal, cy], [0.0, 0.0, 1.0]] };
+    let full = matches!(projection, Projection::Stacked360 | Projection::LittlePlanet);
     let angles = [(); FRAMES].map({
         let mut i = 0;
         move |()| {
+            let k = i;
             i += 1;
-            ((i - 1) as f64 / (FRAMES - 1) as f64 - 0.5) * 1.15
+            if full {
+                k as f64 / FRAMES as f64 * std::f64::consts::TAU
+            } else {
+                (k as f64 / (FRAMES - 1) as f64 - 0.5) * 1.15
+            }
         }
     });
     let rotations = angles.map(|angle| {
@@ -508,7 +514,7 @@ fn turn(projection: Projection) -> Option<RgbaImage> {
     );
     path.rotations = rotations.map(Some).into();
     path.focal = focal;
-    path.sweep = angles[FRAMES - 1] - angles[0];
+    path.sweep = if full { std::f64::consts::TAU } else { angles[FRAMES - 1] - angles[0] };
     let frames = rotations.map(|r| {
         Arc::new(photograph(FRAME, 1.0, |x, y| {
             let ray = [(f64::from(x) - cx) / focal, (f64::from(y) - cy) / focal, 1.0];
@@ -660,6 +666,7 @@ impl Picture {
             Self::Polish, Self::PanoramaExposure, Self::ShowLive, Self::Rotation, Self::Scale,
             Self::PanX, Self::PanY, Self::Reach, Self::SearchAhead, Self::BorderExposure,
             Self::Projection(Projection::Planar), Self::Projection(Projection::Cylindrical),
+            Self::Projection(Projection::Stacked360), Self::Projection(Projection::LittlePlanet),
         ];
         all.extend(CANVASES.iter().map(|c| Self::Canvas(c.0)));
         all.extend(LIVE_MODES.iter().map(|c| Self::Live(c.0)));

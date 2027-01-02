@@ -819,11 +819,20 @@ fn export_frames(
         timing.frame_ready();
         timing.enter(Stage::Writing);
         if let Some(stats) = scratch.panogif_stats() {
+            if stats.is_360 {
+                eprintln!("{}. {}", stats.closure.summary(), if stats.wrapped_360 {
+                    if stats.closure.verified() { "Laps wrapped." } else { "Manual wrap may show misalignment." }
+                } else { "Laps not wrapped." });
+            }
             if stats.unsupported > 0 {
                 eprintln!("Panogif has {} frames without a reliable pose. These frames show the accumulated background.", stats.unsupported);
             }
-            if config.params.pano.projection == crate::panogif::Projection::Cylindrical &&
-                stats.projection == crate::panogif::Projection::Planar {
+            if matches!(
+                config.params.pano.projection,
+                crate::panogif::Projection::Cylindrical
+                    | crate::panogif::Projection::Stacked360
+                    | crate::panogif::Projection::LittlePlanet
+            ) && stats.projection == crate::panogif::Projection::Planar {
                 eprintln!("Rotation fit unavailable. Using planar projection.");
             }
             if let Some(shift) = stats.lens {
@@ -2397,6 +2406,7 @@ mod tests {
         assert_eq!(last_event(&handle).error, None);
         for phase in handle.timing.snapshot().unwrap().phases {
             assert_eq!(phase.skipped, phase.stage.setup(), "{:?}", phase.stage);
+            assert_eq!(phase.reused, phase.stage.setup(), "{:?}", phase.stage);
         }
         let mut alone = PipelineScratch::default();
         for index in 0..12 {

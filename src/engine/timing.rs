@@ -119,6 +119,7 @@ fn render_phases(
         let projected = !super::projected::legacy(params);
         if solver != TrackSolver::AffineLk {
             let (tracking, revisits, stride, optimizing) = match solver {
+                TrackSolver::AdaptiveBa => (0.010, 0.080, 9, 0.005),
                 TrackSolver::KltRotationBa => (0.006, 0.045, 11, 0.004),
                 TrackSolver::DisKeyframeBa => (0.045, 0.270, 5, 0.005),
                 TrackSolver::SiftRotationBa => (0.043, 0.050, 15, 0.0017),
@@ -127,7 +128,13 @@ fn render_phases(
             };
             let reading = if work.is_video { 0.0002 } else { 0.006 * pixels };
             // The models load after the last frame is read.
-            let models = if solver == TrackSolver::SuperPointLightGlueBa { 0.45 } else { 0.0 };
+            let models = if matches!(solver, TrackSolver::SuperPointLightGlueBa | TrackSolver::AdaptiveBa)
+                && super::options::ml_available(false)
+            {
+                0.45
+            } else {
+                0.0
+            };
             plan.extend([
                 phase(Stage::Reading, source_frames, models, reading),
                 PhasePlan::new(Stage::Tracking, source_frames, tracking),

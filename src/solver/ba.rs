@@ -234,7 +234,7 @@ impl<const D: usize> System<D> {
         p.copy_from_slice(&z);
         let mut prev = sum(&r, &z);
         let epsilon = (prev * 1e-12).max(1e-24);
-        for _ in 0..(r.len() * D).min(256) {
+        for _ in 0..(r.len() * D).min(1024) {
             if prev < epsilon || !prev.is_finite() || cancel() {
                 break;
             }
@@ -360,7 +360,7 @@ fn linearize<const D: usize>(
     system
 }
 
-pub(super) const MAX_ITERATIONS: usize = 16;
+pub(super) const MAX_ITERATIONS: usize = 28;
 
 /// Sparse LM over direct frame poses. Relative reprojections compare each
 /// bearing in the two cameras that actually observed it, so anchor-plane
@@ -378,16 +378,25 @@ pub(super) fn optimize<const D: usize>(
     cancel: &dyn Fn() -> bool,
     mut iteration: impl FnMut(usize, &State, f64),
 ) -> (usize, f64) {
-    let mut damping = 1e-4;
-    let mut score = cost(state, edges, cutoff);
+    const GNC_STEPS: usize = 6;
+    let active_cutoff = |step: usize| if step < GNC_STEPS { cutoff * 3.0 } else { cutoff };
+    let mut damping = 1e-4_f64;
+    let mut curr_cutoff = active_cutoff(0);
+    let mut score = cost(state, edges, curr_cutoff);
     let mut attempted = 0;
     for i in 0..MAX_ITERATIONS {
         if cancel() || !score.is_finite() {
             break;
         }
+        let next_cutoff = active_cutoff(i);
+        if (next_cutoff - curr_cutoff).abs() > 1e-12 {
+            curr_cutoff = next_cutoff;
+            score = cost(state, edges, curr_cutoff);
+            damping = damping.min(1e-3);
+        }
         iteration(i, state, score);
         attempted += 1;
-        let step = linearize::<D>(state, edges, anchor, cutoff, cancel).solve(damping, cancel);
+        let step = linearize::<D>(state, edges, anchor, curr_cutoff, cancel).solve(damping, cancel);
         let mut trial = state.clone();
         let focal_step = step[state.poses.len()][0].clamp(-0.35, 0.35);
         if D < 8 {
@@ -399,14 +408,14 @@ pub(super) fn optimize<const D: usize>(
                 trial.zoom[i] *= zoomed(&step[i].map(|s| s.clamp(-0.35, 0.35)));
             }
         }
-        let next = cost(&trial, edges, cutoff);
+        let next = cost(&trial, edges, curr_cutoff);
         if next <= score {
             *state = trial;
             damping = (damping * 0.3).max(1e-10);
             let gained = score - next;
             let enough = (score * 1e-8).max(1e-15);
             score = next;
-            if gained < enough {
+            if i >= GNC_STEPS && gained < enough {
                 break;
             }
         } else {

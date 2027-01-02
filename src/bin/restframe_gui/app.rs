@@ -198,16 +198,66 @@ pub(crate) fn time_text(time: std::time::Duration) -> String {
     }
 }
 
+// The worker alternates between these two stages for every frame.
+fn export_stage_label(active: Option<Stage>) -> &'static str {
+    match active {
+        Some(Stage::Rendering | Stage::Writing) => "Render and write frames",
+        Some(stage) => stage.label(),
+        None => "Preparing",
+    }
+}
+
+fn export_metrics(
+    ui: &mut egui::Ui,
+    total: usize,
+    written: usize,
+    encoded_and_rendered: Option<(usize, usize)>,
+    elapsed: std::time::Duration,
+    estimate: Option<(f64, std::time::Duration)>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        // Wrap whole metrics and reserve the digits they'll need at the end.
+        let mut metric = |text: String| {
+            ui.add(egui::Label::new(egui::RichText::new(text).monospace()).extend());
+        };
+        let width = total.to_string().len();
+        if let Some((encoded, rendered)) = encoded_and_rendered {
+            metric(format!("{:width$}/{total} encoded", encoded.min(total)));
+            metric(format!("{:width$}/{total} rendered", rendered.min(total)));
+        } else {
+            metric(format!("{written:width$}/{total} frames written"));
+        }
+        let elapsed = time_text(elapsed);
+        if let Some((position, remaining)) = estimate {
+            metric(format!("{:3.0}%", (position * 100.0).floor()));
+            metric(format!("{elapsed:>7} elapsed"));
+            metric(format!("ETA {:<7}", time_text(remaining)));
+        } else {
+            metric(format!("{elapsed} elapsed"));
+        }
+    });
+}
+
 pub(crate) fn show_phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
+    phase_rows(ui, title, run, None);
+}
+
+fn phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot, reuse_tip: Option<&str>) {
     egui::CollapsingHeader::new(title)
         .default_open(true)
         .show(ui, |ui| {
             for phase in &run.phases {
-                ui.scope(|ui| {
+                let row = ui.scope(|ui| {
                     // Selectable text would keep the tooltip from showing.
                     ui.style_mut().interaction.selectable_labels = false;
                     show_phase_row(ui, phase, run.finished);
-                }).response.tip(crate::tips::stage_text(phase.stage));
+                }).response;
+                let description = crate::tips::stage_text(phase.stage);
+                if let Some(reason) = reuse_tip.filter(|_| phase.reused) {
+                    row.tip(format!("{reason}\n\n{description}"));
+                } else {
+                    row.tip(description);
+                }
             }
         })
         .header_response
@@ -282,7 +332,7 @@ fn format_fps(fps: f32) -> String {
 }
 
 use restframe::engine::options::*;
-use restframe::panogif::{CanvasMode, Diagnostic, LiveCompositeMode};
+use restframe::panogif::{CanvasMode, Diagnostic, LiveCompositeMode, Projection};
 use restframe::progress::{PhasePlan, PhaseProgress, Progress, ProgressSnapshot, Stage};
 use restframe::engine::timeline::{Timeline, TimelineView};
 use restframe::engine::timing::{megapixel_ratio, preview_compression_plan, render_plan, unpack_seconds};
@@ -345,7 +395,12 @@ struct PanogifControls {
 }
 
 /// `can_crop` tells whether a finished panorama is on show.
-fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams, can_crop: bool) -> PanogifControls {
+fn panogif_controls(
+    ui: &mut egui::Ui,
+    params: &mut GuiParams,
+    can_crop: bool,
+    stats: Option<PanogifStats>,
+) -> PanogifControls {
     let before = *params;
     let mut crop = false;
     ui.group(|ui| {
@@ -376,6 +431,136 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams, can_crop: bool) -
             pano_choice(ui, "Projection", "How a wide scene is laid out on one flat picture.",
                 &mut params.pano.projection, PROJECTIONS, tips::projection);
             ui.small("Auto uses a cylinder for wide rotation paths.");
+            let is_360 = stats.is_some_and(|s| s.is_360);
+            let show_360 = is_360
+                || matches!(
+                    params.pano.projection,
+                    Projection::Stacked360 | Projection::LittlePlanet
+                );
+            if show_360 {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.label(egui::RichText::new("360° layout").strong().color(theme::STAGE_TRACK));
+                if let Some(s) = stats.filter(|s| s.is_360) {
+                    ui.small(format!("360° pan detected ({:.1} turns)", s.turns));
+                    ui.small(s.closure.summary()).on_hover_text("Median background alignment error across matching views, as a percentage of the longer frame dimension.");
+                    if !s.closure.verified() && s.projection != Projection::LittlePlanet {
+                        ui.small(if s.wrapped_360 {
+                            "Laps may overlap poorly. Use Auto to keep them separate."
+                        } else {
+                            "Auto keeps laps separate. Choose Cylindrical to force wrapping."
+                        });
+                    }
+                }
+                if matches!(params.pano.projection, Projection::Auto | Projection::Cylindrical) {
+                    ui.checkbox(&mut params.pano.layout_360.wrap_360, "Wrap 360° loop")
+                        .tip("Overlap multiple laps on a single 360° cylinder instead of unrolling a very wide strip.");
+                }
+                let auto_label = if params.pano.projection == Projection::LittlePlanet {
+                    "Auto rotation"
+                } else {
+                    "Auto break point"
+                };
+                let mut auto_seam = params.pano.layout_360.seam_degrees.is_none();
+                if ui
+                    .checkbox(&mut auto_seam, auto_label)
+                    .tip("Automatically pick a quiet place in the scene (crossed quickly with little subject clutter) to split or orient the 360° layout.")
+                    .changed()
+                {
+                    params.pano.layout_360.seam_degrees = if auto_seam {
+                        None
+                    } else {
+                        Some(stats.map_or(0, |s| s.seam_degrees.round() as i16).rem_euclid(360))
+                    };
+                }
+                let angle_label = if params.pano.projection == Projection::LittlePlanet {
+                    "Rotation"
+                } else {
+                    "Break angle"
+                };
+                let mut deg = params
+                    .pano
+                    .layout_360
+                    .seam_degrees
+                    .unwrap_or_else(|| stats.map_or(0, |s| s.seam_degrees.round() as i16))
+                    .rem_euclid(360);
+                ui.horizontal(|ui| {
+                    ui.add_sized([82.0, 20.0], egui::Label::new(angle_label));
+                    if ui
+                        .add(egui::Slider::new(&mut deg, 0..=359).suffix("°"))
+                        .tip("Turn or move where the 360° circle is broken.")
+                        .changed()
+                    {
+                        params.pano.layout_360.seam_degrees = Some(deg);
+                    }
+                });
+                if matches!(params.pano.projection, Projection::Auto | Projection::Cylindrical | Projection::Stacked360) {
+                    let layout = &mut params.pano.layout_360;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Flatten rows");
+                        if ui.small_button("Natural")
+                            .tip("Set straightening to 80% and trim up to 18% of each row's height.")
+                            .clicked()
+                        {
+                            layout.straighten_pct = 80;
+                            layout.trim_edges_pct = 18;
+                            layout.structure_aware = false;
+                        }
+                        if ui.small_button("Buildings")
+                            .tip("Use repeated lines such as roofs and railings to reduce bowing. Start at 80% straightening and 18% edge trim.")
+                            .clicked()
+                        {
+                            layout.straighten_pct = 80;
+                            layout.trim_edges_pct = 18;
+                            layout.structure_aware = true;
+                        }
+                        if ui.small_button("Original")
+                            .tip("Turn off straightening and edge trimming without changing the layout.")
+                            .clicked()
+                        {
+                            layout.straighten_pct = 0;
+                            layout.trim_edges_pct = 0;
+                            layout.structure_aware = false;
+                        }
+                    });
+                    if ui.checkbox(&mut layout.structure_aware, "Follow straight edges")
+                        .tip("Look for long edges in overlapping 45° views. Where no stable lines are found, use the outline of the strip.")
+                        .changed() && layout.structure_aware && layout.straighten_pct == 0
+                    {
+                        layout.straighten_pct = 80;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_sized([82.0, 20.0], egui::Label::new("Straighten"));
+                        ui.add(egui::Slider::new(&mut layout.straighten_pct, 0..=100).suffix("%"))
+                            .tip("Reduce broad rises and dips in the strip. Every pass uses the same gentle curve. Reduce this if rooflines start to bend.");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([82.0, 20.0], egui::Label::new("Edge trim"));
+                        ui.add(egui::Slider::new(&mut layout.trim_edges_pct, 0..=50).suffix("%"))
+                            .tip("Limit how much height each row can lose to remove uneven edges. Check the subject at the top and bottom before exporting.");
+                    });
+                }
+                if params.pano.projection == Projection::Stacked360 {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([82.0, 20.0], egui::Label::new("Rows"));
+                        for (val, label) in [(0u8, "Auto"), (2, "2"), (3, "3"), (4, "4")] {
+                            ui.selectable_value(&mut params.pano.layout_360.stack_rows, val, label);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([82.0, 20.0], egui::Label::new("Row overlap"));
+                        ui.add(egui::Slider::new(&mut params.pano.layout_360.stack_overlap_pct, 0..=25).suffix("%"))
+                            .tip("Repeat this fraction of each row span at both ends so moving subjects are not cut in half at the edges.");
+                    });
+                    ui.checkbox(&mut params.pano.layout_360.stack_mirror, "Mirror alternate rows for flow")
+                        .tip("Flip every other row horizontally so the subject leaves and re-enters on the same side. This also mirrors landmarks and any text on those rows.");
+                    ui.horizontal(|ui| {
+                        ui.add_sized([82.0, 20.0], egui::Label::new("Separator bar"));
+                        ui.add(egui::Slider::new(&mut params.pano.layout_360.stack_separator_px, 0..=32).suffix(" px"))
+                            .tip("Gap between stacked rows. Set to 0 for no separator.");
+                    });
+                }
+            }
         }
     });
     ui.add_space(4.0);
@@ -1242,7 +1427,7 @@ impl RestframeGuiApp {
             ml_cores: saved.ml_cores,
             ai: AiSetup::new(saved.ai_only_on_request),
             stand_in: Some((default_params.pano.solver, default_params.pano.canvas))
-                .filter(|&chosen| chosen != (TrackSolver::SuperPointLightGlueBa, CanvasMode::Ml)),
+                .filter(|&(_, canvas)| !ml_available(false) || canvas != CanvasMode::Ml),
             export_dir,
             export_filename: "restframe".to_string(),
             export_format: saved
@@ -1657,41 +1842,35 @@ impl RestframeGuiApp {
         let complete = status.is_some_and(|status| status.is_complete && status.error.is_none());
         let running = self.export_handle.is_some();
         let cancelling = self.export_handle.as_ref().is_some_and(|handle| handle.cancel_flag.load(Ordering::Relaxed));
-        let active = run.phases.iter().find(|phase| phase.active);
-        ui.horizontal_wrapped(|ui| {
-            let title = if complete {
-                format!("Exported {}", job.filename)
-            } else if cancelling {
-                format!("Cancelling {}", job.filename)
-            } else if running {
-                format!("Exporting {} · {}", job.filename, active.map_or("Preparing", |phase| phase.stage.label()))
-            } else {
-                format!("Stopped exporting {}", job.filename)
-            };
-            ui.label(egui::RichText::new(title).strong());
-            if running {
-                let frames = if let Some(encoded) = self.export_handle.as_ref().and_then(ExportHandle::encoded_frames) {
-                    let rendered = run.phases.iter().find(|phase| phase.stage == Stage::Rendering)
-                        .map_or(written, |phase| phase.done);
-                    format!("{}/{total} encoded · {}/{total} rendered", encoded.min(total), rendered.min(total))
-                } else {
-                    format!("{written}/{total} frames written")
-                };
-                ui.label(frames);
-            }
-            let elapsed = time_text(run.elapsed);
-            let time = if running && !cancelling {
-                format!("{:.0}% · {elapsed} elapsed · ETA {}", (view.position * 100.0).floor(), time_text(view.remaining))
-            } else {
-                format!("{elapsed} elapsed")
-            };
-            ui.label(egui::RichText::new(time).monospace());
-        });
+        let title = if complete {
+            format!("Exported {}", job.filename)
+        } else if cancelling {
+            format!("Cancelling {}", job.filename)
+        } else if running {
+            let active = run.phases.iter().find(|phase| phase.active).map(|phase| phase.stage);
+            format!("Exporting {} · {}", job.filename, export_stage_label(active))
+        } else {
+            format!("Stopped exporting {}", job.filename)
+        };
+        ui.label(egui::RichText::new(title).strong());
+        if let Some(handle) = &self.export_handle {
+            let encoded = handle.encoded_frames().map(|count| {
+                let rendered = run.phases.iter().find(|phase| phase.stage == Stage::Rendering)
+                    .map_or(written, |phase| phase.done);
+                (count, rendered)
+            });
+            let estimate = (!cancelling).then_some((view.position, view.remaining));
+            export_metrics(ui, total, written, encoded, run.elapsed, estimate);
+        } else {
+            ui.monospace(format!("{} elapsed", time_text(run.elapsed)));
+        }
         if running || complete {
             job.progress.show_bar(ui, &view);
         }
         if show_phases {
-            show_phase_rows(ui, "Export phases", &run);
+            phase_rows(ui, "Export phases", &run, Some(
+                "This step was already calculated for the preview. The export will reuse the result.",
+            ));
         }
     }
 
@@ -2338,13 +2517,14 @@ impl RestframeGuiApp {
         let Some((solver, canvas)) = self.stand_in.take() else { return };
         let best = PanoOptions::recommended();
         let before = self.params;
+        let refresh_adaptive = self.params.pano.solver == TrackSolver::AdaptiveBa;
         if self.params.pano.solver == solver {
             self.params.pano.solver = best.solver;
         }
         if self.params.pano.canvas == canvas {
             self.params.pano.canvas = best.canvas;
         }
-        if self.params != before {
+        if self.params != before || refresh_adaptive {
             self.request_render();
         }
     }
@@ -3545,7 +3725,7 @@ impl RestframeGuiApp {
                     let show_advanced = self.show_advanced;
                     if self.params.panogif {
                         let can_crop = self.shown_canvas().is_some();
-                        let asked = panogif_controls(ui, &mut self.params, can_crop);
+                        let asked = panogif_controls(ui, &mut self.params, can_crop, self.panogif_stats);
                         changed |= asked.changed;
                         crop_requested = asked.crop;
                         ui.add_space(6.0);
@@ -3583,8 +3763,17 @@ impl RestframeGuiApp {
                                 ui.label(format!("Frames {}–{} · Anchor {}", stats.run_lo, stats.run_hi, stats.anchor))
                                     .tip("The frames the panorama is built from. The anchor is the one the others are lined up with.");
 
-                                ui.label(format!("{:?} projection", stats.projection))
-                                    .tip("How the scene is laid out. Planar is flat, cylindrical is curved like a phone panorama.");
+                                let proj_label = match stats.projection {
+                                    Projection::Cylindrical if stats.wrapped_360 => {
+                                        "Cylindrical (360° wrap)"
+                                    }
+                                    Projection::Cylindrical => "Cylindrical",
+                                    Projection::Stacked360 => "Stacked 360°",
+                                    Projection::LittlePlanet => "Little Planet",
+                                    _ => "Planar",
+                                };
+                                ui.label(format!("{proj_label} projection"))
+                                    .tip("How the scene is laid out.");
                                 if let Some(shift) = stats.lens {
                                     ui.label(format!("Lens distortion corrected, corners moved {:+.1}%", shift * 100.0))
                                         .tip("How far the corners of each frame moved from the center. Plus is outward, which undoes a bulge. Minus is inward, which undoes a pinch.");
@@ -4193,6 +4382,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn export_metrics_stay_put_between_frames() {
+        use std::time::Duration;
+        assert_eq!(export_stage_label(Some(Stage::Rendering)), export_stage_label(Some(Stage::Writing)));
+        for width in [556.0, 340.0] {
+            let positions = |frame: usize, seconds: u64| {
+                let ctx = egui::Context::default();
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 100.0)));
+                let output = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let estimate = (frame as f64 / 681.0, Duration::from_secs(100 - seconds));
+                        export_metrics(ui, 681, frame, Some((frame, frame + 3)), Duration::from_secs(seconds), Some(estimate));
+                    });
+                });
+                output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.pos),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let early = positions(9, 5);
+            assert_eq!(early.len(), 5);
+            assert_eq!(early, positions(124, 61));
+        }
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     fn export_preview_updates_with_the_controls() {
         use restframe::engine::export::ExportQuality;
@@ -4786,7 +5000,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
-        assert_eq!(hover.app.params.pano.solver, TrackSolver::KltRotationBa, "the AI models are already here");
+        assert_eq!(hover.app.params.pano.solver, TrackSolver::AdaptiveBa, "the AI models are already here");
         hover.app.show_settings = true;
         shoot(&mut hover, "1_missing", &|_| true);
         hover.app.show_settings = false;
@@ -4795,7 +5009,7 @@ mod tests {
         shoot(&mut hover, "3_used", &|app| {
             app.ai.row == Row::Hidden && app.active_render.is_none() && app.displayed_target == Some(app.render_target())
         });
-        assert_eq!(hover.app.params.pano.solver, TrackSolver::SuperPointLightGlueBa);
+        assert_eq!(hover.app.params.pano.solver, TrackSolver::AdaptiveBa);
         assert_eq!(hover.app.params.pano.canvas, CanvasMode::Ml);
         hover.app.show_settings = true;
         shoot(&mut hover, "4_installed", &|_| true);
@@ -5035,6 +5249,36 @@ mod tests {
                 assert!(found.iter().any(|text| text == expected), "{place}: the {spot} of {stage:?} shows {found:?}");
             }
         }
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn skipped_export_tooltip_explains_preview_reuse() {
+        let mut hover = Hover::new();
+        let progress = Arc::new(Progress::new(vec![
+            PhasePlan::new(Stage::Tracking, 100, 0.01),
+            PhasePlan::new(Stage::Rendering, 100, 0.01),
+        ]));
+        progress.reuse(&[Stage::Tracking]);
+        progress.set(Stage::Rendering, 5, 100);
+        hover.app.show_export_panel = true;
+        hover.app.export_progress = Some(ExportProgress {
+            current: 5, total: 100, fps: 0.0, is_complete: false, error: None,
+        });
+        hover.app.export_run = Some(ExportRun {
+            filename: "clip.mp4".into(), folder: PathBuf::new(), total: 100, progress: TrackedJob::new(&progress),
+        });
+        hover.frame(vec![]);
+        let skipped = hover.frame(vec![]).shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Skipped" => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).expect("skipped tracking step");
+        hover.frame(vec![egui::Event::PointerMoved(skipped)]);
+        hover.frame(vec![]);
+        assert!(hover.frame(vec![]).shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text.contains("preview. The export will reuse")
+                && text.galley.job.text.contains(crate::tips::stage_text(Stage::Tracking))
+        )));
     }
 
     #[test]

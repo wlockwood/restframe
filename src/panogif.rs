@@ -875,7 +875,7 @@ pub use clean::{CanvasMode, CleanPlate, Diagnostic, ForegroundMask, LiveComposit
 #[cfg(feature = "cli")]
 pub use looping::LoopTrim;
 #[cfg(feature = "cli")]
-pub use projection::{ProjectedPlan, Projection};
+pub use projection::{FrameRects, Layout360, ProjectedPlan, Projection, StackLayout, StructureGuide};
 #[cfg(feature = "cli")]
 pub(crate) use subject::even_span;
 #[cfg(feature = "cli")]

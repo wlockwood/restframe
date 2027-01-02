@@ -3,6 +3,7 @@ use crate::math::Mat3;
 use super::geometry::{between, normalize, project, ray, safe_quad, safe_warp, solve};
 use super::Match;
 
+#[derive(Clone)]
 pub(super) struct Consensus {
     pub matrix: Mat3,
     /// How much a rotation also zooms in. Homographies have it in `matrix`.
@@ -155,7 +156,66 @@ pub(super) fn error2(h: Mat3, inv: Mat3, p: Match) -> f64 {
     ((q.x - u).powi(2) + (q.y - v).powi(2) + (r.x - x).powi(2) + (r.y - y).powi(2)) * 0.5
 }
 
-fn spread(points: &[Match], indices: &[usize], extent: (f64, f64), target: bool) -> usize {
+pub(super) fn border_cell_coverage(
+    points: &[Match],
+    indices: &[usize],
+    extent: (f64, f64),
+) -> (usize, usize) {
+    const COLS: usize = 6;
+    const ROWS: usize = 4;
+    let mut cells = [false; COLS * ROWS];
+    for &i in indices {
+        let (_, _, u, v, _) = points[i];
+        let col = ((u / extent.0 + 0.5) * COLS as f64).clamp(0.0, (COLS - 1) as f64) as usize;
+        let row = ((v / extent.1 + 0.5) * ROWS as f64).clamp(0.0, (ROWS - 1) as f64) as usize;
+        cells[row * COLS + col] = true;
+    }
+    let mut border = 0usize;
+    let mut total = 0usize;
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            if cells[row * COLS + col] {
+                total += 1;
+                if row == 0 || row == ROWS - 1 || col == 0 || col == COLS - 1 {
+                    border += 1;
+                }
+            }
+        }
+    }
+    (border, total)
+}
+
+pub(super) fn weighted_flow_coverage(
+    points: &[Match],
+    h: Mat3,
+    extent: (f64, f64),
+    threshold: f64,
+) -> f64 {
+    const COLS: usize = 6;
+    const ROWS: usize = 4;
+    let inv = h.inverse();
+    let cutoff = (threshold * 1.5).powi(2);
+    let mut cells = [false; COLS * ROWS];
+    for &p in points {
+        if error2(h, inv, p) <= cutoff {
+            let col = ((p.2 / extent.0 + 0.5) * COLS as f64).clamp(0.0, (COLS - 1) as f64) as usize;
+            let row = ((p.3 / extent.1 + 0.5) * ROWS as f64).clamp(0.0, (ROWS - 1) as f64) as usize;
+            cells[row * COLS + col] = true;
+        }
+    }
+    let mut weight = 0.0f64;
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            if cells[row * COLS + col] {
+                let is_border = row == 0 || row == ROWS - 1 || col == 0 || col == COLS - 1;
+                weight += if is_border { 1.5 } else { 0.7 };
+            }
+        }
+    }
+    weight / (16.0 * 1.5 + 8.0 * 0.7)
+}
+
+pub(super) fn spread(points: &[Match], indices: &[usize], extent: (f64, f64), target: bool) -> usize {
     let mut cells = 0u16;
     for &i in indices {
         let (x, y, u, v, _) = points[i];

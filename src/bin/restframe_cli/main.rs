@@ -140,9 +140,18 @@ fn print_help() {
     println!("PROCESSING OPTIONS:");
     println!("    --mode <MODE>            Processing mode (default: panogif)");
     println!("                             Choices: panogif, panorama (static consensus panorama)");
-    println!("    --track-solver <NAME>    affine-lk, klt-ba, dis-ba, sift-ba, ml-ba");
-    println!("                             Default: ml-ba if the AI models can run here, or else klt-ba");
-    println!("    --projection <MODE>      auto (default), planar, cylindrical");
+    println!("    --track-solver <NAME>    adaptive-ba, affine-lk, klt-ba, dis-ba, sift-ba, ml-ba");
+    println!("                             Default: adaptive-ba (uses AI matching when installed, with DIS fallback)");
+    println!("    --projection <MODE>      auto (default), planar, cylindrical, stacked-360, little-planet");
+    println!("    --no-wrap-360            Unroll 360°+ cylindrical panoramas instead of wrapping modulo 360°");
+    println!("    --seam-angle <auto|DEG>  Break/rotation azimuth in degrees (0..360) for 360° layouts (default: auto)");
+    println!("    --stack-rows <auto|N>    Row count for stacked-360: auto (default) or 2..4");
+    println!("    --straighten-360 <PCT>   Reduce broad vertical waves in 360° strips, 0..100 (default: 0)");
+    println!("    --structure-360          Guide straightening with repeated edges (80% unless explicitly set)");
+    println!("    --trim-360 <PCT>         Maximum row height to crop from uneven edges, 0..50 (default: 0)");
+    println!("    --stack-overlap <PCT>    Horizontal overlap between stacked rows in percent, 0..25 (default: 10)");
+    println!("    --stack-mirror           Mirror alternating rows horizontally for continuous flow in stacked-360");
+    println!("    --stack-separator <PX>   Separator bar thickness in pixels between stacked rows, 0..32 (default: 8)");
     println!("    --canvas-mode <MODE>     first-writer, medoid, motion-masked, ml");
     println!("                             Default: ml if the AI models can run here, or else medoid.");
     println!("                             With affine-lk the default is always first-writer");
@@ -395,7 +404,13 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                 let value = raw_args.get(i).ok_or_else(|| format!("{arg} requires a value"))?;
                 match arg.as_str() {
                     "--track-solver" => {
-                        args.pano.solver = choice(arg, value, SOLVERS)?;
+                        args.pano.solver = if value.eq_ignore_ascii_case("adaptive")
+                            || value.eq_ignore_ascii_case("auto")
+                        {
+                            TrackSolver::AdaptiveBa
+                        } else {
+                            choice(arg, value, SOLVERS)?
+                        };
                         solver_given = true;
                     }
                     "--projection" => args.pano.projection = choice(arg, value, PROJECTIONS)?,
@@ -407,6 +422,78 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                     "--diagnostic" => args.pano.diagnostic = choice(arg, value, DIAGNOSTICS)?,
                     _ => args.models_dir = Some(value.into()),
                 }
+            }
+            "--no-wrap-360" => args.pano.layout_360.wrap_360 = false,
+            "--seam-angle" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--seam-angle requires auto or degrees (0..360)")?;
+                if value.eq_ignore_ascii_case("auto") {
+                    args.pano.layout_360.seam_degrees = None;
+                } else {
+                    let deg: f64 = value
+                        .parse()
+                        .ok()
+                        .filter(|d: &f64| d.is_finite())
+                        .ok_or("--seam-angle requires auto or a number of degrees")?;
+                    args.pano.layout_360.seam_degrees = Some(deg.rem_euclid(360.0).round() as i16);
+                }
+            }
+            "--structure-360" => {
+                args.pano.layout_360.structure_aware = true;
+                if !raw_args.iter().any(|s| s == "--straighten-360") {
+                    args.pano.layout_360.straighten_pct = 80;
+                }
+            }
+            "--straighten-360" | "--trim-360" => {
+                let flag = &raw_args[i];
+                let trim = flag == "--trim-360";
+                let max = if trim { 50 } else { 100 };
+                i += 1;
+                let pct = raw_args.get(i)
+                    .and_then(|value| value.strip_suffix('%').unwrap_or(value).parse::<u8>().ok())
+                    .filter(|&value| value <= max)
+                    .ok_or_else(|| format!("{flag} requires an integer from 0 to {max}"))?;
+                if trim {
+                    args.pano.layout_360.trim_edges_pct = pct;
+                } else {
+                    args.pano.layout_360.straighten_pct = pct;
+                }
+            }
+            "--stack-rows" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--stack-rows requires auto or 2..4")?;
+                if value.eq_ignore_ascii_case("auto") {
+                    args.pano.layout_360.stack_rows = 0;
+                } else {
+                    let rows: u8 = value
+                        .parse()
+                        .ok()
+                        .filter(|&r| (2..=4).contains(&r))
+                        .ok_or("--stack-rows requires auto, 2, 3, or 4")?;
+                    args.pano.layout_360.stack_rows = rows;
+                }
+            }
+            "--stack-overlap" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--stack-overlap requires 0..25")?;
+                let pct: u8 = value
+                    .trim_end_matches('%')
+                    .parse()
+                    .ok()
+                    .filter(|&p| p <= 25)
+                    .ok_or("--stack-overlap requires an integer from 0 to 25")?;
+                args.pano.layout_360.stack_overlap_pct = pct;
+            }
+            "--stack-mirror" => args.pano.layout_360.stack_mirror = true,
+            "--stack-separator" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--stack-separator requires 0..32")?;
+                let px: u8 = value
+                    .parse()
+                    .ok()
+                    .filter(|&p| p <= 32)
+                    .ok_or("--stack-separator requires an integer from 0 to 32")?;
+                args.pano.layout_360.stack_separator_px = px;
             }
             "--track-model" => {
                 i += 1;
@@ -513,7 +600,11 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
         return Ok(args);
     }
     if args.mode == CliMode::PanoGif && may_download && source_exists(&args) {
-        let tracking = if solver_given { args.pano.solver == TrackSolver::SuperPointLightGlueBa } else { !asks_for_affine(&args) };
+        let tracking = if solver_given {
+            matches!(args.pano.solver, TrackSolver::SuperPointLightGlueBa | TrackSolver::AdaptiveBa)
+        } else {
+            !asks_for_affine(&args)
+        };
         let masking = if canvas_given { args.pano.canvas == CanvasMode::Ml } else { tracking || solver_given && args.pano.solver != TrackSolver::AffineLk };
         if tracking || masking {
             if let Err(reason) = get_models(false, args.cancel_file.as_deref()) {
@@ -540,9 +631,14 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
         args.pano.canvas = CanvasMode::Medoid;
     }
     if args.pano.solver == TrackSolver::AffineLk &&
-        (args.pano.projection == restframe::panogif::Projection::Cylindrical || args.pano.mesh ||
+        (matches!(
+            args.pano.projection,
+            restframe::panogif::Projection::Cylindrical
+                | restframe::panogif::Projection::Stacked360
+                | restframe::panogif::Projection::LittlePlanet
+        ) || args.pano.mesh ||
         args.pano.diagnostic == restframe::panogif::Diagnostic::Tracks) {
-        return Err("Cylindrical projection, mesh correction and track overlays require a BA solver. Try --track-solver klt-ba.".into());
+        return Err("Cylindrical, stacked 360°, Little Planet, mesh correction and track overlays require a BA solver. Try --track-solver adaptive-ba.".into());
     }
     Ok(args)
 }
@@ -1135,6 +1231,31 @@ mod tests {
 
     fn read(line: &str) -> Result<CliArgs, String> {
         read_args(&line.split_whitespace().map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn flattening_controls_accept_percentages_and_enforce_limits() {
+        let args = read("--dir in --projection stacked-360 --stack-rows 2 --straighten-360 80% --trim-360 18").unwrap();
+        assert_eq!(args.pano.layout_360.straighten_pct, 80);
+        assert_eq!(args.pano.layout_360.trim_edges_pct, 18);
+        for flag in ["--straighten-360 101", "--trim-360 51", "--trim-360 -1", "--straighten-360"] {
+            assert!(read(&format!("--dir in {flag}")).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn structure_uses_the_requested_strength_in_either_order() {
+        let layout = read("--dir in --structure-360").unwrap().pano.layout_360;
+        assert!(layout.structure_aware);
+        assert_eq!(layout.straighten_pct, 80);
+        for flags in [
+            "--structure-360 --straighten-360 65",
+            "--straighten-360 65 --structure-360",
+        ] {
+            let layout = read(&format!("--dir in {flags}")).unwrap().pano.layout_360;
+            assert!(layout.structure_aware);
+            assert_eq!(layout.straighten_pct, 65);
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::{
     viewer,
 };
 
-use super::{ProjectedPlan, NO_WRITER};
+use super::{FrameRects, ProjectedPlan, NO_WRITER};
 
 const TILE: usize = 256;
 const MAX_SAMPLES: usize = 31;
@@ -24,6 +24,13 @@ const ENOUGH_SAMPLES: usize = 5;
 const MAX_EXTRA: usize = 64;
 const EXTRA_CACHE_BYTES: usize = 192 << 20;
 const MASK_CACHE_BYTES: usize = 96 << 20;
+/// The camera has been elsewhere if nothing was seen for this many seconds.
+const AWAY: f32 = 3.0;
+/// Samples that can outvote one where a subject was missed.
+const FEWEST_SAMPLES: usize = 3;
+/// Where more of the picture than this seems to move, the camera path does not
+/// fit there, and that says nothing about a subject.
+const MOST_MOVING: f64 = 0.7;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CanvasMode {
@@ -75,7 +82,7 @@ impl ForegroundMask {
         })
     }
 
-    fn motion(bounds: OfxRectI, inliers: &[(f32, f32)], outliers: &[(f32, f32)]) -> Option<Self> {
+    pub(super) fn motion(bounds: OfxRectI, inliers: &[(f32, f32)], outliers: &[(f32, f32)]) -> Option<Self> {
         if outliers.is_empty() {
             return None;
         }
@@ -139,6 +146,24 @@ impl ForegroundMask {
         let expanded = morph(&raw, true);
         let closed = morph(&expanded, false);
         Self::new(w, h, morph(&closed, true))
+    }
+
+    /// Everything that either mask covers, at the resolution of this one.
+    fn with(&self, other: &Self) -> Self {
+        let grid = OfxRectI { x1: 0, y1: 0, x2: self.w as i32, y2: self.h as i32 };
+        let pixels: Vec<_> = (0..self.w * self.h)
+            .into_par_iter()
+            .map(|k| {
+                let p = v2((k % self.w) as f64 + 0.5, (k / self.w) as f64 + 0.5);
+                self.pixels[k].max((other.at(p, grid) * 255.0).round() as u8)
+            })
+            .collect();
+        Self { w: self.w, h: self.h, pixels: pixels.into() }
+    }
+
+    /// How much of the picture it covers.
+    fn share(&self) -> f64 {
+        self.pixels.iter().filter(|&&p| p >= 128).count() as f64 / self.pixels.len() as f64
     }
 
     fn bounded(self, pixels: usize) -> Self {
@@ -218,6 +243,7 @@ const BAND: usize = 32;
 struct Sample {
     color: Rgba,
     p: f32,
+    frame: usize,
 }
 
 /// Part of a frame that is kept for choosing colors.
@@ -226,12 +252,20 @@ pub(super) struct Kept {
     image: Arc<FrameBuffer>,
     /// The part of the source frame that `image` holds.
     bounds: OfxRectI,
-    /// The part of the canvas that it is used for.
-    area: OfxRectI,
+    /// The parts of the canvas that it is used for.
+    areas: FrameRects,
+    /// Where something hides the background, if that is known.
+    hides: Option<ForegroundMask>,
 }
 
 impl Kept {
-    fn new(frame: usize, image: &Arc<FrameBuffer>, bounds: OfxRectI, area: OfxRectI) -> Self {
+    fn new(
+        frame: usize,
+        image: &Arc<FrameBuffer>,
+        bounds: OfxRectI,
+        areas: FrameRects,
+        hides: Option<ForegroundMask>,
+    ) -> Self {
         let image = if bounds == image.rect() {
             Arc::clone(image)
         } else {
@@ -241,7 +275,7 @@ impl Kept {
             let data = rows.flat_map(|row| &row[x1..x2]).copied().collect();
             Arc::new(FrameBuffer::from_rgba8_vec(bounds.width() as u32, bounds.height() as u32, data))
         };
-        Self { frame, image, bounds, area }
+        Self { frame, image, bounds, areas, hides }
     }
 
     pub(super) fn view(&self) -> ImageView<'_, u8> {
@@ -281,6 +315,16 @@ fn blend(a: Rgba, b: Rgba, strength: f32) -> Rgba {
         (a[2] * base_alpha + b[2] * alpha) / out_alpha,
         out_alpha,
     ]
+}
+
+/// How many of the samples, which are in order, are from the first time that the
+/// camera looked here. What is close to the camera has moved when it returns,
+/// and would show twice. All of them if the first time shows too little.
+fn first_visit(samples: &[Sample], away: usize) -> usize {
+    match samples.windows(2).position(|s| s[1].frame - s[0].frame > away) {
+        Some(last) if last + 1 >= FEWEST_SAMPLES => last + 1,
+        _ => samples.len(),
+    }
 }
 
 fn medoid(samples: &[Sample], weighted: bool) -> Rgba {
@@ -326,7 +370,7 @@ fn medoid(samples: &[Sample], weighted: bool) -> Rgba {
 impl ProjectedPlan {
     /// Select more frames where the selected ones show some part of the canvas
     /// too rarely. Each is the farthest in time from the samples already there.
-    fn sample_brief_views(&self, reachable: &[usize], selected: &mut [Option<(OfxRectI, OfxRectI)>]) {
+    fn sample_brief_views(&self, reachable: &[usize], selected: &mut [Option<(OfxRectI, FrameRects)>]) {
         const CELLS: usize = 96;
         const MAX_FRAMES: usize = 600;
         /// Room for what `polish` may move a frame later.
@@ -341,15 +385,14 @@ impl ProjectedPlan {
             .map(|(_, &i)| i)
             .collect();
         let corner = |x: usize, y: usize| ((x * step).min(self.w - 1), (y * step).min(self.h - 1));
-        let seen: Vec<Vec<u32>> = frames
+        let mut seen: Vec<Vec<u32>> = frames
             .par_iter()
             .map(|&i| {
                 let geometry = self.frames[i].expect("only reachable frames are asked for");
-                let r = geometry.rect;
                 let inside = |k: &u32| {
                     let (x, y) = corner(*k as usize % w, *k as usize / w);
                     let (x, y) = ((x + step / 2).min(self.w - 1), (y + step / 2).min(self.h - 1));
-                    if (x as i32) < r.x1 || x as i32 >= r.x2 || (y as i32) < r.y1 || y as i32 >= r.y2 {
+                    if !geometry.rects.contains(x, y) {
                         return false;
                     }
                     let p = self.source(i, geometry, x, y);
@@ -359,6 +402,19 @@ impl ProjectedPlan {
                 (0..(w * h) as u32).filter(inside).collect()
             })
             .collect();
+        // Only the first visit counts, which is what the canvas shows.
+        let away = (AWAY * self.fps) as usize;
+        let mut last = vec![None::<usize>; w * h];
+        for (&i, cells) in frames.iter().zip(&mut seen) {
+            cells.retain(|&k| {
+                let last = &mut last[k as usize];
+                let first = last.is_none_or(|last| i - last <= away.max(stride));
+                if first {
+                    *last = Some(i);
+                }
+                first
+            });
+        }
         // For each cell: how many samples it lacks, and when it has one.
         let mut lacking = vec![0usize; w * h];
         let mut times = vec![Vec::new(); w * h];
@@ -409,20 +465,24 @@ impl ProjectedPlan {
                 lacking[k] -= 1;
                 times[k].push(i);
             }
-            let (b, r) = (self.bounds, geometry.rect);
+            let b = self.bounds;
             let part = OfxRectI {
                 x1: ((from.x - MARGIN).floor() as i32).clamp(b.x1, b.x2),
                 y1: ((from.y - MARGIN).floor() as i32).clamp(b.y1, b.y2),
                 x2: ((to.x + MARGIN).ceil() as i32).clamp(b.x1, b.x2),
                 y2: ((to.y + MARGIN).ceil() as i32).clamp(b.y1, b.y2),
             };
-            let area = OfxRectI {
-                x1: area[0].max(r.x1),
-                y1: area[1].max(r.y1),
-                x2: area[2].min(r.x2),
-                y2: area[3].min(r.y2),
+            let clip = OfxRectI {
+                x1: area[0],
+                y1: area[1],
+                x2: area[2],
+                y2: area[3],
             };
-            if part.is_empty() || area.is_empty() {
+            let mut areas = FrameRects::default();
+            for &r in geometry.rects.as_slice() {
+                areas.push(r.intersect(&clip));
+            }
+            if part.is_empty() || areas.is_empty() {
                 continue;
             }
             let bytes = part.width() as usize * part.height() as usize * 4;
@@ -430,7 +490,7 @@ impl ProjectedPlan {
                 break;
             }
             room -= bytes;
-            selected[i] = Some((part, area));
+            selected[i] = Some((part, areas));
         }
     }
 }
@@ -484,7 +544,7 @@ impl CleanPlate {
                 .min(reachable.len());
             for i in 0..limit {
                 let frame = reachable[i * (reachable.len() - 1) / (limit - 1).max(1)];
-                selected[frame] = plan.frames[frame].map(|f| (plan.bounds, f.rect));
+                selected[frame] = plan.frames[frame].map(|f| (plan.bounds, f.rects));
             }
             plan.sample_brief_views(&reachable, &mut selected);
         }
@@ -529,75 +589,86 @@ impl CleanPlate {
             } else {
                 motion()
             };
+            // The model finds people, but not what they ride, carry or push. That
+            // moves as well, so tracking has seen it.
+            let whole = matte.as_ref().filter(|_| result.ml_matte[i])
+                .zip(ForegroundMask::motion(src.bounds, points(&path.inliers, i), points(&path.moving, i)))
+                .filter(|(_, moving)| moving.share() <= MOST_MOVING)
+                .map(|(people, moving)| people.with(&moving));
+            let hides = whole.as_ref().or(matte.as_ref());
             if result.plan.polish && covered > 0 {
-                geometry.offset = result.polish(i, &src, matte.as_ref());
+                geometry.offset = result.polish(i, &src, hides);
                 result.plan.frames[i] = Some(geometry);
             }
             let correction = exposure.map_or(Correction::NONE, |tf| {
-                result.exposure_for(&src, i, matte.as_ref(), confidence.as_deref().unwrap(), tf)
+                result.exposure_for(&src, i, hides, confidence.as_deref().unwrap(), tf)
             });
             result.photo[i] = correction;
             let lut = correction.bake_lut();
             let width = result.plan.w;
-            let rect = geometry.rect;
-            let (y0, y1) = (rect.y1 as usize, rect.y2 as usize);
             let plan = &result.plan;
-            let color = &mut result.color[y0 * width..y1 * width];
-            let first = &mut result.first_seen[y0 * width..y1 * width];
-            let update = |dy: usize,
-                          color: &mut [Rgba],
-                          first: &mut [u32],
-                          confidence: Option<&mut [u8]>| {
-                let mut confidence = confidence;
-                let mut new = 0;
-                for x in rect.x1 as usize..rect.x2 as usize {
-                    let need_color = first[x] == NO_WRITER
-                        || (masked && confidence.as_ref().is_some_and(|p| p[x] >= 128));
-                    if !need_color {
-                        continue;
+            let mut new_total = 0usize;
+            for &rect in geometry.rects.as_slice() {
+                let (y0, y1) = (rect.y1 as usize, rect.y2 as usize);
+                let color = &mut result.color[y0 * width..y1 * width];
+                let first = &mut result.first_seen[y0 * width..y1 * width];
+                let update = |dy: usize,
+                              color: &mut [Rgba],
+                              first: &mut [u32],
+                              confidence: Option<&mut [u8]>| {
+                    if plan.is_separator_row(y0 + dy) {
+                        return 0;
                     }
-                    let p = plan.source(i, geometry, x, y0 + dy);
-                    let Some(c) = source_color(&src, p) else {
-                        continue;
-                    };
-                    let prob = matte
-                        .as_ref()
-                        .map_or(0, |m| (255.0 * m.at(p, src.bounds)).round() as u8);
-                    if first[x] == NO_WRITER {
-                        first[x] = i as u32;
-                        new += 1;
-                    } else if confidence.as_ref().is_some_and(|map| prob >= map[x]) {
-                        continue;
+                    let mut confidence = confidence;
+                    let mut new = 0;
+                    for x in rect.x1 as usize..rect.x2 as usize {
+                        let need_color = first[x] == NO_WRITER
+                            || (masked && confidence.as_ref().is_some_and(|p| p[x] >= 128));
+                        if !need_color {
+                            continue;
+                        }
+                        let p = plan.source(i, geometry, x, y0 + dy);
+                        let Some(c) = source_color(&src, p) else {
+                            continue;
+                        };
+                        let prob = hides
+                            .map_or(0, |m| (255.0 * m.at(p, src.bounds)).round() as u8);
+                        if first[x] == NO_WRITER {
+                            first[x] = i as u32;
+                            new += 1;
+                        } else if confidence.as_ref().is_some_and(|map| prob >= map[x]) {
+                            continue;
+                        }
+                        if let Some(map) = confidence.as_deref_mut() {
+                            map[x] = prob;
+                        }
+                        color[x] = lut.apply(&c);
                     }
-                    if let Some(map) = confidence.as_deref_mut() {
-                        map[x] = prob;
-                    }
-                    color[x] = lut.apply(&c);
-                }
-                new
-            };
-            let new: usize = if let Some(map) = confidence.as_mut() {
-                color
-                    .par_chunks_mut(width)
-                    .zip(first.par_chunks_mut(width))
-                    .zip(map[y0 * width..y1 * width].par_chunks_mut(width))
-                    .enumerate()
-                    .map(|(dy, ((c, f), m))| update(dy, c, f, Some(m)))
-                    .sum()
-            } else {
-                color
-                    .par_chunks_mut(width)
-                    .zip(first.par_chunks_mut(width))
-                    .enumerate()
-                    .map(|(dy, (c, f))| update(dy, c, f, None))
-                    .sum()
-            };
-            covered += new;
-            result.covered[i] = covered;
-            result.matte[i] = matte.map(|m| m.bounded(mask_limit));
-            if let Some((bounds, area)) = capture {
-                cache.push(Kept::new(i, &frame.pixels, bounds, area));
+                    new
+                };
+                new_total += if let Some(map) = confidence.as_mut() {
+                    color
+                        .par_chunks_mut(width)
+                        .zip(first.par_chunks_mut(width))
+                        .zip(map[y0 * width..y1 * width].par_chunks_mut(width))
+                        .enumerate()
+                        .map(|(dy, ((c, f), m))| update(dy, c, f, Some(m)))
+                        .sum::<usize>()
+                } else {
+                    color
+                        .par_chunks_mut(width)
+                        .zip(first.par_chunks_mut(width))
+                        .enumerate()
+                        .map(|(dy, (c, f))| update(dy, c, f, None))
+                        .sum::<usize>()
+                };
             }
+            covered += new_total;
+            result.covered[i] = covered;
+            if let Some((bounds, area)) = capture {
+                cache.push(Kept::new(i, &frame.pixels, bounds, area, hides.cloned().map(|m| m.bounded(mask_limit))));
+            }
+            result.matte[i] = matte.map(|m| m.bounded(mask_limit));
             watch(&result, PlateStep::Landed(i));
         }
         if !cache.is_empty() {
@@ -624,7 +695,9 @@ impl CleanPlate {
         let Some(geom) = self.plan.frames[i] else {
             return delta;
         };
-        let r = geom.rect;
+        let Some(r) = geom.rects.union() else {
+            return delta;
+        };
         let stride = (r.width().max(r.height()) as usize / 90).max(1);
         let mut samples = Vec::new();
         let mut best = delta;
@@ -632,8 +705,9 @@ impl CleanPlate {
         for _ in 0..=3 {
             samples.clear();
             let (mut a, mut b, mut aa, mut bb) = (0., 0., 0., 0.);
-            for y in (r.y1 as usize..r.y2 as usize).step_by(stride) {
-                for x in (r.x1 as usize..r.x2 as usize).step_by(stride) {
+            for &rect in geom.rects.as_slice() {
+            for y in (rect.y1 as usize..rect.y2 as usize).step_by(stride) {
+                for x in (rect.x1 as usize..rect.x2 as usize).step_by(stride) {
                     let Some(color) = self.cell(x, y, i) else {
                         continue;
                     };
@@ -657,6 +731,7 @@ impl CleanPlate {
                     bb += t * t;
                     samples.push((s, t, gx, gy));
                 }
+            }
             }
             if samples.len() < 64 {
                 break;
@@ -712,9 +787,12 @@ impl CleanPlate {
         let Some(geometry) = self.plan.frames[i] else {
             return Correction::NONE;
         };
-        let rect = geometry.rect;
-        let step = (rect.width().max(rect.height()) as usize / 80).max(1);
+        let Some(u) = geometry.rects.union() else {
+            return Correction::NONE;
+        };
+        let step = (u.width().max(u.height()) as usize / 80).max(1);
         let mut ratios = [Vec::new(), Vec::new(), Vec::new()];
+        for &rect in geometry.rects.as_slice() {
         for y in (rect.y1 as usize..rect.y2 as usize).step_by(step) {
             for x in (rect.x1 as usize..rect.x2 as usize).step_by(step) {
                 let k = y * self.plan.w + x;
@@ -736,6 +814,7 @@ impl CleanPlate {
                     }
                 }
             }
+        }
         }
         let mut gain = [1.0; 3];
         for (values, gain) in ratios.iter_mut().zip(&mut gain) {
@@ -765,13 +844,14 @@ impl CleanPlate {
         let frames = &self.plan.frames;
         let plan = &self.plan;
         let first_seen = &self.first_seen;
+        let away = (AWAY * self.plan.fps) as usize;
         let candidates: Vec<_> = cache
             .iter()
             .map(|kept| {
                 let n = kept.frame;
                 let mut geometry = frames[n].unwrap();
-                geometry.rect = kept.area;
-                (geometry, kept.view(), self.photo[n].bake_lut(), self.matte[n].as_ref(), n)
+                geometry.rects = kept.areas;
+                (geometry, kept.view(), self.photo[n].bake_lut(), kept.hides.as_ref(), n)
             })
             .collect();
         self.color
@@ -782,24 +862,31 @@ impl CleanPlate {
                 let y1 = y0 + band.len() / w;
                 for x0 in (0..w).step_by(TILE) {
                     let x1 = (x0 + TILE).min(w);
+                    let tile = OfxRectI {
+                        x1: x0 as i32,
+                        y1: y0 as i32,
+                        x2: x1 as i32,
+                        y2: y1 as i32,
+                    };
                     let overlapping: Vec<_> = candidates
                         .iter()
-                        .filter(|(f, ..)| {
-                            (f.rect.x1 as usize) < x1
-                                && (f.rect.x2 as usize) > x0
-                                && (f.rect.y1 as usize) < y1
-                                && (f.rect.y2 as usize) > y0
-                        })
+                        .filter(|(f, ..)| f.rects.intersects(tile))
                         .collect();
                     let mut samples = Vec::with_capacity(MAX_SAMPLES + MAX_EXTRA);
                     for y in y0..y1 {
                         if cancelled() {
                             return;
                         }
+                        if plan.is_separator_row(y) {
+                            continue;
+                        }
                         let active: Vec<_> = overlapping
                             .iter()
                             .filter(|(f, ..)| {
-                                y >= f.rect.y1 as usize && y < f.rect.y2 as usize
+                                f.rects
+                                    .as_slice()
+                                    .iter()
+                                    .any(|r| y >= r.y1 as usize && y < r.y2 as usize)
                             })
                             .collect();
                         for x in x0..x1 {
@@ -810,7 +897,7 @@ impl CleanPlate {
                             let fallback = &mut band[(y - y0) * w + x];
                             samples.clear();
                             for (geom, src, correction, matte, frame) in &active {
-                                if x < geom.rect.x1 as usize || x >= geom.rect.x2 as usize {
+                                if !geom.rects.contains(x, y) {
                                     continue;
                                 }
                                 let p = plan.source(*frame, *geom, x, y);
@@ -823,6 +910,7 @@ impl CleanPlate {
                                     samples.push(Sample {
                                         color: correction.apply(&c),
                                         p: prob,
+                                        frame: *frame,
                                     });
                                 }
                             }
@@ -842,6 +930,7 @@ impl CleanPlate {
                                 .min(1.0);
                             }
                             samples.retain(|s| s.p < 0.5);
+                            samples.truncate(first_visit(&samples, away));
                             if !samples.is_empty() {
                                 *fallback = medoid(&samples, true);
                             } else if confidence.is_some_and(|map| map[k] >= 128) {
@@ -874,18 +963,23 @@ impl CleanPlate {
         (0..4 * STEPS).map(|i| {
             let ((x, y), (nx, ny)) = (corners[i / STEPS], corners[(i / STEPS + 1) % 4]);
             let t = (i % STEPS) as f64 / STEPS as f64;
-            let p = place.to_canvas(left + (x + t * (nx - x)) * width, top + (y + t * (ny - y)) * height);
+            let p = place.to_canvas(&self.plan, left + (x + t * (nx - x)) * width, top + (y + t * (ny - y)) * height);
             ((p.x / self.plan.w as f64) as f32, (p.y / self.plan.h as f64) as f32)
         }).collect()
     }
 
     pub fn coverage(&self, frame: usize) -> f64 {
+        let sep_rows = self
+            .plan
+            .stack
+            .map_or(0, |s| (s.rows - 1) * s.sep);
+        let denom = self.plan.w * self.plan.h.saturating_sub(sep_rows);
         self.covered
             .get(frame)
             .or_else(|| self.covered.last())
             .copied()
             .unwrap_or(0) as f64
-            / (self.plan.w * self.plan.h) as f64
+            / denom.max(1) as f64
     }
 
     pub fn cell(&self, x: usize, y: usize, frame: usize) -> Option<Rgba> {
@@ -959,19 +1053,25 @@ impl CleanPlate {
             .bake_lut();
         let mask = self.matte.get(frame).and_then(Option::as_ref);
         let ml_matte = self.ml_matte.get(frame).copied().unwrap_or(false);
+        let sep_color = if background[3] == 0.0 {
+            [0.0; 4]
+        } else {
+            [0.07, 0.08, 0.10, 1.0]
+        };
         (y0..y1).into_par_iter().for_each(|y| {
             // Each task owns its output row exclusively.
             let row = unsafe { dst.row(y as i32, x0 as i32, x1 as i32) };
+            if self.plan.is_separator_row(y) {
+                for x in x0..x1 {
+                    store_rgba(row, x - x0, &sep_color);
+                }
+                return;
+            }
             for x in x0..x1 {
                 let cell = self.cell(x, y, revealed);
                 let base = cell.map_or(background, |c| blend(background, c, 1.0));
                 let live_pixel = geom.zip(live).and_then(|(g, view)| {
-                    let r = g.rect;
-                    if x < r.x1 as usize
-                        || x >= r.x2 as usize
-                        || y < r.y1 as usize
-                        || y >= r.y2 as usize
-                    {
+                    if !g.rects.contains(x, y) {
                         return None;
                     }
                     let pos = self.plan.source(frame, g, x, y);
@@ -1083,7 +1183,7 @@ impl CleanPlate {
                     (points(&path.outliers, frame), [1.0, 0.12, 0.17, 1.0]),
                 ] {
                     for &(x, y) in pts {
-                        let p = geometry.to_canvas(f64::from(x), f64::from(y));
+                        let p = geometry.to_canvas(&self.plan, f64::from(x), f64::from(y));
                         if p.x >= -2.0
                             && p.x <= w as f64 + 2.0
                             && p.y >= -2.0
@@ -1239,6 +1339,47 @@ mod tests {
     }
 
     #[test]
+    fn what_a_person_rides_is_left_out_with_them() {
+        // The model only finds the upper half of the subject, which is in the
+        // way most of the time. Tracking has points on all of it.
+        let mut path = shot(32, 24, 5);
+        for i in 0..4 {
+            path.outliers[i] = vec![(13.5, 9.5), (14.5, 12.0), (13.5, 14.5)];
+        }
+        let fg = Arc::new(fg_image(32, 24, 12));
+        let clear = Arc::new(pixel_image(32, 24, [36, 53, 83, 255]));
+        let half = (0..32 * 24).map(|k| f32::from(u8::from(k / 32 < 12 && (11..17).contains(&(k % 32))))).collect();
+        let mask = ForegroundMask::new(32, 24, half).unwrap();
+        let build = |path: &CameraPath| {
+            let plan = ProjectedPlan::new(path, fg.rect(), Projection::Planar, 10_000).unwrap();
+            CleanPlate::build(plan, path, CanvasMode::Ml, None, |i| {
+                let (pixels, matte) = if i < 4 { (&fg, Some(mask.clone())) } else { (&clear, None) };
+                Ok::<_, ()>(Some(PlateFrame { pixels: pixels.clone(), matte }))
+            })
+            .unwrap()
+        };
+        let (subject, background) = (Some(fg.view().pixel(13, 14)), Some(clear.view().pixel(13, 14)));
+        // Something close to the camera is off as well, but belongs there.
+        assert_eq!(build(&path).cell(13, 14, 4), subject);
+        path.moving = path.outliers.clone();
+        let plate = build(&path);
+        assert_eq!(plate.cell(13, 14, 4), background);
+        // The live picture still goes by the model alone.
+        assert!(plate.matte[0].as_ref().unwrap().at(v2(13.5, 14.5), fg.rect()) < 0.1);
+    }
+
+    #[test]
+    fn a_later_visit_only_helps_where_the_first_shows_too_little() {
+        let samples = |frames: &[usize]| -> Vec<_> {
+            frames.iter().map(|&frame| Sample { color: [0.0; 4], p: 0.0, frame }).collect()
+        };
+        assert_eq!(first_visit(&samples(&[0, 20, 40, 300, 320, 340, 360]), 90), 3);
+        assert_eq!(first_visit(&samples(&[0, 20, 300, 320, 340]), 90), 5);
+        assert_eq!(first_visit(&samples(&[0, 20, 40, 60]), 90), 4);
+        assert_eq!(first_visit(&samples(&[]), 90), 0);
+    }
+
+    #[test]
     fn a_place_seen_only_briefly_still_gets_enough_samples() {
         // The camera turns to a new place at the end. The subject stops there
         // right away, and the mask misses them.
@@ -1251,7 +1392,7 @@ mod tests {
         let clear = Arc::new(pixel_image(32, 24, [36, 53, 83, 255]));
         let plan = ProjectedPlan::new(&path, fg.rect(), Projection::Planar, 10_000).unwrap();
         let (mut kept, reachable) = (vec![None; LAST], (0..LAST).collect::<Vec<_>>());
-        kept[LAST - 1] = plan.frames[LAST - 1].map(|f| (plan.bounds, f.rect));
+        kept[LAST - 1] = plan.frames[LAST - 1].map(|f| (plan.bounds, f.rects));
         plan.sample_brief_views(&reachable, &mut kept);
         let late = kept[LAST - 12..].iter().flatten().count();
         assert!((ENOUGH_SAMPLES..8).contains(&late), "{late}");
@@ -1266,7 +1407,7 @@ mod tests {
     fn a_kept_part_has_the_pixels_of_the_frame() {
         let whole = Arc::new(fg_image(32, 24, 12));
         let bounds = OfxRectI { x1: 10, y1: 6, x2: 20, y2: 14 };
-        let part = Kept::new(0, &whole, bounds, bounds);
+        let part = Kept::new(0, &whole, bounds, FrameRects::single(bounds), None);
         assert_eq!(part.image.data.len(), 10 * 8 * 4);
         for (x, y) in [(10, 6), (13, 9), (19, 13)] {
             assert_eq!(part.view().pixel(x, y), whole.view().pixel(x, y));

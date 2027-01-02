@@ -157,7 +157,7 @@ fn cell(x: usize, y: usize, level: &Level) -> usize {
     (x * COLS / level.w).min(COLS - 1) + COLS * (y * ROWS / level.h).min(ROWS - 1)
 }
 
-fn align(from: &Pyramid, to: &Pyramid, p: Point, mut q: Point) -> Option<(Point, f32)> {
+pub(super) fn align(from: &Pyramid, to: &Pyramid, p: Point, mut q: Point) -> Option<(Point, f32)> {
     for l in (0..from.depth().min(to.depth())).rev() {
         let scale = (1 << l) as f32;
         let p = [p[0] / scale, p[1] / scale];

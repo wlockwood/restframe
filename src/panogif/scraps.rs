@@ -120,12 +120,12 @@ impl CleanPlate {
                 let (Some(geometry), Some(mask)) = (self.plan.frames[i], self.matte[i].as_ref()) else {
                     return Vec::new();
                 };
-                let (r, b) = (geometry.rect, self.plan.bounds);
+                let b = self.plan.bounds;
                 let shown: Vec<bool> = (0..w * h)
                     .map(|k| {
                         let x = (k % w * step + step / 2).min(cw - 1);
                         let y = (k / w * step + step / 2).min(ch - 1);
-                        if (x as i32) < r.x1 || x as i32 >= r.x2 || (y as i32) < r.y1 || y as i32 >= r.y2 {
+                        if !geometry.rects.contains(x, y) {
                             return false;
                         }
                         let p = self.plan.source(i, geometry, x, y);

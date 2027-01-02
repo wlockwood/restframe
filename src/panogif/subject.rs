@@ -106,8 +106,9 @@ impl CleanPlate {
             .filter(|&i| self.plan.frames[i].is_some())
             .collect();
         let count = SUBJECT_SAMPLES.min(reachable.len());
-        let side = reachable.iter().filter_map(|&i| self.plan.frames[i]).map(|f| {
-            f.rect.width().max(f.rect.height()) as usize
+        let side = reachable.iter().filter_map(|&i| self.plan.frames[i]).filter_map(|f| {
+            let r = f.rects.union()?;
+            Some(r.width().max(r.height()) as usize)
         });
         let cell = (side.min()? / FRAME_CELLS).max(1);
         let grid = Grid {
@@ -165,7 +166,7 @@ impl CleanPlate {
     fn tile(&self, i: usize, frame: &PlateFrame, cell: usize) -> Option<Tile> {
         const TAPS: usize = 4;
         let geometry = self.plan.frames[i]?;
-        let r = geometry.rect;
+        let r = geometry.rects.union()?;
         let (x, y) = (r.x1 as usize / cell, r.y1 as usize / cell);
         let w = (r.x2 as usize).div_ceil(cell) - x;
         let h = (r.y2 as usize).div_ceil(cell) - y;
@@ -177,7 +178,7 @@ impl CleanPlate {
             for tap in 0..TAPS * TAPS {
                 let at = |base: usize, tap: usize| base * cell + (2 * tap + 1) * cell / (2 * TAPS);
                 let (u, v) = (at(x + k % w, tap % TAPS), at(y + k / w, tap / TAPS));
-                if u >= self.plan.w || v >= self.plan.h {
+                if u >= self.plan.w || v >= self.plan.h || !geometry.rects.contains(u, v) {
                     continue;
                 }
                 if let Some(c) = source_color(&view, self.plan.source(i, geometry, u, v)) {

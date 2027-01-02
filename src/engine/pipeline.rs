@@ -364,6 +364,15 @@ pub struct PanogifStats {
     /// How far lens correction moved the corners, as a fraction of their
     /// distance from the center. `None` if the frames are used as they are.
     pub lens: Option<f64>,
+    /// True when the rotation path covers nearly a full 360° circle or more.
+    pub is_360: bool,
+    pub closure: crate::solver::Closure,
+    /// True when a cylindrical canvas is wrapped modulo 360°.
+    pub wrapped_360: bool,
+    /// Active seam / break / rotation angle in degrees (`0..360`).
+    pub seam_degrees: f64,
+    /// Number of full turns covered by the shot (`sweep / 360°`).
+    pub turns: f64,
 }
 
 /// The outcome of [`PanoOptions::crop_subject`](super::options::PanoOptions::crop_subject).
@@ -402,6 +411,11 @@ impl PipelineScratch {
             subject_searched: false,
             area: plan.rect(),
             lens: None,
+            is_360: false,
+            closure: Default::default(),
+            wrapped_360: false,
+            seam_degrees: 0.0,
+            turns: 0.0,
         })
     }
 

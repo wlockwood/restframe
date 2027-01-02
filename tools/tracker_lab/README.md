@@ -110,3 +110,16 @@ $env:OPENBLAS_NUM_THREADS = "1"
 $env:RAYON_NUM_THREADS = "1"
 & target/tracker-venv/Scripts/python.exe -B tools/tracker_lab/native_paths.py PXL_20260705_051300432.mp4
 ```
+
+## Sapling lap regression
+
+The optional [integration test](../../tests/saplings.rs) uses the original 861-frame clip locally. Provide FFmpeg on PATH. In PowerShell run
+
+```powershell
+$env:RESTFRAME_SAPLINGS = "$HOME\Downloads\PXL_20260330_230853927.mp4"
+cargo test --release --test saplings -- --ignored --nocapture
+```
+
+Leave `RESTFRAME_TEST_MODELS` unset for the non-ML path. To repeat with LightGlue, set it to the model directory and verify the runtime messages. Set `RESTFRAME_TEST_PREVIEWS` to an output folder for grayscale renders of both passes in Auto and mirrored two-row layouts. Set `RESTFRAME_SOLVER_STATS=1` for diagnostic output.
+
+The test checks all poses, the worst single-frame rotation, the house return, a trunk visible on both passes, the total sweep and background agreement. The angular tolerances allow for camera translation and approximate landmark positions. Run the library tests as well for ordinary pans, genuine zooms, moving foreground and synthetic full circles.

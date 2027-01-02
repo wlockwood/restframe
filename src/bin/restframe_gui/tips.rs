@@ -244,6 +244,7 @@ pub fn stage_text(stage: Stage) -> &'static str {
 
 pub fn solver(solver: TrackSolver) -> Tip {
     match solver {
+        TrackSolver::AdaptiveBa => "Uses the best tracker available (AI matching when installed, KLT otherwise) and asks dense flow for a second opinion wherever points cover little of the frame or disagree.",
         TrackSolver::AffineLk => "The original method. Works for gentle, mostly flat movement. Wide pans, fast swings and cuts can break it.",
         TrackSolver::KltRotationBa => "Follows corners and other small details from frame to frame. A good all-round choice.",
         TrackSolver::DisKeyframeBa => "Follows an even grid of small patches instead of only sharp corners. Worth a try when the scene has few clear details.",
@@ -276,6 +277,10 @@ pub fn projection(projection: Projection) -> Tip {
         Projection::Planar => Tip::new("Flat. Keeps straight lines straight, but stretches the sides when the camera turns a long way.")
             .picture(Picture::Projection(projection)),
         Projection::Cylindrical => Tip::new("Curved, like a phone panorama. Keeps sizes natural on wide turns, but straight lines can bend.")
+            .picture(Picture::Projection(projection)),
+        Projection::Stacked360 => Tip::new("Splits a 360° circle into stacked horizontal rows with a separator bar so the panorama fits nicely on screen.")
+            .picture(Picture::Projection(projection)),
+        Projection::LittlePlanet => Tip::new("Wraps a 360° pan into a seamless circular planet centered on the ground below the camera.")
             .picture(Picture::Projection(projection)),
     }
 }
