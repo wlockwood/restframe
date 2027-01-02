@@ -23,7 +23,7 @@ local FORMATS = {
         { title = "Animated GIF (.gif)", value = "gif" },
         { title = "MP4 Video (H.264 / AAC Audio)", value = "mp4" },
         { title = "MP4 Video (H.265 / HEVC)", value = "mp4-h265" },
-        { title = "QuickTime MOV (ProRes 422 HQ)", value = "mov-prores" },
+        { title = "QuickTime MOV (ProRes 422)", value = "mov-prores" },
     },
     panorama = {
         { title = "TIFF Master (.tif)", value = "tiff" },
