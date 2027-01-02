@@ -1,12 +1,16 @@
 //! Shared headless processing engine for CLI and GUI frontends.
 
+pub mod estimate;
 pub mod export;
 pub mod ffmpeg;
+mod gif;
 pub mod leftovers;
+mod ordered;
 pub mod pipeline;
 pub mod sequence;
 pub mod shared;
 pub mod video;
+mod webp;
 
 pub mod options;
 mod projected;

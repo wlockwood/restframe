@@ -8,6 +8,7 @@ mod app;
 mod batch;
 mod crop_tool;
 mod job_view;
+mod output_ui;
 #[cfg(test)]
 mod raster;
 mod tip_pictures;

@@ -73,6 +73,13 @@ optional = true
 default-features = false
 features = ["png", "jpeg", "exr", "tiff", "webp", "bmp"]
 
+# Writes GIF files. `image` has no way to compress frames side by side.
+[dependencies.gif]
+version = "0.14"
+optional = true
+default-features = false
+features = ["std", "raii_no_panic"]
+
 [dependencies.rfd]
 version = "0.15"
 optional = true
@@ -112,7 +119,7 @@ features = ["derive"]
 default = ["ml"]
 ml = ["cli", "dep:ort", "dep:libloading", "dep:sha2", "dep:flate2"]
 glam-interop = ["dep:glam"]
-cli = ["dep:image", "dep:crossbeam-channel", "dep:ctrlc", "dep:num_cpus"]
+cli = ["dep:image", "dep:gif", "dep:crossbeam-channel", "dep:ctrlc", "dep:num_cpus"]
 gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]
 
 [[bin]]

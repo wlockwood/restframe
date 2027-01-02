@@ -135,7 +135,7 @@ While Restframe prepares a preview, exports or runs a batch, it shows what it is
 | Find loop | Each frame as it will look, then the start of the chosen loop laid over its end. The timeline marks the part that is kept. |
 | Render and write | The finished frames. |
 
-Exports and batches show a small picture in the sidebar. **Enlarge** moves it to the main view, and **Show the work** turns it off. The work never waits for the pictures.
+Previews and batches show the work in the main view. Exports show a small picture in the sidebar, where **Enlarge** moves it to the main view. **Show the work** turns it off. The work never waits for the pictures.
 
 ### CLI example
 
@@ -261,7 +261,7 @@ Switch to **Border Fill (experimental)** for rotation, zoom, temporal search, wi
 - **Image Sequences**: Open folders of numbered PNG, JPEG, TIFF, or OpenEXR frames with an in-RAM LRU cache.
 - **Built-in Demo**: Launches with a synthetic animated moving sequence when no footage is loaded.
 - **Batch Sequence & Video Exporter**:
-  - **Animated GIF (`.gif`)**: 2-pass differential palette optimization (`palettegen` + `paletteuse`) for crystal-clear looping Panogif animations.
+  - **Animated GIF (`.gif`)**: One palette for the whole clip, chosen from a sample of its frames. Frames are compressed in parallel, and pixels that hardly change are not stored again. At most 50 fps, because browsers slow down faster GIFs.
   - **Video Containers**: MP4 (H.264 / AAC), MP4 (H.265 / AAC), QuickTime MOV (ProRes 422 HQ / PCM Audio) with audio stream multiplexing.
   - **Image Sequences**: Lossless PNG, high-quality JPEG, and uncompressed TIFF.
 

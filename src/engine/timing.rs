@@ -69,10 +69,14 @@ pub fn video_plan(params: &GuiParams, format: ExportFormat, work: &Workload) -> 
 pub fn export_phases(params: &GuiParams, format: ExportFormat, work: &Workload, frames: usize) -> Vec<PhasePlan> {
     // A panorama is typically three times the size of the frames it is made of.
     let canvas = if params.panogif { 3.0 * work.pixels } else { work.pixels };
+    // GIF and WebP frames are encoded side by side.
+    let encoders = (std::thread::available_parallelism().map_or(1, usize::from) as f64 / 2.0).clamp(1.0, 8.0);
     let write = match format {
         ExportFormat::Mp4H264 => 0.0010,
-        ExportFormat::Gif => 0.0072,
+        ExportFormat::Gif => 0.0003 + 0.006 / encoders,
+        ExportFormat::Webp => 0.011 / encoders,
         ExportFormat::Mp4H265 => 0.0018,
+        ExportFormat::Mp4Av1 => 0.0020,
         ExportFormat::MovProRes => 0.0013,
         ExportFormat::PngSequence => 0.0054,
         ExportFormat::JpegSequence | ExportFormat::TiffSequence => 0.0050,
@@ -80,8 +84,9 @@ pub fn export_phases(params: &GuiParams, format: ExportFormat, work: &Workload, 
     let mut plan = vec![phase(Stage::Writing, frames, 0.0, write * canvas)];
     if format.is_video() {
         plan.push(match format {
-            // The palette needs every frame before the first one can be encoded.
-            ExportFormat::Gif => phase(Stage::Finalizing, frames, 0.1, 0.026 * canvas),
+            ExportFormat::Gif => phase(Stage::Finalizing, 0, 0.05 + 0.02 * canvas, 0.0),
+            ExportFormat::Webp => phase(Stage::Finalizing, 0, 0.1 + 0.25 * canvas, 0.0),
+            ExportFormat::Mp4Av1 => phase(Stage::Finalizing, 0, 0.20 + 0.09 * canvas, 0.0),
             _ => phase(Stage::Finalizing, 0, 0.15 + 0.07 * canvas, 0.0),
         });
     }

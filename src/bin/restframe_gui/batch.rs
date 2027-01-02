@@ -1,24 +1,35 @@
 //! The side panel that runs the current settings over many videos.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui;
+use rayon::prelude::*;
 use restframe::engine::batch::{self, BatchEvent, BatchJob, BatchSettings, Outcome};
-use restframe::engine::export::ExportFormat;
+use restframe::engine::estimate::{self, EstimateInput, SizeEstimate};
+use restframe::engine::export::{ExportFormat, ExportOptions};
 use restframe::engine::options::{CANVASES, SOLVERS};
 use restframe::engine::pipeline::GuiParams;
 use restframe::engine::timeline::Timeline;
+use restframe::engine::timing::Workload;
+use restframe::engine::video::{probe_video, VideoMetadata};
 use restframe::progress::Progress;
 use restframe::solver::TrackSolver;
 
-use crate::job_view::{JobView, LiveView};
+use crate::job_view::LiveView;
+use crate::output_ui::{export_format_combo, show_output_options, show_size_estimate};
 use crate::timeline_bar::{new_bar_id, show_timeline};
 use crate::tips::{Tip, WithTip};
-use crate::app::{export_format_combo, reveal_in_file_manager, show_phase_rows, theme, time_text};
+use crate::app::{reveal_in_file_manager, show_phase_rows, theme, time_text};
+
+enum ProbeState {
+    Pending,
+    Ready(Option<VideoMetadata>),
+}
 
 #[derive(Clone, PartialEq)]
 enum Row {
@@ -50,11 +61,14 @@ pub struct BatchPanel {
     folder: PathBuf,
     overwrite: bool,
     run: Option<Run>,
-    view: JobView,
+    probed: HashMap<PathBuf, ProbeState>,
+    probe_tx: Sender<(PathBuf, Option<VideoMetadata>)>,
+    probe_rx: Receiver<(PathBuf, Option<VideoMetadata>)>,
 }
 
 impl BatchPanel {
     pub fn new(folder: PathBuf) -> Self {
+        let (probe_tx, probe_rx) = crossbeam_channel::unbounded();
         Self {
             inputs: Vec::new(),
             jobs: Vec::new(),
@@ -65,7 +79,9 @@ impl BatchPanel {
             folder,
             overwrite: false,
             run: None,
-            view: JobView::default(),
+            probed: HashMap::new(),
+            probe_tx,
+            probe_rx,
         }
     }
 
@@ -76,6 +92,28 @@ impl BatchPanel {
     /// The video being worked on.
     pub fn job(&self) -> Option<&Arc<Progress>> {
         self.run.as_ref()?.timing.as_ref()
+    }
+
+    /// Headline and detail for the main pane while a batch is running without a picture yet.
+    pub fn waiting_status(&self) -> Option<(String, &'static str)> {
+        let run = self.run.as_ref()?;
+        if run.cancel.load(Ordering::Relaxed) {
+            return Some(("Cancelling batch".into(), "Finishing the current step."));
+        }
+        if let Some(timing) = &run.timing {
+            let name = self.jobs.get(run.current)
+                .map_or_else(|| "Batch processing".into(), |job| file_name(&job.input));
+            let detail = timing.snapshot()
+                .and_then(|snap| snap.phases.into_iter().find(|p| p.active))
+                .map_or("Preparing video", |p| crate::job_view::waiting(p.stage));
+            return Some((name, detail));
+        }
+        let detail = if run.timeline.view().is_none() {
+            "Measuring the videos"
+        } else {
+            "Starting the next video"
+        };
+        Some(("Batch processing".into(), detail))
     }
 
     /// Something is running, or finished and not yet dismissed.
@@ -122,14 +160,86 @@ impl BatchPanel {
         count
     }
 
-    fn settings(&self, params: GuiParams, format: ExportFormat, retain_audio: bool) -> BatchSettings {
+    fn settings(
+        &self,
+        params: GuiParams,
+        format: ExportFormat,
+        options: ExportOptions,
+        retain_audio: bool,
+    ) -> BatchSettings {
         BatchSettings {
             output_dir: (!self.beside_source).then(|| self.folder.clone()),
             format,
             retain_audio,
             overwrite: self.overwrite,
             params,
+            options,
         }
+    }
+
+    fn poll_probes(&mut self) {
+        while let Ok((path, meta)) = self.probe_rx.try_recv() {
+            self.probed.insert(path, ProbeState::Ready(meta));
+        }
+    }
+
+    fn ensure_probed(&mut self, ctx: &egui::Context) {
+        let missing: Vec<PathBuf> = self
+            .jobs
+            .iter()
+            .filter(|job| !self.probed.contains_key(&job.input))
+            .map(|job| job.input.clone())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for path in &missing {
+            self.probed.insert(path.clone(), ProbeState::Pending);
+        }
+        let tx = self.probe_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            restframe::priority::lower_current_thread_priority();
+            missing.into_par_iter().for_each(|path| {
+                let meta = probe_video(&path).ok();
+                let _ = tx.send((path, meta));
+                ctx.request_repaint();
+            });
+        });
+    }
+
+    fn job_estimate(
+        &self,
+        job: &BatchJob,
+        params: &GuiParams,
+        format: ExportFormat,
+        options: ExportOptions,
+        retain_audio: bool,
+    ) -> Option<SizeEstimate> {
+        let ProbeState::Ready(Some(meta)) = self.probed.get(&job.input)? else {
+            return None;
+        };
+        let (width, height) = estimate::panogif_canvas_guess(meta.width, meta.height, params);
+        let trimming = params.panogif && params.pano.trim_loop;
+        let full_frames = Workload::of_video(meta).frames;
+        let frames = if trimming {
+            ((full_frames as f64) * 0.65).round().max(1.0) as usize
+        } else {
+            full_frames
+        };
+        Some(estimate::estimate_size(&EstimateInput {
+            width,
+            height,
+            frames,
+            fps: meta.fps,
+            format,
+            options,
+            has_audio: retain_audio,
+            is_panogif: params.panogif,
+            subject_only_live: EstimateInput::subject_only(params),
+            canvas_estimated: params.panogif,
+            frames_estimated: trimming,
+        }))
     }
 
     fn replan(&mut self, settings: &BatchSettings) {
@@ -162,11 +272,27 @@ impl BatchPanel {
     pub fn start_into(&mut self, folder: &Path, video: PathBuf, params: GuiParams, ctx: &egui::Context) {
         self.add(&[video]);
         (self.beside_source, self.folder) = (false, folder.to_path_buf());
-        self.start(self.settings(params, ExportFormat::Mp4H264, false), ctx);
+        self.start(self.settings(params, ExportFormat::Mp4H264, ExportOptions::default(), false), ctx);
+    }
+
+    #[cfg(test)]
+    pub fn set_running_for_test(&mut self, video: PathBuf, timing: Option<Arc<Progress>>) {
+        self.jobs = vec![BatchJob { input: video.clone(), output: video, exists: false, problem: None }];
+        self.rows = vec![if timing.is_some() { Row::Preparing } else { Row::Waiting }];
+        self.run = Some(Run {
+            events: crossbeam_channel::never(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: std::thread::spawn(|| {}),
+            current: 0,
+            timing,
+            timeline: Arc::new(Timeline::default()),
+            bar: new_bar_id(),
+        });
     }
 
     /// Take in what the worker has reported since the last frame.
     pub fn poll(&mut self) {
+        self.poll_probes();
         let Some(run) = &mut self.run else { return };
         loop {
             match run.events.try_recv() {
@@ -261,6 +387,7 @@ impl BatchPanel {
         ui: &mut egui::Ui,
         params: GuiParams,
         format: &mut ExportFormat,
+        options: &mut ExportOptions,
         retain_audio: &mut bool,
         live: &mut LiveView,
         blocked: Option<&str>,
@@ -287,10 +414,7 @@ impl BatchPanel {
                 {
                     run.cancel.store(true, Ordering::Relaxed);
                 }
-                let small = live.controls(ui);
-                if let Some(job) = run.timing.as_ref().filter(|_| small) {
-                    self.view.card(ui, job);
-                }
+                live.checkbox(ui);
             }
             ui.separator();
         }
@@ -298,9 +422,9 @@ impl BatchPanel {
         let running = self.is_running();
         egui::ScrollArea::vertical().id_salt("batch_controls").show(ui, |ui| {
             if !running {
-                self.show_setup(ui, params, format, retain_audio, blocked);
+                self.show_setup(ui, params, format, options, retain_audio, blocked);
             }
-            self.show_list(ui);
+            self.show_list(ui, &params, *format, *options, *retain_audio);
             if let Some(phases) = self.run.as_ref().and_then(|run| run.timing.as_ref()).and_then(|t| t.snapshot()) {
                 ui.separator();
                 show_phase_rows(ui, "Current video", &phases);
@@ -314,9 +438,11 @@ impl BatchPanel {
         ui: &mut egui::Ui,
         params: GuiParams,
         format: &mut ExportFormat,
+        options: &mut ExportOptions,
         retain_audio: &mut bool,
         blocked: Option<&str>,
     ) {
+        self.poll_probes();
         ui.horizontal(|ui| {
             if ui.button("Add videos…").tip("Pick one or more video files. You can also drop them on the window.").clicked() {
                 let picked = rfd::FileDialog::new()
@@ -335,6 +461,7 @@ impl BatchPanel {
                 .tip_or("Empty the list. The video files are not deleted.", "The list is already empty.")
                 .clicked() {
                 self.inputs.clear();
+                self.probed.clear();
                 self.message = None;
                 self.planned = None;
             }
@@ -366,9 +493,12 @@ impl BatchPanel {
             export_format_combo(ui, "batch_fmt_combo", format);
         });
         ui.checkbox(retain_audio, "Keep audio")
-            .tip("Keep the sound of each video. Works for MP4 and MOV. GIFs and pictures have no sound.");
+            .tip("Keep the sound of each video. Works for MP4 and MOV; image sequences save a .wav beside them. GIF and WebP have no sound.");
         ui.checkbox(&mut self.overwrite, "Replace existing results")
             .tip("Make every result again and overwrite the old ones. When off, videos that already have a result are skipped, even if you have changed the settings.");
+
+        ui.add_space(4.0);
+        show_output_options(ui, "batch", *format, options);
 
         ui.separator();
         ui.label(egui::RichText::new(describe(&params)).color(theme::ACCENT))
@@ -379,13 +509,58 @@ impl BatchPanel {
             ).small().color(theme::INK_MID));
         }
 
-        let settings = self.settings(params, *format, *retain_audio);
+        let settings = self.settings(params, *format, *options, *retain_audio);
         if self.planned.as_ref() != Some(&(settings.format, settings.output_dir.clone())) {
             self.replan(&settings);
         }
-        let ready = self.jobs.iter()
+        self.ensure_probed(ui.ctx());
+
+        let ready_jobs: Vec<&BatchJob> = self.jobs.iter()
             .filter(|job| job.problem.is_none() && (self.overwrite || !job.exists))
-            .count();
+            .collect();
+        let ready = ready_jobs.len();
+
+        if ready > 0 {
+            let pending = ready_jobs
+                .iter()
+                .any(|job| matches!(self.probed.get(&job.input), None | Some(ProbeState::Pending)));
+            let estimates: Vec<SizeEstimate> = ready_jobs
+                .iter()
+                .filter_map(|job| self.job_estimate(job, &params, *format, *options, *retain_audio))
+                .collect();
+            ui.add_space(2.0);
+            if let Some(total_est) = estimate::sum_estimates(&estimates) {
+                let label = if pending {
+                    format!("Estimated total ({}/{ready} measured)", estimates.len())
+                } else if estimates.len() < ready {
+                    format!("Estimated total ({}/{ready} measured)", estimates.len())
+                } else {
+                    "Estimated total".to_string()
+                };
+                let detail_tip = format!(
+                    "Estimated combined size for {} video{} ({} output frames). Actual size varies with panorama size, motion and fine detail.",
+                    estimates.len(),
+                    if estimates.len() == 1 { "" } else { "s" },
+                    total_est.out_frames,
+                );
+                let advice = estimate::advice(*format, *options, &total_est, params.panogif, ready);
+                let dest_folder = if !self.beside_source {
+                    Some(self.folder.as_path())
+                } else {
+                    ready_jobs.first().and_then(|job| job.output.parent())
+                };
+                let disk_free = dest_folder.and_then(batch::free_space);
+                show_size_estimate(ui, &label, &total_est, detail_tip, advice, disk_free);
+            } else if pending {
+                ui.label(egui::RichText::new("Estimating output size…").small().color(theme::INK_MID))
+                    .tip("Reading video lengths and dimensions in the background.");
+            } else {
+                ui.label(egui::RichText::new("Size estimate unavailable").small().color(theme::INK_DIM))
+                    .tip("Could not read video dimensions or length to estimate output size.");
+            }
+            ui.add_space(2.0);
+        }
+
         ui.horizontal(|ui| {
             let label = match ready {
                 1 => "Process 1 video".to_string(),
@@ -414,7 +589,14 @@ impl BatchPanel {
         ui.separator();
     }
 
-    fn show_list(&mut self, ui: &mut egui::Ui) {
+    fn show_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        params: &GuiParams,
+        format: ExportFormat,
+        options: ExportOptions,
+        retain_audio: bool,
+    ) {
         if self.jobs.is_empty() {
             ui.label(egui::RichText::new("Add videos or a folder, or drop them on the window.").color(theme::INK_DIM));
             return;
@@ -422,6 +604,9 @@ impl BatchPanel {
         let running = self.is_running();
         let mut remove = None;
         for (index, (job, row)) in self.jobs.iter().zip(&self.rows).enumerate() {
+            let est = matches!(row, Row::Waiting)
+                .then(|| self.job_estimate(job, params, format, options, retain_audio))
+                .flatten();
             let (status, tint, detail) = match row {
                 Row::Preparing => ("Reading video", theme::WARN, None),
                 Row::Rendering => ("Processing", theme::ACCENT, None),
@@ -435,15 +620,33 @@ impl BatchPanel {
                 Row::Waiting if job.exists => ("Has a result, will be skipped", theme::INK_DIM, None),
                 Row::Waiting => ("Waiting", theme::INK_DIM, None),
             };
+            let mut row_tip = format!("{}\nSaves to {}", job.input.display(), job.output.display());
+            if let Some(est) = est {
+                row_tip.push_str(&format!(
+                    "\nEst. {} ({} × {} px, {} frames @ {:.1} fps)",
+                    estimate::format_range(&est),
+                    est.out_width,
+                    est.out_height,
+                    est.out_frames,
+                    est.out_fps,
+                ));
+            }
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !running && ui.small_button("×").tip("Take this video off the list. The file is not deleted.").clicked() {
                         remove = Some(index);
                     }
+                    if let Some(est) = est.filter(|_| job.problem.is_none() && (self.overwrite || !job.exists)) {
+                        ui.label(
+                            egui::RichText::new(format!("~{}", estimate::format_bytes(est.typical_bytes)))
+                                .small()
+                                .color(theme::INK_DIM),
+                        );
+                    }
                     ui.label(egui::RichText::new(status).small().color(tint));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(file_name(&job.input)).truncate())
-                            .tip(format!("{}\nSaves to {}", job.input.display(), job.output.display()));
+                            .tip(row_tip);
                     });
                 });
             });
@@ -503,7 +706,7 @@ mod tests {
         let mut panel = BatchPanel::new(dir.clone());
         assert_eq!(panel.add(std::slice::from_ref(&dir)), 2);
         let finish = |panel: &mut BatchPanel| {
-            panel.start(panel.settings(GuiParams::default(), ExportFormat::Mp4H264, true), &ctx);
+            panel.start(panel.settings(GuiParams::default(), ExportFormat::Mp4H264, ExportOptions::default(), true), &ctx);
             while panel.is_running() {
                 panel.poll();
                 std::thread::sleep(std::time::Duration::from_millis(10));

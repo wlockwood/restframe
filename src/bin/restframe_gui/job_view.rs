@@ -45,7 +45,7 @@ const WHOLE: Rect = Rect { min: Pos2::ZERO, max: pos2(1.0, 1.0) };
 #[derive(Clone, Copy)]
 pub struct LiveView {
     pub on: bool,
-    /// Exports and batches use the preview area instead of a card.
+    /// Exports use the preview area instead of a card.
     pub large: bool,
 }
 
@@ -466,7 +466,7 @@ fn tell(movement: Movement) -> String {
 }
 
 /// For a phase without a picture of its own.
-fn waiting(stage: Stage) -> &'static str {
+pub fn waiting(stage: Stage) -> &'static str {
     match stage {
         Stage::Decoding => "Unpacking the video",
         Stage::Reading => "Reading small gray copies of the frames",

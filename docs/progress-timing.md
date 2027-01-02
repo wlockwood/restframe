@@ -48,6 +48,8 @@ Matching revisits depends most on the picture. It took 6 to 50 ms per frame with
 
 With the resulting estimates, the ML batch was run again. The bar never moved back in 527 samples, its largest step in half a second was 0.9%, and it stood still for at most 2 seconds. The first estimate was 256 s and the batch took 269 s. This is the same footage the estimates came from, so expect larger errors on other videos. GIF estimates are less certain: a batch of two took 52 s against a first estimate of 79 s.
 
+These GIF figures are from before January 2027, when FFmpeg encoded GIFs on one thread after the last frame was drawn. GIF and WebP frames are now encoded side by side while the rest are drawn.
+
 To measure other videos or settings:
 
 ```sh

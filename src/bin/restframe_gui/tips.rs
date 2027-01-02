@@ -238,7 +238,7 @@ pub fn stage_text(stage: Stage) -> &'static str {
         Stage::Rendering => "Draws each finished picture. In Panogif mode, that is the panorama with the current video frame on top.",
         Stage::Compressing => "Shrinks each finished picture so that more previews fit in memory.",
         Stage::Writing => "Hands each finished picture to the video encoder, or saves it as an image file.",
-        Stage::Finalizing => "Waits for the encoder to finish the last frames and close the file. This takes longest for a GIF, because its colors are chosen from the whole clip first.",
+        Stage::Finalizing => "Waits for the encoder to finish the last frames and close the file.",
     }
 }
 
@@ -292,7 +292,7 @@ pub fn canvas(canvas: CanvasMode) -> Tip {
 pub fn background(mode: u8) -> Tip {
     Tip::new(match mode {
         1 => "Dark gray where the camera has not looked.",
-        2 => "See-through where the camera has not looked. Kept in GIF, PNG and TIFF exports. Other formats show black.",
+        2 => "See-through where the camera has not looked. Kept in GIF, WebP, PNG and TIFF exports. Other formats show black.",
         _ => "Black where the camera has not looked.",
     }).picture(Picture::Background(mode))
 }

@@ -15,16 +15,25 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 
+use super::leftovers::{self, Unfinished, PARTIAL_MARK};
+use super::ffmpeg::{hardware_encoder, Hardware, HardwareEncoder, VideoCodec};
+use super::gif::{self, GifWriter, PaletteBuilder};
+use super::ordered::FramePicker;
 use super::pipeline::{
-    render_frame_cancellable, FrameBuffer, FrameSource, GuiParams, PipelineScratch, ReadAhead, SubjectCrop,
+    render_frame_cancellable, render_frame_ref, FrameBuffer, FrameSource, GuiParams,
+    PipelineScratch, RenderedFrame, SubjectCrop,
 };
 use super::sequence::MediaSequence;
 use super::shared::SharedSetup;
+use super::webp::WebpWriter;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
 pub enum ExportFormat {
     Mp4H264,
     Mp4H265,
+    Mp4Av1,
+    Webp,
     MovProRes,
     Gif,
     PngSequence,
@@ -34,12 +43,64 @@ pub enum ExportFormat {
 
 impl ExportFormat {
     pub fn is_video(&self) -> bool {
-        matches!(self, Self::Mp4H264 | Self::Mp4H265 | Self::MovProRes | Self::Gif)
+        matches!(
+            self,
+            Self::Mp4H264 | Self::Mp4H265 | Self::Mp4Av1 | Self::Webp | Self::MovProRes | Self::Gif
+        )
+    }
+
+    pub fn supports_audio(&self) -> bool {
+        !matches!(self, Self::Gif | Self::Webp)
+    }
+
+    pub fn supports_alpha(&self) -> bool {
+        matches!(self, Self::Gif | Self::Webp | Self::PngSequence | Self::TiffSequence)
+    }
+
+    pub fn supports_quality(&self) -> bool {
+        !matches!(self, Self::PngSequence | Self::TiffSequence)
+    }
+
+    pub fn supports_speed(&self) -> bool {
+        matches!(self, Self::Mp4H264 | Self::Mp4H265 | Self::Mp4Av1 | Self::Webp)
+    }
+
+    /// The FFmpeg encoder this needs, if any.
+    pub fn encoder_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Mp4H264 => Some("libx264"),
+            Self::Mp4H265 => Some("libx265"),
+            Self::Mp4Av1 => Some("libsvtav1"),
+            Self::Webp => Some("libwebp_anim"),
+            Self::MovProRes => Some("prores_ks"),
+            Self::Gif | Self::PngSequence | Self::JpegSequence | Self::TiffSequence => None,
+        }
+    }
+
+    pub fn uses_yuv420p_pipe(&self) -> bool {
+        matches!(self, Self::Mp4H264 | Self::Mp4H265 | Self::Mp4Av1)
+    }
+
+    fn video_codec(self) -> Option<VideoCodec> {
+        match self {
+            Self::Mp4H264 => Some(VideoCodec::H264),
+            Self::Mp4H265 => Some(VideoCodec::H265),
+            Self::Mp4Av1 => Some(VideoCodec::Av1),
+            _ => None,
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        if self.encoder_name().is_none_or(super::ffmpeg::has_encoder) {
+            return true;
+        }
+        self.video_codec().is_some_and(|codec| hardware_encoder(codec).is_some())
     }
 
     pub fn extension(&self) -> &'static str {
         match self {
-            Self::Mp4H264 | Self::Mp4H265 => "mp4",
+            Self::Mp4H264 | Self::Mp4H265 | Self::Mp4Av1 => "mp4",
+            Self::Webp => "webp",
             Self::MovProRes => "mov",
             Self::Gif => "gif",
             Self::PngSequence => "png",
@@ -52,7 +113,9 @@ impl ExportFormat {
         match self {
             Self::Mp4H264 => "MP4 Video (H.264 / AAC Audio)",
             Self::Mp4H265 => "MP4 Video (H.265 / AAC Audio)",
-            Self::MovProRes => "QuickTime MOV (ProRes 422 HQ / PCM Audio)",
+            Self::Mp4Av1 => "MP4 Video (AV1 / AAC Audio)",
+            Self::Webp => "Animated WebP (.webp)",
+            Self::MovProRes => "QuickTime MOV (ProRes 422 / PCM Audio)",
             Self::Gif => "Animated GIF (.gif)",
             Self::PngSequence => "PNG Image Sequence",
             Self::JpegSequence => "JPEG Image Sequence",
@@ -64,6 +127,8 @@ impl ExportFormat {
         match s.to_ascii_lowercase().as_str() {
             "mp4" | "mp4-h264" | "h264" => Some(Self::Mp4H264),
             "mp4-h265" | "h265" | "hevc" => Some(Self::Mp4H265),
+            "mp4-av1" | "av1" => Some(Self::Mp4Av1),
+            "webp" | "animated-webp" => Some(Self::Webp),
             "mov" | "prores" | "mov-prores" => Some(Self::MovProRes),
             "gif" => Some(Self::Gif),
             "png" | "png-sequence" => Some(Self::PngSequence),
@@ -71,6 +136,229 @@ impl ExportFormat {
             "tiff" | "tif" | "tiff-sequence" => Some(Self::TiffSequence),
             _ => None,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
+pub enum ExportQuality {
+    Compact,
+    #[default]
+    Balanced,
+    High,
+}
+
+impl ExportQuality {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "compact" | "small" | "low" => Some(Self::Compact),
+            "balanced" | "medium" | "default" => Some(Self::Balanced),
+            "high" | "best" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
+pub enum ExportSpeed {
+    Fast,
+    #[default]
+    Balanced,
+    Small,
+}
+
+impl ExportSpeed {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Small => "Smallest",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::Fast),
+            "balanced" | "medium" | "default" => Some(Self::Balanced),
+            "small" | "smallest" | "slow" => Some(Self::Small),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
+pub enum MaxResolution {
+    #[default]
+    Original,
+    Px3840,
+    Px1920,
+    Px1280,
+    Px720,
+}
+
+impl MaxResolution {
+    pub fn limit(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::Px3840 => Some(3840),
+            Self::Px1920 => Some(1920),
+            Self::Px1280 => Some(1280),
+            Self::Px720 => Some(720),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Px3840 => "3840 px (4K)",
+            Self::Px1920 => "1920 px (1080p)",
+            Self::Px1280 => "1280 px (720p)",
+            Self::Px720 => "720 px (Small)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Px3840 => "3840 px",
+            Self::Px1920 => "1920 px",
+            Self::Px1280 => "1280 px",
+            Self::Px720 => "720 px",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "original" | "full" | "none" | "0" => Some(Self::Original),
+            "3840" | "4k" | "uhd" => Some(Self::Px3840),
+            "1920" | "1080" | "1080p" | "fhd" => Some(Self::Px1920),
+            "1280" | "720p" | "hd" => Some(Self::Px1280),
+            "720" | "small" => Some(Self::Px720),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
+pub enum FrameRateCap {
+    #[default]
+    Original,
+    Fps30,
+    Fps24,
+    Fps15,
+    Fps12,
+}
+
+impl FrameRateCap {
+    pub fn limit(self) -> Option<f32> {
+        match self {
+            Self::Original => None,
+            Self::Fps30 => Some(30.0),
+            Self::Fps24 => Some(24.0),
+            Self::Fps15 => Some(15.0),
+            Self::Fps12 => Some(12.0),
+        }
+    }
+
+    pub fn effective(self, source_fps: f32) -> f32 {
+        match self.limit() {
+            Some(cap) if source_fps > cap => cap,
+            _ => source_fps,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Fps30 => "30 fps",
+            Self::Fps24 => "24 fps",
+            Self::Fps15 => "15 fps",
+            Self::Fps12 => "12 fps",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "original" | "source" | "none" | "0" => Some(Self::Original),
+            "30" | "30fps" => Some(Self::Fps30),
+            "24" | "24fps" => Some(Self::Fps24),
+            "15" | "15fps" => Some(Self::Fps15),
+            "12" | "12fps" => Some(Self::Fps12),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "gui", derive(serde::Serialize, serde::Deserialize))]
+pub struct ExportOptions {
+    #[cfg_attr(feature = "gui", serde(default))]
+    pub quality: ExportQuality,
+    #[cfg_attr(feature = "gui", serde(default))]
+    pub speed: ExportSpeed,
+    #[cfg_attr(feature = "gui", serde(default))]
+    pub max_edge: MaxResolution,
+    #[cfg_attr(feature = "gui", serde(default))]
+    pub fps_cap: FrameRateCap,
+}
+
+impl ExportOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Short summary for collapsed section headers.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.quality != ExportQuality::Balanced {
+            parts.push(self.quality.label());
+        }
+        if self.speed != ExportSpeed::Balanced {
+            parts.push(self.speed.label());
+        }
+        if self.max_edge != MaxResolution::Original {
+            parts.push(self.max_edge.short_label());
+        }
+        if self.fps_cap != FrameRateCap::Original {
+            parts.push(self.fps_cap.label());
+        }
+        if parts.is_empty() {
+            "Balanced".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+
+    /// Target output dimensions after applying `max_edge`. Never upscales.
+    pub fn scaled_dimensions(&self, width: u32, height: u32, even: bool) -> (u32, u32) {
+        let Some(limit) = self.max_edge.limit() else {
+            return (width, height);
+        };
+        let longest = width.max(height);
+        if limit == 0 || longest == 0 || longest <= limit {
+            return (width, height);
+        }
+        let scale = f64::from(limit) / f64::from(longest);
+        let round_dim = |side: u32| {
+            let scaled = (f64::from(side) * scale).round().max(1.0) as u32;
+            if even && limit >= 2 {
+                ((scaled + 1) & !1).clamp(2, limit & !1)
+            } else {
+                scaled.clamp(1, limit)
+            }
+        };
+        (round_dim(width), round_dim(height))
     }
 }
 
@@ -84,6 +372,7 @@ pub struct ExportConfig {
     /// Inclusive. Anything past the end, such as `usize::MAX`, stands for the end.
     pub end_frame: usize,
     pub params: GuiParams,
+    pub options: ExportOptions,
 }
 
 #[derive(Clone, Debug)]
@@ -120,9 +409,6 @@ impl ExportHandle {
     }
 }
 
-/// Marks files and folders that are still being written.
-pub(super) const PARTIAL_MARK: &str = ".restframe-partial-";
-
 /// Rename, waiting out the short locks that virus scanners, players and sync
 /// clients take on new files.
 pub(super) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
@@ -141,9 +427,8 @@ pub(super) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
 /// A video under construction. It only takes its real name once it is whole, so
 /// a cancelled export neither leaves a truncated file nor destroys an older one.
 struct PartialFile {
-    path: PathBuf,
+    file: Unfinished,
     target: PathBuf,
-    keep: bool,
 }
 
 impl PartialFile {
@@ -151,27 +436,17 @@ impl PartialFile {
         let extension = config.format.extension();
         let name = format!("{}{PARTIAL_MARK}{}.{extension}", config.filename, std::process::id());
         Self {
-            path: config.output_dir.join(name),
+            file: Unfinished::new(config.output_dir.join(name)),
             target: config.output_dir.join(format!("{}.{extension}", config.filename)),
-            keep: false,
         }
     }
 
-    fn commit(mut self) -> Result<(), String> {
-        // Either it has its real name now, or it is the only copy of the result.
-        self.keep = true;
-        rename_with_retry(&self.path, &self.target).map_err(|e| format!(
+    fn commit(self) -> Result<(), String> {
+        let path = self.file.finished();
+        rename_with_retry(&path, &self.target).map_err(|e| format!(
             "The export finished but could not be saved as {} ({e}). It is at {}",
-            self.target.display(), self.path.display(),
+            self.target.display(), path.display(),
         ))
-    }
-}
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = fs::remove_file(&self.path);
-        }
     }
 }
 
@@ -318,7 +593,7 @@ struct TemporaryFile(PathBuf);
 
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = leftovers::delete(&self.0);
     }
 }
 
@@ -329,9 +604,7 @@ fn audio_file(sequence: &MediaSequence) -> Option<(PathBuf, Option<TemporaryFile
     if let Some(path) = &audio.wav_path {
         return Some((path.clone(), None));
     }
-    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
-    let name = format!("restframe_exp_audio_{}_{}.wav", std::process::id(), WRITTEN.fetch_add(1, Ordering::Relaxed));
-    let file = TemporaryFile(std::env::temp_dir().join(name));
+    let file = TemporaryFile(leftovers::temp_path(leftovers::AUDIO, ".wav"));
     fs::write(&file.0, audio.wav_bytes.as_ref()?.as_ref()).ok()?;
     Some((file.0.clone(), Some(file)))
 }
@@ -348,6 +621,10 @@ fn export_frames(
 ) -> Result<(), String> {
     let cancelled = || cancel_flag.load(Ordering::Relaxed);
     const CANCELLED: &str = "Export cancelled by user";
+    // Trying out the GPU takes a moment, so do it while the camera is tracked.
+    if let Some(codec) = config.format.video_codec().filter(|_| config.options.speed != ExportSpeed::Small) {
+        thread::spawn(move || hardware_encoder(codec));
+    }
     if !sequence.wait_for(None, timing, &cancelled) {
         return Err(CANCELLED.into());
     }
@@ -427,21 +704,65 @@ fn export_frames(
     let fps = sequence.fps();
 
     let total = report.total;
-    // Images get the sound in a file beside them. A GIF cannot have any.
-    let audio = (config.retain_audio && config.format != ExportFormat::Gif).then(|| audio_file(sequence)).flatten();
+    let (out_w, out_h) = config.options.scaled_dimensions(width, height, is_video);
+    let scaled = (out_w, out_h) != (width, height);
+    let is_animation = matches!(config.format, ExportFormat::Gif | ExportFormat::Webp);
+    let out_fps = match config.format {
+        ExportFormat::Gif => config.options.fps_cap.effective(fps).min(gif::MAX_FPS),
+        _ if is_video => config.options.fps_cap.effective(fps),
+        _ => fps,
+    };
+    let cap_fps = is_video && out_fps < fps - 0.05;
+
+    if is_video && !config.format.is_available() {
+        let encoder = config.format.encoder_name().unwrap_or("required encoder");
+        return Err(format!(
+            "Your copy of FFmpeg does not include the {encoder} encoder. Update FFmpeg or choose H.265 / H.264."
+        ));
+    }
+
+    if config.format == ExportFormat::Mp4Av1 && (out_w < 64 || out_h < 64) {
+        return Err(format!(
+            "MP4 (AV1) requires dimensions of at least 64 × 64 px (got {out_w} × {out_h} px). Choose H.264 or H.265 for very small crops."
+        ));
+    }
+
+    // Images get the sound in a file beside them. GIF and WebP cannot have any.
+    let audio = (config.retain_audio && config.format.supports_audio()).then(|| audio_file(sequence)).flatten();
 
     // Declared before the encoder, which has to close the file first.
+    let pipe_yuv420p = is_video && config.format.uses_yuv420p_pipe();
+    let (pipe_w, pipe_h) = if pipe_yuv420p {
+        if scaled { (out_w, out_h) } else { ((width + 1) & !1, (height + 1) & !1) }
+    } else if scaled {
+        (out_w, out_h)
+    } else {
+        (width, height)
+    };
+    let pipe_pix_fmt = if pipe_yuv420p { "yuv420p" } else { "rgba" };
+    let pipe_frame_bytes = if pipe_yuv420p {
+        (pipe_w as usize) * (pipe_h as usize) * 3 / 2
+    } else {
+        (pipe_w as usize) * (pipe_h as usize) * 4
+    };
+    const BT709_TAGS: &[&str] = &[
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-color_range", "tv",
+    ];
+
     let partial = is_video.then(|| PartialFile::new(&config));
-    let mut ffmpeg_child = if let Some(partial) = &partial {
+    let mut ffmpeg_child = if let Some(partial) = partial.as_ref().filter(|_| !is_animation) {
         let mut cmd = Command::new("ffmpeg");
         crate::priority::configure_background_command(&mut cmd);
         cmd.args(["-y", "-nostats", "-loglevel", "error", "-progress", "pipe:1"])
             .arg("-f")
             .arg("rawvideo")
             .arg("-pix_fmt")
-            .arg("rgba")
+            .arg(pipe_pix_fmt)
             .arg("-s")
-            .arg(format!("{}x{}", width, height))
+            .arg(format!("{}x{}", pipe_w, pipe_h))
             .arg("-framerate")
             .arg(format!("{:.6}", fps))
             .arg("-i")
@@ -464,63 +785,174 @@ fn export_frames(
             cmd.arg("-map").arg("1:a:0");
         }
 
-        match config.format {
-            ExportFormat::Gif => {
-                let pad_prefix = if width % 2 == 1 || height % 2 == 1 {
-                    "pad=ceil(iw/2)*2:ceil(ih/2)*2,"
-                } else {
-                    ""
-                };
-                cmd.arg("-vf").arg(format!(
-                    "{}split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
-                    pad_prefix
-                ));
-                cmd.arg("-loop").arg("0");
-            }
-            ExportFormat::Mp4H264 => {
-                if width % 2 == 1 || height % 2 == 1 {
-                    cmd.arg("-vf").arg("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+        let mut vf_parts: Vec<String> = Vec::new();
+        if cap_fps {
+            vf_parts.push(format!("fps={out_fps:.6}"));
+        }
+        // Scaling happens in Rust before piping; YUV420P packing also black-pads odd dims.
+        if !pipe_yuv420p && !scaled && (width % 2 == 1 || height % 2 == 1) {
+            vf_parts.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".into());
+        }
+
+        let options = config.options;
+        let pick_hw = |codec: VideoCodec| {
+            (options.speed != ExportSpeed::Small)
+                .then(|| hardware_encoder(codec))
+                .flatten()
+                .filter(|hw| hw.encoder.supports_dimensions(pipe_w, pipe_h))
+        };
+        let push_hw_args = |cmd: &mut Command, hw: Hardware, q: ExportQuality, s: ExportSpeed| {
+            let fast = s == ExportSpeed::Fast;
+            cmd.args(["-c:v", hw.encoder.name()]);
+            match hw.encoder {
+                HardwareEncoder::H264Nvenc => {
+                    // With B-frames, one step higher still looks better than before, in a smaller file.
+                    let cq = match (q, hw.extra.is_empty()) {
+                        (ExportQuality::High, true) => "19",
+                        (ExportQuality::High, false) => "20",
+                        (ExportQuality::Balanced, true) => "22",
+                        (ExportQuality::Balanced, false) => "23",
+                        (ExportQuality::Compact, true) => "26",
+                        (ExportQuality::Compact, false) => "27",
+                    };
+                    cmd.args(["-preset", if fast { "p1" } else { "p4" }, "-rc", "vbr", "-cq", cq, "-b:v", "0", "-g", "240", "-profile:v", "high", "-pix_fmt", "yuv420p"]);
                 }
-                cmd.arg("-c:v")
-                    .arg("libx264")
-                    .arg("-crf")
-                    .arg("18")
-                    .arg("-preset")
-                    .arg("medium")
-                    .arg("-pix_fmt")
-                    .arg("yuv420p");
+                HardwareEncoder::HevcNvenc => {
+                    let cq = match q { ExportQuality::High => "21", ExportQuality::Balanced => "24", ExportQuality::Compact => "28" };
+                    cmd.args(["-preset", if fast { "p1" } else { "p4" }, "-rc", "vbr", "-cq", cq, "-b:v", "0", "-g", "240", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]);
+                }
+                HardwareEncoder::Av1Nvenc => {
+                    let cq = match q { ExportQuality::High => "26", ExportQuality::Balanced => "30", ExportQuality::Compact => "34" };
+                    cmd.args(["-preset", if fast { "p1" } else { "p4" }, "-rc", "vbr", "-cq", cq, "-b:v", "0", "-g", "240", "-pix_fmt", "yuv420p"]);
+                }
+                HardwareEncoder::H264Qsv => {
+                    let cq = match q { ExportQuality::High => "19", ExportQuality::Balanced => "22", ExportQuality::Compact => "26" };
+                    cmd.args(["-preset", if fast { "veryfast" } else { "medium" }, "-global_quality", cq, "-g", "240", "-pix_fmt", "nv12"]);
+                }
+                HardwareEncoder::HevcQsv => {
+                    let cq = match q { ExportQuality::High => "21", ExportQuality::Balanced => "24", ExportQuality::Compact => "28" };
+                    cmd.args(["-preset", if fast { "veryfast" } else { "medium" }, "-global_quality", cq, "-g", "240", "-tag:v", "hvc1", "-pix_fmt", "nv12"]);
+                }
+                HardwareEncoder::Av1Qsv => {
+                    let cq = match q { ExportQuality::High => "26", ExportQuality::Balanced => "30", ExportQuality::Compact => "34" };
+                    cmd.args(["-preset", if fast { "veryfast" } else { "medium" }, "-global_quality", cq, "-g", "240", "-pix_fmt", "nv12"]);
+                }
+                HardwareEncoder::H264Amf => {
+                    let qp = match q { ExportQuality::High => "19", ExportQuality::Balanced => "22", ExportQuality::Compact => "26" };
+                    cmd.args(["-quality", if fast { "speed" } else { "balanced" }, "-rc", "cqp", "-qp_i", qp, "-qp_p", qp, "-g", "240", "-pix_fmt", "yuv420p"]);
+                }
+                HardwareEncoder::H264VideoToolbox => {
+                    let qv = match q { ExportQuality::High => "72", ExportQuality::Balanced => "62", ExportQuality::Compact => "50" };
+                    cmd.args(["-q:v", qv, "-g", "240", "-pix_fmt", "yuv420p"]);
+                }
+                HardwareEncoder::HevcVideoToolbox => {
+                    let qv = match q { ExportQuality::High => "72", ExportQuality::Balanced => "62", ExportQuality::Compact => "50" };
+                    cmd.args(["-q:v", qv, "-g", "240", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"]);
+                }
+            }
+            cmd.args(hw.extra).args(BT709_TAGS).arg("-movflags").arg("+faststart");
+        };
+
+        match config.format {
+            ExportFormat::Mp4H264 => {
+                if !vf_parts.is_empty() {
+                    cmd.arg("-vf").arg(vf_parts.join(","));
+                }
+                if let Some(hw) = pick_hw(VideoCodec::H264) {
+                    push_hw_args(&mut cmd, hw, options.quality, options.speed);
+                } else {
+                    let crf = match options.quality {
+                        ExportQuality::High => "18",
+                        ExportQuality::Balanced => "21",
+                        ExportQuality::Compact => "25",
+                    };
+                    let preset = match options.speed {
+                        ExportSpeed::Fast => "fast",
+                        ExportSpeed::Balanced => "medium",
+                        ExportSpeed::Small => "slow",
+                    };
+                    cmd.args(["-c:v", "libx264", "-crf", crf, "-preset", preset, "-pix_fmt", "yuv420p"])
+                        .args(BT709_TAGS)
+                        .args(["-movflags", "+faststart"]);
+                }
 
                 if has_audio {
                     cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
                 }
             }
             ExportFormat::Mp4H265 => {
-                if width % 2 == 1 || height % 2 == 1 {
-                    cmd.arg("-vf").arg("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+                if !vf_parts.is_empty() {
+                    cmd.arg("-vf").arg(vf_parts.join(","));
                 }
-                cmd.arg("-c:v")
-                    .arg("libx265")
-                    .arg("-crf")
-                    .arg("20")
-                    .arg("-preset")
-                    .arg("medium")
-                    .arg("-pix_fmt")
-                    .arg("yuv420p");
+                if let Some(hw) = pick_hw(VideoCodec::H265) {
+                    push_hw_args(&mut cmd, hw, options.quality, options.speed);
+                } else {
+                    let crf = match options.quality {
+                        ExportQuality::High => "20",
+                        ExportQuality::Balanced => "23",
+                        ExportQuality::Compact => "27",
+                    };
+                    let preset = match options.speed {
+                        ExportSpeed::Fast => "fast",
+                        ExportSpeed::Balanced => "medium",
+                        ExportSpeed::Small => "slow",
+                    };
+                    cmd.args([
+                        "-c:v", "libx265", "-crf", crf, "-preset", preset,
+                        "-tag:v", "hvc1", "-pix_fmt", "yuv420p",
+                    ])
+                    .args(BT709_TAGS)
+                    .args(["-movflags", "+faststart"]);
+                }
+
+                if has_audio {
+                    cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
+                }
+            }
+            ExportFormat::Mp4Av1 => {
+                cmd.env("SVT_LOG", "1");
+                if !vf_parts.is_empty() {
+                    cmd.arg("-vf").arg(vf_parts.join(","));
+                }
+                if let Some(hw) = pick_hw(VideoCodec::Av1) {
+                    push_hw_args(&mut cmd, hw, options.quality, options.speed);
+                } else {
+                    let crf = match options.quality {
+                        ExportQuality::High => "28",
+                        ExportQuality::Balanced => "32",
+                        ExportQuality::Compact => "36",
+                    };
+                    let preset = match options.speed {
+                        ExportSpeed::Fast => "10",
+                        ExportSpeed::Balanced => "8",
+                        ExportSpeed::Small => "6",
+                    };
+                    // Long GOP avoids wasting keyframes on mostly-static panogif loops.
+                    cmd.args([
+                        "-c:v", "libsvtav1", "-crf", crf, "-preset", preset, "-g", "240",
+                        "-pix_fmt", "yuv420p",
+                    ])
+                    .args(BT709_TAGS)
+                    .args(["-movflags", "+faststart"]);
+                }
 
                 if has_audio {
                     cmd.arg("-c:a").arg("aac").arg("-b:a").arg("192k");
                 }
             }
             ExportFormat::MovProRes => {
-                if width % 2 == 1 || height % 2 == 1 {
-                    cmd.arg("-vf").arg("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+                // FFmpeg would use the BT.601 colours of old TVs, which players
+                // take for BT.709. Reds then turn orange.
+                vf_parts.push("scale=out_color_matrix=bt709:out_range=tv".into());
+                if !vf_parts.is_empty() {
+                    cmd.arg("-vf").arg(vf_parts.join(","));
                 }
-                cmd.arg("-c:v")
-                    .arg("prores_ks")
-                    .arg("-profile:v")
-                    .arg("3")
-                    .arg("-pix_fmt")
-                    .arg("yuv422p10le");
+                let profile = match options.quality {
+                    ExportQuality::High => "3",
+                    ExportQuality::Balanced => "2",
+                    ExportQuality::Compact => "1",
+                };
+                cmd.args(["-c:v", "prores_ks", "-profile:v", profile, "-pix_fmt", "yuv422p10le"]).args(BT709_TAGS);
 
                 if has_audio {
                     cmd.arg("-c:a").arg("pcm_s16le");
@@ -531,9 +963,9 @@ fn export_frames(
 
         // No `-shortest`: the audio is already limited to the exported range, and
         // a clip whose audio ends early must keep the rest of its picture.
-        cmd.arg(&partial.path);
-        let counter = encoded_frames.expect("video export has an encoder counter");
-        Some(VideoEncoder::spawn(&mut cmd, counter).map_err(|e| {
+        cmd.arg(partial.file.path());
+        let counter = encoded_frames.clone().expect("video export has an encoder counter");
+        Some(VideoEncoder::spawn(&mut cmd, counter, pipe_frame_bytes).map_err(|e| {
             format!("Failed to spawn FFmpeg: {e}. Ensure FFmpeg is installed and accessible.")
         })?)
     } else {
@@ -546,9 +978,40 @@ fn export_frames(
             let _ = fs::copy(audio_path, companion_audio);
         }
     }
-    let mut images = (!is_video).then(|| ImageWriter::new(config.format, width as usize * height as usize * 4));
+    let mut images = (!is_video).then(|| {
+        ImageWriter::new(config.format, config.options.quality, out_w as usize * out_h as usize * 4)
+    });
 
-    let mut ahead = ReadAhead::default();
+    let async_ahead = (config.params.panogif && config.start_frame < config.end_frame).then(|| {
+        AsyncReadAhead::spawn(
+            Arc::clone(sequence),
+            config.start_frame,
+            config.end_frame + 1,
+            Arc::clone(cancel_flag),
+        )
+    });
+    let mut resize_scratch = FrameBuffer::new(0, 0);
+    let mut picker = FramePicker::new(fps, out_fps);
+    let mut animation = match (&partial, &encoded_frames) {
+        (Some(partial), Some(counter)) if is_animation => {
+            let (path, size, counter) = (partial.file.path(), (out_w, out_h), Arc::clone(counter));
+            Some(if config.format == ExportFormat::Gif {
+                let mut palette = PaletteBuilder::new(config.options.quality);
+                let samples = gif::SAMPLES.min(total);
+                for sample in 1..=samples {
+                    let index = config.start_frame + sample * total / samples - 1;
+                    let frame = render_frame_ref(index, sequence.as_ref(), &config.params, &mut scratch, Some(cancel_flag))
+                        .ok_or_else(|| format!("Failed to render frame {index}"))?;
+                    palette.add(&frame);
+                }
+                Animation::Gif(Box::new(GifWriter::new(path, size, out_fps, palette.build(), counter)?))
+            } else {
+                let opaque = config.params.panogif && config.params.panogif_bg_mode != 2;
+                Animation::Webp(WebpWriter::new(path, size, out_fps, (config.options.quality, config.options.speed), opaque, counter)?)
+            })
+        }
+        _ => None,
+    };
     for frame_idx in config.start_frame..=config.end_frame {
         if cancelled() {
             return Err(CANCELLED.into());
@@ -558,34 +1021,71 @@ fn export_frames(
         if needs_render {
             timing.enter(Stage::Rendering);
         }
-        if config.params.panogif {
-            ahead.before(sequence.as_ref(), frame_idx, config.end_frame + 1);
-        } else {
+        if let Some(ahead) = &async_ahead {
+            ahead.advance(frame_idx);
+        } else if !config.params.panogif {
             sequence.prefetch_around(frame_idx, config.params.temporal_window as usize + 2);
         }
-        let out_fb = first.take().or_else(|| render_frame_cancellable(
-            frame_idx, sequence.as_ref(), &config.params, &mut scratch, Some(cancel_flag),
-        )).ok_or_else(|| format!("Failed to render frame {frame_idx}"))?;
+        let out_fb = match first.take() {
+            Some(fb) => RenderedFrame::Owned(fb),
+            None => render_frame_ref(
+                frame_idx, sequence.as_ref(), &config.params, &mut scratch, Some(cancel_flag),
+            ).ok_or_else(|| format!("Failed to render frame {frame_idx}"))?,
+        };
 
         if needs_render {
             timing.advance(Stage::Rendering);
             timing.frame_ready();
         }
-        timing.enter(Stage::Writing);
         timing.viewer().offer(Stage::Writing, FOOTAGE, || {
             let image = Color::of_rgba(out_fb.width as usize, out_fb.height as usize, out_fb.as_rgba8())?;
             Some(Scene::Finished { image, frame: frame_idx })
         });
-        if let Some(encoder) = &mut ffmpeg_child {
+        if let Some(animation) = &mut animation {
             if (out_fb.width, out_fb.height) != (width, height) {
-                return Err(format!("Canvas dimensions changed at frame {frame_idx}. Export each shot separately or use a BA solver."));
+                return Err(canvas_changed(frame_idx));
             }
-            if let Err(e) = encoder.write_frame(out_fb.as_rgba8()) {
+            if picker.takes(frame_idx - config.start_frame) {
+                let frame: &FrameBuffer = if scaled {
+                    resize_rgba8_into(&out_fb, out_w, out_h, &mut resize_scratch);
+                    &resize_scratch
+                } else {
+                    &out_fb
+                };
+                timing.enter(Stage::Writing);
+                animation.push(frame, || if cancelled() { Err(CANCELLED.into()) } else { Ok(()) })?;
+            }
+            timing.enter(Stage::Writing);
+        } else if let Some(encoder) = &mut ffmpeg_child {
+            if (out_fb.width, out_fb.height) != (width, height) {
+                return Err(canvas_changed(frame_idx));
+            }
+            let buf = match encoder.take_buffer(pipe_frame_bytes, cancel_flag, || timing.enter(Stage::Writing)) {
+                Ok(Some(buf)) => buf,
+                Ok(None) => return Err(CANCELLED.into()),
+                Err(e) => return Err(encoder.explain(&e)),
+            };
+            let mut buf = buf;
+            let src_fb: &FrameBuffer = if scaled {
+                resize_rgba8_into(&out_fb, out_w, out_h, &mut resize_scratch);
+                &resize_scratch
+            } else {
+                &out_fb
+            };
+            if pipe_yuv420p {
+                rgba_to_yuv420p(src_fb, pipe_w, pipe_h, &mut buf);
+            } else {
+                buf.copy_from_slice(src_fb.as_rgba8());
+            }
+            timing.enter(Stage::Writing);
+            if let Err(e) = encoder.submit_buffer(buf) {
                 return Err(encoder.explain(&e));
             }
         } else if let Some(images) = &mut images {
+            timing.enter(Stage::Writing);
             let name = format!("{}_{:05}.{}", config.filename, frame_idx, config.format.extension());
-            images.write(out_fb, config.output_dir.join(name), frame_idx)?;
+            let frame = if scaled { resize_rgba8(&out_fb, out_w, out_h) } else { out_fb.into_owned() };
+            images.write(frame, config.output_dir.join(name), frame_idx)?;
         }
 
         timing.advance(Stage::Writing);
@@ -593,18 +1093,97 @@ fn export_frames(
         report.send(false, None);
     }
 
+    drop(async_ahead);
     if let Some(images) = images {
         images.finish()?;
     }
+    let pixels = (f64::from(out_w) * f64::from(out_h) / 921_600.0).max(0.1);
+    if let Some((animation, counter)) = animation.zip(encoded_frames) {
+        let expected = picker.count(total);
+        let finalizing = Finalizing::start(timing, &counter, expected, 0.002 * pixels);
+        animation.finish(|| {
+            finalizing.update();
+            if cancelled() { Err(CANCELLED.into()) } else { Ok(()) }
+        })?;
+        let encoded = counter.load(Ordering::Relaxed);
+        if encoded != expected {
+            return Err(format!("Only {encoded} of {expected} frames were encoded"));
+        }
+        finalizing.complete();
+    }
     if let Some(encoder) = ffmpeg_child {
-        let pixels = (f64::from(width) * f64::from(height) / 921_600.0).max(0.1);
         let seconds_per_frame = match config.format {
-            ExportFormat::Gif | ExportFormat::Mp4H265 => 0.015,
+            ExportFormat::Mp4H265 | ExportFormat::Mp4Av1 => 0.012,
             _ => 0.0045,
         };
-        encoder.finish(timing, cancel_flag, total, seconds_per_frame * pixels)?;
+        let expected_encoded = if cap_fps {
+            ((total as f64) * f64::from(out_fps) / f64::from(fps)).floor().max(1.0) as usize
+        } else {
+            total
+        };
+        encoder.finish(timing, cancel_flag, expected_encoded, cap_fps, seconds_per_frame * pixels)?;
     }
     partial.map_or(Ok(()), PartialFile::commit)
+}
+
+fn canvas_changed(frame: usize) -> String {
+    format!("Canvas dimensions changed at frame {frame}. Export each shot separately or use a BA solver.")
+}
+
+/// Formats that are encoded in parallel here instead of by a single FFmpeg.
+enum Animation {
+    Gif(Box<GifWriter>),
+    Webp(WebpWriter),
+}
+
+impl Animation {
+    fn push(&mut self, frame: &FrameBuffer, waiting: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+        match self {
+            Self::Gif(gif) => gif.push(frame),
+            Self::Webp(webp) => webp.push(frame, waiting),
+        }
+    }
+
+    fn finish(self, waiting: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+        match self {
+            Self::Gif(gif) => gif.finish(waiting),
+            Self::Webp(webp) => webp.finish(waiting),
+        }
+    }
+}
+
+/// The progress of the frames that are still being encoded after the last one
+/// was drawn.
+struct Finalizing<'a> {
+    timing: &'a Progress,
+    encoded: &'a AtomicUsize,
+    already: usize,
+    expected: usize,
+}
+
+impl<'a> Finalizing<'a> {
+    fn start(timing: &'a Progress, encoded: &'a AtomicUsize, expected: usize, seconds_per_frame: f64) -> Self {
+        let already = encoded.load(Ordering::Relaxed).min(expected);
+        let this = Self { timing, encoded, already, expected };
+        // Include one unit for closing the container after its last frame.
+        let units = this.units();
+        timing.replan(PhasePlan::new(Stage::Finalizing, units, seconds_per_frame.max(0.09 / units as f64)));
+        timing.enter(Stage::Finalizing);
+        this
+    }
+
+    fn units(&self) -> usize {
+        self.expected - self.already + 1
+    }
+
+    fn update(&self) {
+        let encoded = self.encoded.load(Ordering::Relaxed).min(self.expected);
+        self.timing.set(Stage::Finalizing, encoded.saturating_sub(self.already), self.units());
+    }
+
+    fn complete(&self) {
+        self.timing.set(Stage::Finalizing, self.units(), self.units());
+    }
 }
 
 type ImageJob = (FrameBuffer, PathBuf, usize);
@@ -618,7 +1197,7 @@ struct ImageWriter {
 }
 
 impl ImageWriter {
-    fn new(format: ExportFormat, frame_bytes: usize) -> Self {
+    fn new(format: ExportFormat, quality: ExportQuality, frame_bytes: usize) -> Self {
         const MEMORY: usize = 512 << 20;
         let cores = thread::available_parallelism().map_or(1, usize::from);
         let threads = (MEMORY / frame_bytes.max(1)).clamp(1, (cores / 2).clamp(1, 6));
@@ -629,7 +1208,7 @@ impl ImageWriter {
             thread::spawn(move || {
                 crate::priority::lower_current_thread_priority();
                 for (picture, path, index) in queue {
-                    if let Err(e) = save_frame_to_disk(&picture, &path, format) {
+                    if let Err(e) = save_frame_with_quality(&picture, &path, format, quality) {
                         failure.lock().unwrap().get_or_insert(format!("Failed to save frame {index}: {e}"));
                     }
                 }
@@ -667,43 +1246,235 @@ impl Drop for ImageWriter {
     }
 }
 
+/// Decodes upcoming source frames on a low-priority background thread so PNG
+/// decoding overlaps with rendering and encoding.
+struct AsyncReadAhead {
+    cursor: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    wake: Option<Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl AsyncReadAhead {
+    const AHEAD: usize = 8;
+    const BATCH: usize = 4;
+
+    fn spawn(
+        sequence: Arc<MediaSequence>,
+        start_frame: usize,
+        end_exclusive: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let cursor = Arc::new(AtomicUsize::new(start_frame));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+        let thread_cursor = Arc::clone(&cursor);
+        let thread_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            crate::priority::lower_current_thread_priority();
+            let mut prefetched_through = start_frame.saturating_add(1);
+            loop {
+                if thread_stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let current = thread_cursor.load(Ordering::Relaxed);
+                let target = current.saturating_add(1 + Self::AHEAD).min(end_exclusive);
+                if prefetched_through < target {
+                    let next = prefetched_through.max(current.saturating_add(1));
+                    let batch_end = next.saturating_add(Self::BATCH).min(target);
+                    if next < batch_end {
+                        sequence.prefetch(next..batch_end);
+                        prefetched_through = batch_end;
+                        continue;
+                    }
+                    prefetched_through = target;
+                }
+                if prefetched_through >= end_exclusive {
+                    break;
+                }
+                let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+            }
+        });
+        Self {
+            cursor,
+            stop,
+            wake: Some(wake_tx),
+            worker: Some(worker),
+        }
+    }
+
+    fn advance(&self, frame_idx: usize) {
+        self.cursor.store(frame_idx, Ordering::Relaxed);
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
+impl Drop for AsyncReadAhead {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wake = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct VideoEncoder {
     child: Child,
     encoded_frames: Arc<AtomicUsize>,
+    jobs: Option<Sender<Vec<u8>>>,
+    recycle_rx: Receiver<Vec<u8>>,
+    allocated: usize,
+    pool_limit: usize,
+    writer_done: Arc<AtomicBool>,
+    writer_error: Arc<Mutex<Option<io::Error>>>,
+    writer: Option<thread::JoinHandle<()>>,
     progress_reader: Option<thread::JoinHandle<()>>,
     error_reader: Option<thread::JoinHandle<io::Result<Vec<u8>>>>,
 }
 
 impl VideoEncoder {
-    fn spawn(command: &mut Command, encoded_frames: Arc<AtomicUsize>) -> io::Result<Self> {
+    fn spawn(
+        command: &mut Command,
+        encoded_frames: Arc<AtomicUsize>,
+        frame_bytes: usize,
+    ) -> io::Result<Self> {
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut stdin = child.stdin.take().expect("FFmpeg input uses stdin");
         let stdout = child.stdout.take().expect("FFmpeg progress uses stdout");
         let mut stderr = child.stderr.take().expect("FFmpeg diagnostics use stderr");
+        // Deep enough to go on drawing while the GPU encoder starts.
+        let pool_limit = ((256 << 20) / frame_bytes.max(1)).clamp(2, 32);
+        let (jobs_tx, jobs_rx) = crossbeam_channel::bounded::<Vec<u8>>(pool_limit);
+        let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<Vec<u8>>(pool_limit);
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_error = Arc::new(Mutex::new(None));
+        let thread_done = Arc::clone(&writer_done);
+        let thread_error = Arc::clone(&writer_error);
+        let writer = thread::spawn(move || {
+            crate::priority::lower_current_thread_priority();
+            for buf in jobs_rx {
+                if let Err(e) = stdin.write_all(&buf) {
+                    *thread_error.lock().unwrap() = Some(e);
+                    break;
+                }
+                let _ = recycle_tx.send(buf);
+            }
+            drop(stdin);
+            thread_done.store(true, Ordering::Release);
+        });
         let counter = Arc::clone(&encoded_frames);
-        let progress_reader = thread::spawn(move || read_encoder_progress(BufReader::new(stdout), &counter));
+        let progress_reader = thread::spawn(move || {
+            crate::priority::lower_current_thread_priority();
+            read_encoder_progress(BufReader::new(stdout), &counter);
+        });
         let error_reader = thread::spawn(move || {
+            crate::priority::lower_current_thread_priority();
             let mut diagnostics = Vec::new();
             stderr.read_to_end(&mut diagnostics)?;
             Ok(diagnostics)
         });
-        Ok(Self { child, encoded_frames, progress_reader: Some(progress_reader), error_reader: Some(error_reader) })
+        Ok(Self {
+            child,
+            encoded_frames,
+            jobs: Some(jobs_tx),
+            recycle_rx,
+            allocated: 0,
+            pool_limit,
+            writer_done,
+            writer_error,
+            writer: Some(writer),
+            progress_reader: Some(progress_reader),
+            error_reader: Some(error_reader),
+        })
     }
 
+    fn take_writer_error(&self) -> Option<io::Error> {
+        self.writer_error.lock().unwrap().take()
+    }
+
+    /// Borrow a recycled frame buffer from the bounded pool, waiting if all
+    /// in-flight buffers are currently busy inside the writer thread.
+    fn take_buffer(
+        &mut self,
+        len: usize,
+        cancel: &AtomicBool,
+        on_wait: impl FnOnce(),
+    ) -> io::Result<Option<Vec<u8>>> {
+        if let Some(err) = self.take_writer_error() {
+            return Err(err);
+        }
+        if let Ok(mut buf) = self.recycle_rx.try_recv() {
+            buf.resize(len, 0);
+            return Ok(Some(buf));
+        }
+        if self.allocated < self.pool_limit {
+            self.allocated += 1;
+            return Ok(Some(vec![0u8; len]));
+        }
+        on_wait();
+        loop {
+            if let Some(err) = self.take_writer_error() {
+                return Err(err);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            match self.recycle_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(mut buf) => {
+                    buf.resize(len, 0);
+                    return Ok(Some(buf));
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    return Err(self.take_writer_error().unwrap_or_else(|| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "FFmpeg writer stopped")
+                    }));
+                }
+            }
+        }
+    }
+
+    fn submit_buffer(&mut self, buf: Vec<u8>) -> io::Result<()> {
+        if let Some(err) = self.take_writer_error() {
+            return Err(err);
+        }
+        let jobs = self
+            .jobs
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "encoder closed"))?;
+        jobs.send(buf).map_err(|_| {
+            self.take_writer_error().unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "FFmpeg writer stopped")
+            })
+        })
+    }
+
+    #[cfg(test)]
     fn write_frame(&mut self, rgba: &[u8]) -> io::Result<()> {
-        self.child.stdin.as_mut().expect("encoder stdin remains open until finalizing").write_all(rgba)
+        let cancel = AtomicBool::new(false);
+        let mut buf = self
+            .take_buffer(rgba.len(), &cancel, || {})?
+            .expect("never cancelled");
+        buf.copy_from_slice(rgba);
+        self.submit_buffer(buf)
     }
 
     /// Why FFmpeg stopped taking frames, in its own words if it left any.
     fn explain(&mut self, error: &io::Error) -> String {
-        drop(self.child.stdin.take());
-        // It is on its way out. Do not wait for one that is stuck.
+        self.jobs = None;
+        let _ = self.child.kill();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
         for _ in 0..50 {
             if !matches!(self.child.try_wait(), Ok(None)) {
                 break;
             }
             thread::sleep(Duration::from_millis(40));
         }
-        let _ = self.child.kill();
         match self.diagnostics() {
             said if said.is_empty() => format!("FFmpeg stopped taking frames ({error})"),
             said => format!("FFmpeg encoding failed: {said}"),
@@ -716,31 +1487,47 @@ impl VideoEncoder {
         String::from_utf8_lossy(&bytes).trim().to_string()
     }
 
-    fn finish(mut self, timing: &Progress, cancel: &AtomicBool, total: usize, seconds_per_frame: f64) -> Result<(), String> {
-        let already_encoded = self.encoded_frames.load(Ordering::Relaxed).min(total);
-        let queued = total - already_encoded;
-        // Include one unit for closing the container after its last frame.
-        let units = queued + 1;
-        let seed = seconds_per_frame.max(0.09 / units as f64);
-        timing.replan(PhasePlan::new(Stage::Finalizing, units, seed));
-        timing.enter(Stage::Finalizing);
-        drop(self.child.stdin.take());
+    fn finish(
+        mut self,
+        timing: &Progress,
+        cancel: &AtomicBool,
+        expected: usize,
+        cap_fps: bool,
+        seconds_per_frame: f64,
+    ) -> Result<(), String> {
+        let encoded_frames = Arc::clone(&self.encoded_frames);
+        let finalizing = Finalizing::start(timing, &encoded_frames, expected, seconds_per_frame);
+        self.jobs = None;
+        while !self.writer_done.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = self.child.kill();
+                return Err("Export cancelled by user".into());
+            }
+            finalizing.update();
+            thread::sleep(Duration::from_millis(40));
+        }
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        if let Some(err) = self.take_writer_error() {
+            return Err(self.explain(&err));
+        }
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Export cancelled by user".into());
             }
-            let encoded = self.encoded_frames.load(Ordering::Relaxed).min(total);
-            timing.set(Stage::Finalizing, encoded.saturating_sub(already_encoded), queued + 1);
+            finalizing.update();
             match self.child.try_wait() {
                 Ok(Some(status)) if status.success() => {
                     if let Some(reader) = self.progress_reader.take() {
                         let _ = reader.join();
                     }
                     let encoded = self.encoded_frames.load(Ordering::Relaxed);
-                    if encoded < total {
-                        return Err(format!("FFmpeg encoded only {encoded} of {total} frames"));
+                    // FFmpeg's `fps=` filter can drop one boundary frame from rounding.
+                    if encoded + usize::from(cap_fps) < expected {
+                        return Err(format!("FFmpeg encoded only {encoded} of {expected} frames"));
                     }
-                    timing.set(Stage::Finalizing, queued + 1, queued + 1);
+                    finalizing.complete();
                     return Ok(());
                 }
                 Ok(Some(status)) => {
@@ -755,7 +1542,11 @@ impl VideoEncoder {
 
 impl Drop for VideoEncoder {
     fn drop(&mut self) {
+        self.jobs = None;
         let _ = self.child.kill();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
         let _ = self.child.wait();
         if let Some(reader) = self.progress_reader.take() {
             let _ = reader.join();
@@ -775,13 +1566,197 @@ fn read_encoder_progress(input: impl BufRead, encoded_frames: &AtomicUsize) {
 }
 
 pub fn save_frame_to_disk(fb: &FrameBuffer, path: &Path, format: ExportFormat) -> Result<(), String> {
-    let format = match format {
+    save_frame_with_quality(fb, path, format, ExportQuality::Balanced)
+}
+
+pub fn save_frame_with_quality(
+    fb: &FrameBuffer,
+    path: &Path,
+    format: ExportFormat,
+    quality: ExportQuality,
+) -> Result<(), String> {
+    let img_format = match format {
         ExportFormat::PngSequence => image::ImageFormat::Png,
         ExportFormat::JpegSequence => image::ImageFormat::Jpeg,
         ExportFormat::TiffSequence => image::ImageFormat::Tiff,
         _ => return Err(format!("{} is not an image format", format.label())),
     };
-    save_as(fb, path, format)
+    if img_format == image::ImageFormat::Jpeg {
+        let q = match quality {
+            ExportQuality::High => 94,
+            ExportQuality::Balanced => 85,
+            ExportQuality::Compact => 72,
+        };
+        return save_jpeg_with_quality(fb, path, q);
+    }
+    save_as(fb, path, img_format)
+}
+
+fn save_jpeg_with_quality(fb: &FrameBuffer, path: &Path, quality: u8) -> Result<(), String> {
+    let rgb: Vec<u8> = fb.data.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+    let file = fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut writer = io::BufWriter::new(file);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
+    encoder.encode(&rgb, fb.width, fb.height, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())
+}
+
+/// Convert an RGBA8 buffer to limited-range BT.709 `yuv420p` in parallel,
+/// black-padding the extra column/row when the source has odd dimensions.
+fn rgba_to_yuv420p(src: &FrameBuffer, enc_w: u32, enc_h: u32, dst: &mut Vec<u8>) {
+    use rayon::prelude::*;
+    debug_assert!(enc_w >= 2 && enc_h >= 2 && enc_w.is_multiple_of(2) && enc_h.is_multiple_of(2));
+    debug_assert!(enc_w >= src.width && enc_h >= src.height);
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let (ew, eh) = (enc_w as usize, enc_h as usize);
+    let cw = ew / 2;
+    let ch = eh / 2;
+    let y_len = ew * eh;
+    let uv_len = cw * ch;
+    dst.resize(y_len + uv_len * 2, 0);
+    let (y_plane, uv_planes) = dst.split_at_mut(y_len);
+    let (u_plane, v_plane) = uv_planes.split_at_mut(uv_len);
+    // Nothing here needs more than 16 bits, so that compilers can use as many
+    // SIMD lanes as possible.
+    fn luma(out: &mut [u8], row: &[[u8; 4]]) {
+        for (out, &[r, g, b, _]) in out.iter_mut().zip(row) {
+            *out = ((47 * u16::from(r) + 157 * u16::from(g) + 16 * u16::from(b) + 128) >> 8) as u8 + 16;
+        }
+    }
+    fn chroma(u: &mut [u8], v: &mut [u8], top: &[[u8; 4]], bottom: &[[u8; 4]]) {
+        let pairs = top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0);
+        for ((u, v), ([a, b], [c, d])) in u.iter_mut().zip(v).zip(pairs) {
+            let mean = |i: usize| ((u16::from(a[i]) + u16::from(b[i]) + u16::from(c[i]) + u16::from(d[i]) + 2) >> 2) as i16;
+            let (r, g, b) = (mean(0), mean(1), mean(2));
+            *u = (((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128) as u8;
+            *v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) as u8;
+        }
+    }
+
+    let rows = src.data.as_chunks::<4>().0;
+    let black = vec![[0u8; 4]; ew];
+    y_plane
+        .par_chunks_exact_mut(ew * 2)
+        .zip(u_plane.par_chunks_exact_mut(cw))
+        .zip(v_plane.par_chunks_exact_mut(cw))
+        .enumerate()
+        .for_each_init(|| (Vec::new(), Vec::new()), |(top, bottom), (pair, ((y_pair, u_row), v_row))| {
+            // A row of the picture, padded with black if it is too short.
+            fn padded<'a>(rows: &'a [[u8; 4]], y: usize, (sw, sh, ew): (usize, usize, usize), black: &'a [[u8; 4]], spare: &'a mut Vec<[u8; 4]>) -> &'a [[u8; 4]] {
+                if y >= sh {
+                    return black;
+                }
+                let row = &rows[y * sw..][..sw];
+                if sw == ew {
+                    return row;
+                }
+                spare.clear();
+                spare.extend_from_slice(row);
+                spare.resize(ew, [0; 4]);
+                spare
+            }
+            let top = padded(rows, pair * 2, (sw, sh, ew), &black, top);
+            let bottom = padded(rows, pair * 2 + 1, (sw, sh, ew), &black, bottom);
+            let (y_top, y_bottom) = y_pair.split_at_mut(ew);
+            luma(y_top, top);
+            luma(y_bottom, bottom);
+            chroma(u_row, v_row, top, bottom);
+        });
+}
+
+fn resize_rgba8_into(src: &FrameBuffer, dst_w: u32, dst_h: u32, dst: &mut FrameBuffer) {
+    use rayon::prelude::*;
+    let (src_w, src_h) = (src.width as usize, src.height as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    if src_w == 0 || src_h == 0 || dw == 0 || dh == 0 {
+        dst.width = src.width;
+        dst.height = src.height;
+        dst.data.resize(src.data.len(), 0);
+        dst.data.copy_from_slice(&src.data);
+        return;
+    }
+    dst.width = dst_w;
+    dst.height = dst_h;
+    dst.data.resize(dw * dh * 4, 0);
+    if src_w == dw && src_h == dh {
+        dst.data.copy_from_slice(&src.data);
+        return;
+    }
+
+    let src_data = &src.data;
+    if dw < src_w || dh < src_h {
+        let scale_x = src_w as f64 / dw as f64;
+        let scale_y = src_h as f64 / dh as f64;
+        dst.data.par_chunks_mut(dw * 4).enumerate().for_each(|(dy, row)| {
+            let sy0 = (dy as f64 * scale_y).max(0.0);
+            let sy1 = ((dy + 1) as f64 * scale_y).min(src_h as f64);
+            let iy0 = sy0.floor() as usize;
+            let iy1 = (sy1.ceil() as usize).min(src_h);
+            for dx in 0..dw {
+                let sx0 = (dx as f64 * scale_x).max(0.0);
+                let sx1 = ((dx + 1) as f64 * scale_x).min(src_w as f64);
+                let ix0 = sx0.floor() as usize;
+                let ix1 = (sx1.ceil() as usize).min(src_w);
+                let mut acc = [0.0f32; 4];
+                let mut w_sum = 0.0f32;
+                for sy in iy0..iy1 {
+                    let wy = ((sy as f64 + 1.0).min(sy1) - (sy as f64).max(sy0)).max(0.0) as f32;
+                    let row_off = sy * src_w * 4;
+                    for sx in ix0..ix1 {
+                        let wx = ((sx as f64 + 1.0).min(sx1) - (sx as f64).max(sx0)).max(0.0) as f32;
+                        let w = wx * wy;
+                        let o = row_off + sx * 4;
+                        acc[0] += f32::from(src_data[o]) * w;
+                        acc[1] += f32::from(src_data[o + 1]) * w;
+                        acc[2] += f32::from(src_data[o + 2]) * w;
+                        acc[3] += f32::from(src_data[o + 3]) * w;
+                        w_sum += w;
+                    }
+                }
+                let inv = if w_sum > 0.0 { 1.0 / w_sum } else { 0.0 };
+                let out_o = dx * 4;
+                row[out_o] = (acc[0] * inv + 0.5).clamp(0.0, 255.0) as u8;
+                row[out_o + 1] = (acc[1] * inv + 0.5).clamp(0.0, 255.0) as u8;
+                row[out_o + 2] = (acc[2] * inv + 0.5).clamp(0.0, 255.0) as u8;
+                row[out_o + 3] = (acc[3] * inv + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        });
+    } else {
+        dst.data.par_chunks_mut(dw * 4).enumerate().for_each(|(dy, row)| {
+            let sy = ((dy as f64 + 0.5) * src_h as f64 / dh as f64 - 0.5).clamp(0.0, (src_h - 1) as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = (sy - y0 as f64) as f32;
+            let iwy = 1.0 - wy;
+            for dx in 0..dw {
+                let sx = ((dx as f64 + 0.5) * src_w as f64 / dw as f64 - 0.5).clamp(0.0, (src_w - 1) as f64);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let wx = (sx - x0 as f64) as f32;
+                let iwx = 1.0 - wx;
+                let (o00, o10, o01, o11) = (
+                    (y0 * src_w + x0) * 4,
+                    (y0 * src_w + x1) * 4,
+                    (y1 * src_w + x0) * 4,
+                    (y1 * src_w + x1) * 4,
+                );
+                let (w00, w10, w01, w11) = (iwx * iwy, wx * iwy, iwx * wy, wx * wy);
+                let out_o = dx * 4;
+                for c in 0..4 {
+                    let v = f32::from(src_data[o00 + c]) * w00
+                        + f32::from(src_data[o10 + c]) * w10
+                        + f32::from(src_data[o01 + c]) * w01
+                        + f32::from(src_data[o11 + c]) * w11;
+                    row[out_o + c] = (v + 0.5).clamp(0.0, 255.0) as u8;
+                }
+            }
+        });
+    }
+}
+
+fn resize_rgba8(fb: &FrameBuffer, dst_w: u32, dst_h: u32) -> FrameBuffer {
+    let mut out = FrameBuffer::new(0, 0);
+    resize_rgba8_into(fb, dst_w, dst_h, &mut out);
+    out
 }
 
 /// Save a single frame buffer to an image file, in the format its name asks for.
@@ -846,6 +1821,7 @@ mod tests {
             start_frame: *frames.start(),
             end_frame: *frames.end(),
             params: GuiParams { panogif: false, rotation_degrees: 5.0, ..GuiParams::default() },
+            options: ExportOptions::default(),
         }
     }
 
@@ -933,16 +1909,160 @@ mod tests {
     #[ignore = "requires FFmpeg on PATH"]
     fn a_cropped_video_has_the_size_that_was_chosen() {
         let (folder, source) = (folder("cropped-video"), demo(12));
-        for format in [ExportFormat::Gif, ExportFormat::Mp4H264, ExportFormat::Mp4H265, ExportFormat::MovProRes] {
+        for format in [
+            ExportFormat::Gif,
+            ExportFormat::Mp4H264,
+            ExportFormat::Mp4H265,
+            ExportFormat::MovProRes,
+        ] {
+            if !format.is_available() {
+                continue;
+            }
             // An odd size grows by a pixel, instead of getting a black line.
             let area = crate::ofx::OfxRectI { x1: 9, y1: 7, x2: 72, y2: 45 };
             let (config, _) = cropped(&folder, format, &source, area);
-            assert_eq!(last_event(&start_export(Arc::clone(&source), config).unwrap()).error, None);
+            assert_eq!(last_event(&start_export(Arc::clone(&source), config).unwrap()).error, None, "{format:?}");
             let probe = Command::new("ffprobe")
                 .args(["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0"])
                 .arg(folder.join(format!("shot.{}", format.extension()))).output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "64,38,12", "{format:?}");
+            let got = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+            assert_eq!(got, "64,38,12", "{format:?}");
         }
+        // SVT-AV1 requires at least 64x64.
+        if ExportFormat::Mp4Av1.is_available() {
+            let tiny = crate::ofx::OfxRectI { x1: 9, y1: 7, x2: 72, y2: 45 };
+            let (tiny_cfg, _) = cropped(&folder, ExportFormat::Mp4Av1, &source, tiny);
+            assert!(last_event(&start_export(Arc::clone(&source), tiny_cfg).unwrap()).error.unwrap().contains("64 × 64"));
+
+            let av1_area = crate::ofx::OfxRectI { x1: 9, y1: 0, x2: 72, y2: 64 };
+            let (av1_cfg, _) = cropped(&folder, ExportFormat::Mp4Av1, &source, av1_area);
+            assert_eq!(last_event(&start_export(Arc::clone(&source), av1_cfg).unwrap()).error, None, "Mp4Av1");
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0"])
+                .arg(folder.join("shot.mp4")).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "64,64,12", "Mp4Av1");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// FFprobe cannot read animated WebP.
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn a_webp_made_of_pieces_shows_every_frame_in_time() {
+        use image::AnimationDecoder;
+        let (folder, source) = (folder("webp"), demo(33));
+        let area = crate::ofx::OfxRectI { x1: 9, y1: 7, x2: 72, y2: 45 };
+        for transparent in [false, true] {
+            // The last piece has a single frame, which libwebp does not animate.
+            let (mut config, _) = cropped(&folder, ExportFormat::Webp, &source, area);
+            config.params.panogif_bg_mode = if transparent { 2 } else { 0 };
+            config.params.pano.full_canvas = false;
+            let params = config.params;
+            assert_eq!(last_event(&start_export(Arc::clone(&source), config).unwrap()).error, None);
+            let file = io::BufReader::new(fs::File::open(folder.join("shot.webp")).unwrap());
+            let decoder = image::codecs::webp::WebPDecoder::new(file).unwrap();
+            let shown = decoder.into_frames().collect_frames().unwrap();
+            let mut scratch = PipelineScratch::default();
+            let (mut time, mut next) = (0.0, 0);
+            for picture in &shown {
+                let (numerator, denominator) = picture.delay().numer_denom_ms();
+                time += f64::from(numerator) / f64::from(denominator);
+                // Frames that look the same may have been combined.
+                while next < 33 && (next as f64 + 0.5) * 1000.0 / f64::from(source.fps()) < time {
+                    let drawn = render_frame_cancellable(next, source.as_ref(), &params, &mut scratch, None).unwrap();
+                    assert_eq!(picture.buffer().dimensions(), (drawn.width, drawn.height));
+                    let error: u64 = drawn.data.as_chunks::<4>().0.iter().zip(picture.buffer().as_raw().as_chunks::<4>().0)
+                        .map(|(a, b)| (0..3).map(|c| {
+                            let over_black = |p: &[u8; 4]| i64::from(p[c]) * i64::from(p[3]) / 255;
+                            (over_black(a) - over_black(b)).unsigned_abs()
+                        }).sum::<u64>()).sum();
+                    let error = error as f64 / (drawn.data.len() * 3 / 4) as f64;
+                    assert!(error < 12.0, "transparent {transparent}, frame {next}: off by {error}");
+                    next += 1;
+                }
+            }
+            assert_eq!(next, 33);
+            assert!((time - 33_000.0 / f64::from(source.fps())).abs() < 1.0, "{time} ms");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn a_cancelled_animation_leaves_nothing_behind() {
+        let folder = folder("cancelled");
+        let source = Arc::new(MediaSequence::Demo(super::super::sequence::ImageSequence::synthetic_demo(320, 180, 90)));
+        for format in [ExportFormat::Gif, ExportFormat::Webp] {
+            let mut config = config(&folder, format, 0..=usize::MAX);
+            config.params = GuiParams::default();
+            config.params.pano.solver = crate::solver::TrackSolver::KltRotationBa;
+            let handle = start_export(Arc::clone(&source), config).unwrap();
+            let begun = handle.progress_rx.iter().find(|event| event.current >= 20 || event.is_complete).unwrap();
+            assert!(!begun.is_complete, "{format:?}: {:?}", begun.error);
+            handle.cancel();
+            let started = Instant::now();
+            assert_eq!(last_event(&handle).error.as_deref(), Some("Export cancelled by user"), "{format:?}");
+            handle.wait();
+            assert!(started.elapsed() < Duration::from_secs(5), "{format:?} took {:?}", started.elapsed());
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0, "{format:?}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Players expect BT.709, and FFmpeg uses BT.601 unless it is told.
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn prores_keeps_its_colors() {
+        let folder = folder("prores");
+        let red = folder.join("red.png");
+        let picture = FrameBuffer::from_rgba8_vec(64, 64, [230, 20, 10, 255].repeat(64 * 64));
+        save_image_to_disk(&picture, &red).unwrap();
+        let source = Arc::new(MediaSequence::ImageSeq(super::super::sequence::ImageSequence::from_files(vec![red]).unwrap()));
+        let mut config = config(&folder, ExportFormat::MovProRes, 0..=0);
+        config.params.rotation_degrees = 0.0;
+        assert_eq!(last_event(&start_export(source, config).unwrap()).error, None);
+        let read = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(folder.join("shot.mov"))
+            .args(["-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgb24", "-f", "rawvideo", "-"]).output().unwrap();
+        let middle = (32 * 64 + 32) * 3;
+        for (got, expected) in read.stdout[middle..middle + 3].iter().zip([230u8, 20, 10]) {
+            assert!(got.abs_diff(expected) <= 4, "{:?}", &read.stdout[middle..middle + 3]);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn output_options_scale_and_cap_frame_rate() {
+        let (folder, source) = (folder("options-video"), Arc::new(MediaSequence::Demo(
+            super::super::sequence::ImageSequence::synthetic_demo(320, 180, 24),
+        )));
+        let mut cfg = config(&folder, ExportFormat::Mp4H264, 0..=23);
+        cfg.options = ExportOptions {
+            quality: ExportQuality::Compact,
+            speed: ExportSpeed::Fast,
+            max_edge: MaxResolution::Px720,
+            fps_cap: FrameRateCap::Fps12,
+        };
+        assert_eq!(last_event(&start_export(Arc::clone(&source), cfg).unwrap()).error, None);
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0"])
+            .arg(folder.join("shot.mp4")).output().unwrap();
+        let text = String::from_utf8_lossy(&probe.stdout);
+        let parts: Vec<usize> = text.trim().split(',').filter_map(|p| p.parse().ok()).collect();
+        assert_eq!(parts[0], 320);
+        assert_eq!(parts[1], 180);
+        assert!((11..=13).contains(&parts[2]), "got {text}");
+
+        // Image sequence downscaling with an explicit max edge (synthetic 1280x720 -> 720x405).
+        let big = Arc::new(MediaSequence::Demo(
+            super::super::sequence::ImageSequence::synthetic_demo(1280, 720, 2),
+        ));
+        let mut img_cfg = config(&folder, ExportFormat::JpegSequence, 0..=1);
+        img_cfg.options.max_edge = MaxResolution::Px720;
+        img_cfg.options.quality = ExportQuality::Compact;
+        assert_eq!(last_event(&start_export(big, img_cfg).unwrap()).error, None);
+        let written = image::open(folder.join("shot_00000.jpg")).unwrap();
+        assert_eq!((written.width(), written.height()), (720, 405));
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1046,10 +2166,98 @@ mod tests {
         let mut command = Command::new("ffmpeg");
         command.args(["-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "64x64", "-i", "-", "-c:v", "no_such_codec"])
             .arg(folder.join("out.mp4"));
-        let mut encoder = VideoEncoder::spawn(&mut command, Arc::default()).unwrap();
+        let mut encoder = VideoEncoder::spawn(&mut command, Arc::default(), 64 * 64 * 4).unwrap();
         let error = (0..10_000).find_map(|_| encoder.write_frame(&[0; 64 * 64 * 4]).err()).expect("FFmpeg gives up");
         let reason = encoder.explain(&error);
         assert!(reason.contains("no_such_codec"), "{reason}");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn rgba_to_yuv420p_matches_bt709_and_pads_odd_dims() {
+        let solid = |r: u8, g: u8, b: u8| {
+            let fb = FrameBuffer::from_rgba8_vec(4, 4, [r, g, b, 255].repeat(16));
+            let mut out = Vec::new();
+            rgba_to_yuv420p(&fb, 4, 4, &mut out);
+            assert_eq!(out.len(), 4 * 4 + 2 * 2 + 2 * 2);
+            (out[0], out[16], out[20])
+        };
+        assert_eq!(solid(0, 0, 0), (16, 128, 128));
+        assert_eq!(solid(255, 255, 255), (235, 128, 128));
+        for g in [0u8, 17, 64, 128, 192, 255] {
+            let (_, u, v) = solid(g, g, g);
+            assert_eq!((u, v), (128, 128), "grey {g} chroma drift");
+        }
+        let (_, red_u, red_v) = solid(255, 0, 0);
+        assert!(red_v > 220 && red_u < 115, "red ({red_u}, {red_v})");
+        let (_, blue_u, blue_v) = solid(0, 0, 255);
+        assert!(blue_u > 220 && blue_v < 120, "blue ({blue_u}, {blue_v})");
+
+        // Odd source 3x3 padded to 4x4 with black border.
+        let odd = FrameBuffer::from_rgba8_vec(3, 3, [255, 255, 255, 255].repeat(9));
+        let mut out = Vec::new();
+        rgba_to_yuv420p(&odd, 4, 4, &mut out);
+        assert_eq!(out.len(), 24);
+        assert_eq!(out[0], 235);
+        assert_eq!(out[3], 16); // padded right column
+        assert_eq!(out[12], 16); // padded bottom row
+        assert_eq!(out[15], 16); // padded corner
+    }
+
+    #[test]
+    fn resize_rgba8_into_downscales_with_area_averaging_and_reuses_buffer() {
+        // 4x2 checkerboard: top-left 2x2 is black/white average = 128, right 2x2 is red (255,0,0)
+        let mut data = Vec::with_capacity(4 * 2 * 4);
+        for y in 0..2 {
+            for x in 0..4 {
+                if x < 2 {
+                    let v = if (x + y) % 2 == 0 { 0 } else { 255 };
+                    data.extend_from_slice(&[v, v, v, 255]);
+                } else {
+                    data.extend_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+        let src = FrameBuffer::from_rgba8_vec(4, 2, data);
+        let mut dst = FrameBuffer::new(0, 0);
+        resize_rgba8_into(&src, 2, 1, &mut dst);
+        assert_eq!((dst.width, dst.height), (2, 1));
+        assert_eq!(&dst.data[0..4], &[128, 128, 128, 255]);
+        assert_eq!(&dst.data[4..8], &[255, 0, 0, 255]);
+        let ptr = dst.data.as_ptr();
+        resize_rgba8_into(&src, 2, 1, &mut dst);
+        assert_eq!(dst.data.as_ptr(), ptr);
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg on PATH"]
+    fn completes_hw_sized_h264_and_h265_exports() {
+        use super::super::sequence::ImageSequence;
+        let folder = folder("hw-sized");
+        let total = 24;
+        let sequence = Arc::new(MediaSequence::Demo(ImageSequence::synthetic_demo(320, 256, total)));
+        for (name, format) in [("hw_h264", ExportFormat::Mp4H264), ("hw_h265", ExportFormat::Mp4H265)] {
+            if !format.is_available() {
+                continue;
+            }
+            let handle = start_export(Arc::clone(&sequence), ExportConfig {
+                output_dir: folder.clone(),
+                filename: name.into(),
+                format,
+                retain_audio: false,
+                start_frame: 0,
+                end_frame: total - 1,
+                params: GuiParams { panogif: false, rotation_degrees: 0.0, ..GuiParams::default() },
+                options: ExportOptions::default(),
+            }).unwrap();
+            let event = last_event(&handle);
+            assert!(event.error.is_none(), "{format:?}: {:?}", event.error);
+            assert_eq!(event.current, total, "{format:?}");
+            assert_eq!(handle.encoded_frames(), Some(total), "{format:?}");
+            let file = folder.join(format!("{name}.{}", format.extension()));
+            assert!(fs::metadata(&file).unwrap().len() > 0, "{format:?}");
+            handle.wait();
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1073,6 +2281,7 @@ mod tests {
                 start_frame: 0,
                 end_frame: total - 1,
                 params: GuiParams { panogif: false, rotation_degrees: 0.0, ..GuiParams::default() },
+                options: ExportOptions::default(),
             }).unwrap();
             loop {
                 let event = handle.progress_rx.recv_timeout(Duration::from_secs(30)).unwrap();

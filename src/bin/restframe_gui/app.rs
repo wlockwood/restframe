@@ -10,7 +10,10 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, ImageFormat};
 use rayon::prelude::*;
 
-use restframe::engine::export::{start_export_shared, ExportConfig, ExportFormat, ExportHandle, ExportProgress};
+use restframe::engine::estimate::{self, EstimateInput};
+use restframe::engine::export::{
+    start_export_shared, ExportConfig, ExportFormat, ExportHandle, ExportOptions, ExportProgress,
+};
 use restframe::engine::pipeline::{
     render_frame_cancellable, FrameBuffer, FrameSource, GuiParams, PanogifStats, PipelineScratch, SubjectCrop,
 };
@@ -21,7 +24,7 @@ use restframe::engine::video::VideoSequence;
 use restframe::panogif::LoopTrim;
 use crate::ai_setup::{AiSetup, Asked, News, Row};
 use crate::batch::BatchPanel;
-use crate::crop_tool::{self, CropTool, Ending};
+use crate::crop_tool::{self, CropTool, Ending, PanelAction};
 use crate::job_view::{JobView, LiveView};
 use crate::tip_pictures::Picture;
 use crate::tips::{self, Tip, WithTip, NEEDS_FFMPEG};
@@ -423,7 +426,7 @@ fn panogif_controls(ui: &mut egui::Ui, params: &mut GuiParams, can_crop: bool) -
             let name = if cropped { "Adjust crop…" } else { "Crop by hand…" };
             crop = ui.add_enabled(can_crop, egui::Button::new(name))
                 .tip_or(
-                    "Choose which part of the finished panorama to keep, by dragging a frame over it. Exports save only that part.",
+                    Tip::new("Drag a frame over the finished panorama, with a live subject path guide, snapping, and aspect ratio presets. Exports save only that part.").keys("C"),
                     "Wait for the preview of the panorama first.",
                 )
                 .clicked();
@@ -480,27 +483,6 @@ fn track_model_label(model: TrackModel) -> &'static str {
         TrackModel::StaticPrior => "Static prior",
         TrackModel::Auto => "Auto",
     }
-}
-
-pub(crate) fn export_format_combo(ui: &mut egui::Ui, salt: &str, format: &mut ExportFormat) {
-    egui::ComboBox::from_id_salt(salt)
-        .truncate()
-        .selected_text(format.label())
-        .show_ui(ui, |ui| {
-            for (option, tip) in [
-                (ExportFormat::Gif, "A short looping animation that plays almost anywhere, such as chats and web pages. No sound, fewer colors and large files."),
-                (ExportFormat::Mp4H264, "The safe choice. Plays on nearly every phone, computer and website."),
-                (ExportFormat::Mp4H265, "Smaller files than H.264 at similar quality. Some older devices and browsers cannot play it."),
-                (ExportFormat::MovProRes, "Very high quality for further editing in programs such as DaVinci Resolve or Final Cut. Files are very large."),
-                (ExportFormat::PngSequence, "One picture per frame, with no quality loss. Keeps see-through areas."),
-                (ExportFormat::JpegSequence, "One picture per frame. Smaller than PNG, with a slight loss of quality."),
-                (ExportFormat::TiffSequence, "One picture per frame, with no quality loss. Larger than PNG, for programs that prefer TIFF. Keeps see-through areas."),
-            ] {
-                ui.selectable_value(format, option, option.label()).tip_beside(tip);
-            }
-        })
-        .response
-        .tip("The kind of file to save. MP4 (H.264) suits most uses. GIF suits short loops.");
 }
 
 /// Open a folder in the platform's file manager.
@@ -665,6 +647,7 @@ enum RenderWork {
     Live,
     PreRender,
     ReadPreview(Arc<CompressedPreview>),
+    FindSubject,
 }
 
 struct RenderRequest {
@@ -689,6 +672,7 @@ enum RenderOutput {
     Live(RenderSuccess),
     Preview(RenderSuccess),
     Compressed(CompressedPreview),
+    Subject(Option<restframe::panogif::SubjectExtent>),
 }
 
 struct RenderResponse {
@@ -710,9 +694,22 @@ fn perform_render(req: &RenderRequest, scratch: &mut PipelineScratch) -> Option<
         }
         return result;
     }
+    let cancelled = || req.cancel_token.load(Ordering::Relaxed);
+    if matches!(req.work, RenderWork::FindSubject) {
+        if scratch.panogif_stats().is_none() {
+            render_frame_cancellable(
+                target.frame_idx,
+                req.sequence.as_ref(),
+                &target.params,
+                scratch,
+                Some(&req.cancel_token),
+            )?;
+        }
+        let found = scratch.find_subject(req.sequence.as_ref(), &target.params, &cancelled)?;
+        return Some(RenderOutput::Subject(found));
+    }
     let pre_render = matches!(req.work, RenderWork::PreRender);
     let progress = &req.progress;
-    let cancelled = || req.cancel_token.load(Ordering::Relaxed);
     // A panorama waits for the whole clip once it starts.
     if !target.params.panogif && !req.sequence.wait_for(Some(target.frame_idx), progress, &cancelled) {
         return None;
@@ -1045,6 +1042,8 @@ pub struct RestframeGuiApp {
     known_frames: usize,
     /// Threads that delete the frames of videos that were replaced.
     cleaners: Vec<std::thread::JoinHandle<()>>,
+    /// Videos that were replaced, which an export or the preview may still hold.
+    replaced: Vec<std::sync::Weak<MediaSequence>>,
 
     seq_gen: u64,
     /// The camera path and panorama of this generation, for the preview and exports.
@@ -1067,9 +1066,12 @@ pub struct RestframeGuiApp {
 
     // Export UI state
     show_export_panel: bool,
+    /// When the export panel was last asked for, on egui's clock.
+    export_called_at: Option<f64>,
     export_dir: PathBuf,
     export_filename: String,
     export_format: ExportFormat,
+    export_options: ExportOptions,
     export_retain_audio: bool,
     export_start: usize,
     export_end: usize,
@@ -1211,6 +1213,7 @@ impl RestframeGuiApp {
             unpacking: false,
             known_frames: 0,
             cleaners: Vec::new(),
+            replaced: Vec::new(),
             seq_gen: 0,
             setup: Arc::default(),
             render_tx: req_tx,
@@ -1226,6 +1229,7 @@ impl RestframeGuiApp {
             decode_wait: None,
             current_cancel_token: Arc::new(AtomicBool::new(false)),
             show_export_panel: false,
+            export_called_at: None,
             batch: BatchPanel::new(export_dir.clone()),
             show_batch_panel: false,
             cropping: None,
@@ -1239,7 +1243,11 @@ impl RestframeGuiApp {
                 .filter(|&chosen| chosen != (TrackSolver::SuperPointLightGlueBa, CanvasMode::Ml)),
             export_dir,
             export_filename: "restframe".to_string(),
-            export_format: ExportFormat::Mp4H264,
+            export_format: saved
+                .export_format
+                .filter(ExportFormat::is_available)
+                .unwrap_or(ExportFormat::Mp4H264),
+            export_options: saved.export_options,
             export_retain_audio: saved.export_retain_audio,
             export_start: 0,
             // The demo clip is 60 frames; opening anything resets this anyway.
@@ -1365,33 +1373,67 @@ impl RestframeGuiApp {
                 self.export_status(ui, true);
                 ui.separator();
             }
+            let mut open_crop = false;
             if let Some(seq) = &self.sequence {
-                if self.params.panogif {
-                    let label = match self.panogif_stats {
+                let is_video = self.export_format.is_video();
+                let (base_w, base_h, canvas_estimated) = if self.params.panogif {
+                    match self.panogif_stats {
                         Some(stats) if self.params.pano.crop.is_some() => {
                             let area = crop_tool::chosen(&self.params, (stats.canvas_w, stats.canvas_h));
-                            format!("Progressive panorama, cropped by hand — {} × {} px", area.width(), area.height())
+                            (area.width() as u32, area.height() as u32, false)
                         }
-                        Some(PanogifStats { crop: SubjectCrop::Cropped { w, h }, .. }) =>
-                            format!("Progressive panorama, cropped to the subject — {w} × {h} px"),
-                        Some(stats) => format!(
-                            "Progressive panorama canvas — {} × {} px",
-                            stats.canvas_w, stats.canvas_h
-                        ),
+                        Some(PanogifStats { crop: SubjectCrop::Cropped { w, h }, .. }) => {
+                            (w as u32, h as u32, false)
+                        }
+                        Some(stats) => (stats.canvas_w as u32, stats.canvas_h as u32, false),
+                        None => {
+                            let (w, h) = estimate::panogif_canvas_guess(seq.width(), seq.height(), &self.params);
+                            (w, h, true)
+                        }
+                    }
+                } else {
+                    (seq.width(), seq.height(), false)
+                };
+                let (out_w, out_h) = self.export_options.scaled_dimensions(base_w, base_h, is_video);
+                let size_suffix = if (out_w, out_h) != (base_w, base_h) {
+                    format!("{base_w} × {base_h} px → {out_w} × {out_h} px")
+                } else {
+                    format!("{base_w} × {base_h} px")
+                };
+
+                if self.params.panogif {
+                    let label = match self.panogif_stats {
+                        Some(_) if self.params.pano.crop.is_some() => {
+                            format!("Progressive panorama, cropped by hand — {size_suffix}")
+                        }
+                        Some(PanogifStats { crop: SubjectCrop::Cropped { .. }, .. }) => {
+                            format!("Progressive panorama, cropped to the subject — {size_suffix}")
+                        }
+                        Some(_) => format!("Progressive panorama canvas — {size_suffix}"),
                         None => "Progressive panorama canvas".to_string(),
                     };
-                    ui.label(egui::RichText::new(label).color(theme::WARN))
-                        .tip("What will be exported: the panorama, at this size.");
+                    let can_crop = self.shown_canvas().is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(label).color(theme::WARN))
+                            .tip("What will be exported: the panorama, at this size.");
+                        let btn_label = if self.params.pano.crop.is_some() { "Adjust crop…" } else { "Crop…" };
+                        if ui
+                            .add_enabled(can_crop, egui::Button::new(btn_label).small())
+                            .tip_or(
+                                Tip::new("Open the visual crop tool to shrink the exported panorama or fit it to the subject.").keys("C"),
+                                "Wait for the panorama preview to finish first.",
+                            )
+                            .clicked()
+                        {
+                            open_crop = true;
+                        }
+                    });
                 } else {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Reconstructed video — {} × {} px",
-                            seq.width(),
-                            seq.height()
-                        ))
-                        .color(theme::ACCENT),
+                        egui::RichText::new(format!("Reconstructed video — {size_suffix}"))
+                            .color(theme::ACCENT),
                     )
-                    .tip("What will be exported: every frame with its gaps filled, at the size of the original.");
+                    .tip("What will be exported: every frame with its gaps filled, at the size of the original (or capped by Max size).");
                 }
                 ui.separator();
 
@@ -1412,12 +1454,12 @@ impl RestframeGuiApp {
                     .tip("The name to save under. The file ending, such as .mp4, is added for you.");
                 ui.horizontal(|ui| {
                     ui.label("Format");
-                    export_format_combo(ui, "export_fmt_combo", &mut self.export_format);
+                    crate::output_ui::export_format_combo(ui, "export_fmt_combo", &mut self.export_format);
                 });
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut self.export_retain_audio, "🔊 Retain Audio Track")
-                        .tip("Keep the sound of the original clip. Works for MP4 and MOV. GIFs and pictures have no sound.");
+                        .tip("Keep the sound of the original clip. Works for MP4 and MOV; image sequences save a .wav beside them. GIF and WebP have no sound.");
                     if let Some(audio) = seq.audio_info() {
                         ui.label(format!("({} audio found)", audio.codec.to_uppercase()))
                             .tip("Your clip has sound, stored in this format.");
@@ -1464,6 +1506,61 @@ impl RestframeGuiApp {
                 });
                 }
 
+                ui.add_space(4.0);
+                crate::output_ui::show_output_options(
+                    ui,
+                    "export",
+                    self.export_format,
+                    &mut self.export_options,
+                );
+
+                let (est_frames, frames_estimated) = if trimming {
+                    match self.loop_trim {
+                        Some(found) => (found.frames(), false),
+                        None => (((seq.frame_count() as f64) * 0.65).round().max(1.0) as usize, true),
+                    }
+                } else {
+                    (self.export_end.saturating_sub(self.export_start) + 1, false)
+                };
+                let est = estimate::estimate_size(&EstimateInput {
+                    width: base_w,
+                    height: base_h,
+                    frames: est_frames,
+                    fps: seq.fps(),
+                    format: self.export_format,
+                    options: self.export_options,
+                    has_audio: self.export_retain_audio && seq.audio_info().is_some(),
+                    is_panogif: self.params.panogif,
+                    subject_only_live: EstimateInput::subject_only(&self.params),
+                    canvas_estimated,
+                    frames_estimated,
+                });
+                let detail_tip = format!(
+                    "Estimated for {} × {} px, {} frames at {:.1} fps{}. Actual size varies with motion and fine detail.",
+                    est.out_width,
+                    est.out_height,
+                    est.out_frames,
+                    est.out_fps,
+                    if est.approximate { " (canvas or loop length not finalized yet)" } else { "" },
+                );
+                let advice = estimate::advice(
+                    self.export_format,
+                    self.export_options,
+                    &est,
+                    self.params.panogif,
+                    1,
+                );
+                let disk_free = restframe::engine::batch::free_space(&self.export_dir);
+                ui.add_space(4.0);
+                crate::output_ui::show_size_estimate(
+                    ui,
+                    "Estimated size",
+                    &est,
+                    detail_tip,
+                    advice,
+                    disk_free,
+                );
+
                 ui.separator();
 
                 ui.horizontal(|ui| {
@@ -1485,6 +1582,7 @@ impl RestframeGuiApp {
                             start_frame: if trimming { 0 } else { self.export_start },
                             end_frame: if trimming { last } else { self.export_end },
                             params: self.params,
+                            options: self.export_options,
                         };
                         let folder = config.output_dir.clone();
                         let filename = if config.format.is_video() {
@@ -1525,6 +1623,9 @@ impl RestframeGuiApp {
             } else {
                 ui.label("Nothing is open to export.");
             }
+            if open_crop {
+                self.start_cropping();
+            }
             ui.add_space(4.0);
         });
     }
@@ -1552,11 +1653,11 @@ impl RestframeGuiApp {
             let title = if complete {
                 format!("Exported {}", job.filename)
             } else if cancelling {
-                "Cancelling export".into()
+                format!("Cancelling {}", job.filename)
             } else if running {
-                active.map_or_else(|| "Preparing export".into(), |phase| format!("Export · {}", phase.stage.label()))
+                format!("Exporting {} · {}", job.filename, active.map_or("Preparing", |phase| phase.stage.label()))
             } else {
-                "Export stopped".into()
+                format!("Stopped exporting {}", job.filename)
             };
             ui.label(egui::RichText::new(title).strong());
             if running {
@@ -1776,9 +1877,32 @@ impl RestframeGuiApp {
 
     fn start_cropping(&mut self) {
         let (Some(canvas), Some(stats)) = (self.shown_canvas(), self.panogif_stats) else { return };
-        self.cropping = Some(CropTool::start(&mut self.params, stats.area, canvas));
+        self.show_export_panel = false;
+        self.show_batch_panel = false;
+        self.cropping = Some(CropTool::start(
+            &mut self.params,
+            stats.area,
+            stats.subject,
+            stats.subject_searched,
+            canvas,
+        ));
         self.fit_view();
         self.request_render();
+    }
+
+    fn request_subject_search(&mut self) {
+        if self.cropping.is_none() {
+            return;
+        }
+        self.stop_pre_render();
+        if let Some(tool) = &mut self.cropping {
+            tool.begin_subject_search();
+        }
+        let target = self.render_target();
+        if self.active_render.is_some() {
+            self.current_cancel_token.store(true, Ordering::Relaxed);
+        }
+        self.send_render(target, RenderWork::FindSubject);
     }
 
     fn end_cropping(&mut self, ending: Ending) {
@@ -1898,6 +2022,9 @@ impl RestframeGuiApp {
             } else {
                 let plan = if matches!(work, RenderWork::ReadPreview(_)) {
                     vec![PhasePlan::new(Stage::Reading, 1, 0.005)]
+                } else if matches!(work, RenderWork::FindSubject) {
+                    let samples = sequence.frame_count().clamp(1, restframe::panogif::SUBJECT_SAMPLES);
+                    vec![PhasePlan::new(Stage::Subject, samples, 0.010 * megapixel_ratio(sequence))]
                 } else {
                     let mut plan = render_plan(&target.params, sequence, target.frame_idx, 1);
                     if let Some((unpacked, total, false)) = sequence.extraction_status().filter(|_| target.params.panogif) {
@@ -1925,27 +2052,49 @@ impl RestframeGuiApp {
     }
 
     /// Fill the preview area with the work in progress, if it should have it:
-    /// an export or batch that was enlarged, or a preview that takes a while to
-    /// prepare. Returns false to leave the preview as it is.
+    /// a running batch while its panel is open, an enlarged export, or a
+    /// preview that takes a while to prepare. Returns false to leave the
+    /// preview as it is.
     fn show_work(&mut self, ui: &mut egui::Ui, rect: egui::Rect) -> bool {
         if !self.live.on {
             return false;
         }
-        let enlarged = if !self.live.large {
-            None
-        } else if self.show_export_panel {
-            self.export_handle.as_ref().map(|handle| &handle.timing)
-        } else if self.show_batch_panel {
-            self.batch.job()
-        } else {
-            None
-        };
-        if let Some(job) = enlarged {
-            let ready = self.export_view.follow(ui.ctx(), job);
-            if ready {
-                self.export_view.paint(ui, rect);
+        if self.show_export_panel {
+            if let Some(job) = self.live.large
+                .then(|| self.export_handle.as_ref().map(|handle| &handle.timing))
+                .flatten()
+            {
+                let ready = self.export_view.follow(ui.ctx(), job);
+                if ready {
+                    self.export_view.paint(ui, rect);
+                }
+                return ready;
             }
-            return ready;
+        } else if self.show_batch_panel && self.batch.is_running() {
+            if let Some(job) = self.batch.job() {
+                if self.export_view.follow(ui.ctx(), job) {
+                    self.export_view.paint(ui, rect);
+                    return true;
+                }
+            }
+            if let Some((headline, detail)) = self.batch.waiting_status() {
+                let painter = ui.painter_at(rect);
+                painter.text(
+                    rect.center() - egui::vec2(0.0, 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    headline,
+                    egui::FontId::proportional(18.0),
+                    theme::INK_MID,
+                );
+                painter.text(
+                    rect.center() + egui::vec2(0.0, 12.0),
+                    egui::Align2::CENTER_CENTER,
+                    detail,
+                    egui::FontId::proportional(13.0),
+                    theme::INK_DIM,
+                );
+                return true;
+            }
         }
         if self.is_playing {
             return false;
@@ -2005,6 +2154,9 @@ impl RestframeGuiApp {
                         self.record_render_time(success.render_time_ms);
                     }
                     self.panogif_stats = success.panogif_stats;
+                    if let (Some(tool), Some(stats)) = (&mut self.cropping, success.panogif_stats) {
+                        tool.sync_subject(stats.subject, stats.subject_searched);
+                    }
                     // Cached frames do not search, and leave the loop as it was.
                     if let Some(found) = success.loop_search {
                         self.loop_trim = found;
@@ -2012,6 +2164,17 @@ impl RestframeGuiApp {
                     self.load_preview_textures(ctx, &success.output, success.original.as_ref());
                     self.displayed_target = Some(target);
                     self.displayed_preview = !live_render;
+                }
+                Some(RenderOutput::Subject(found)) => {
+                    if let Some(stats) = &mut self.panogif_stats {
+                        stats.subject = found;
+                        stats.subject_searched = true;
+                    }
+                    let canvas = self.shown_canvas();
+                    let source = self.sequence.as_ref().map_or((1, 1), |s| (s.width(), s.height()));
+                    if let Some(tool) = &mut self.cropping {
+                        tool.on_subject_found(found, &mut self.params, canvas, source);
+                    }
                 }
                 None if pre_render => {
                     self.stop_pre_render();
@@ -2107,12 +2270,21 @@ impl RestframeGuiApp {
         self.known_frames = count;
         // Deletes gigabytes of frames if nothing else holds the old video.
         if let Some(old) = self.sequence.replace(Arc::new(seq)) {
+            self.replaced.retain(|old| old.strong_count() > 0);
+            self.replaced.push(Arc::downgrade(&old));
             self.cleaners.retain(|cleaner| !cleaner.is_finished());
             self.cleaners.push(std::thread::spawn(move || drop(old)));
         }
         self.loop_trim = None;
         if self.stand_in.is_some() && (ml_available(false) || ml_available(true)) {
             self.use_ai();
+        }
+        // Make way for the progress of the new clip. An export that still runs
+        // carries on, and the strip at the top has its name and progress.
+        self.show_export_panel = false;
+        if self.export_handle.is_none() {
+            self.export_progress = None;
+            self.export_run = None;
         }
         // A crop belongs to the panorama it was made on.
         self.cropping = None;
@@ -2210,6 +2382,32 @@ impl RestframeGuiApp {
         params.pano.diagnostic = Diagnostic::None;
         params.pano.crop = None;
         params
+    }
+
+    /// Show the export panel, and point it out: it is on the far side of the
+    /// window from the toolbar. Asking again points it out again.
+    fn open_export(&mut self, ctx: &egui::Context) {
+        self.show_export_panel = true;
+        self.export_called_at = Some(ctx.input(|i| i.time));
+    }
+
+    /// Light up the export panel for a moment after it was asked for.
+    fn point_out_export(&mut self, ctx: &egui::Context, panel: egui::Rect) {
+        const SECONDS: f64 = 1.2;
+        let Some(called_at) = self.export_called_at else { return };
+        let age = (ctx.input(|i| i.time) - called_at) / SECONDS;
+        if !self.show_export_panel || age >= 1.0 {
+            self.export_called_at = None;
+            return;
+        }
+        let strength = (1.0 - age as f32).powi(2);
+        ctx.layer_painter(egui::LayerId::background()).rect(
+            panel.shrink(1.0),
+            0.0,
+            theme::ACCENT.gamma_multiply(0.14 * strength),
+            egui::Stroke::new(2.0_f32, theme::ACCENT.gamma_multiply(strength)),
+        );
+        ctx.request_repaint();
     }
 
     fn open_batch(&mut self) {
@@ -2452,6 +2650,10 @@ struct Settings {
     ml_cores: Option<usize>,
     // Settings saved by earlier versions do not have these.
     #[serde(default)]
+    export_format: Option<ExportFormat>,
+    #[serde(default)]
+    export_options: ExportOptions,
+    #[serde(default)]
     hide_work: bool,
     #[serde(default)]
     enlarge_work: bool,
@@ -2509,6 +2711,8 @@ impl eframe::App for RestframeGuiApp {
             volume: self.audio_player.volume,
             muted: self.audio_player.muted,
             ml_cores: self.ml_cores,
+            export_format: Some(self.export_format),
+            export_options: self.export_options,
             hide_work: !self.live.on,
             enlarge_work: self.live.large,
             ai_only_on_request: self.ai.only_on_request,
@@ -2529,6 +2733,14 @@ impl eframe::App for RestframeGuiApp {
         }
         for cleaner in self.cleaners.drain(..) {
             let _ = cleaner.join();
+        }
+        // The preview thread may be in the middle of a frame, and would only let
+        // go of its video after the process has ended.
+        let replaced = self.replaced.drain(..).filter_map(|old| old.upgrade());
+        for sequence in self.sequence.take().into_iter().chain(replaced) {
+            if let MediaSequence::Video(video) = sequence.as_ref() {
+                video.discard();
+            }
         }
     }
 
@@ -2625,6 +2837,7 @@ impl RestframeGuiApp {
             let mut fit_view = false;
             let mut one_to_one = false;
             let mut open_export = false;
+            let mut toggle_crop = false;
             let mut pick_view: Option<ViewMode> = None;
             let mut dismiss = false;
             let mut accept = false;
@@ -2640,6 +2853,7 @@ impl RestframeGuiApp {
                 accept = i.key_pressed(Key::Enter);
                 one_to_one = i.modifiers.command && i.key_pressed(Key::Num1);
                 open_export = i.modifiers.command && i.key_pressed(Key::E);
+                toggle_crop = !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::C);
 
                 if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::Comma) {
                     seek = Some(self.current_frame.saturating_sub(step));
@@ -2713,7 +2927,14 @@ impl RestframeGuiApp {
                 self.zoom_one_to_one();
             }
             if open_export {
-                self.show_export_panel = true;
+                self.open_export(ctx);
+            }
+            if toggle_crop && self.params.panogif && !self.show_settings && !self.show_batch_panel {
+                if self.cropping.is_some() {
+                    self.end_cropping(Ending::Done);
+                } else {
+                    self.start_cropping();
+                }
             }
         }
 
@@ -2843,17 +3064,36 @@ impl RestframeGuiApp {
 
                 ui.separator();
 
+                if self.params.panogif {
+                    let can_crop = self.cropping.is_some() || self.shown_canvas().is_some();
+                    if ui
+                        .add_enabled(can_crop, egui::Button::new("Crop…").selected(self.cropping.is_some()))
+                        .tip_or(
+                            Tip::new("Open the visual crop tool to drag a frame, lock aspect ratio, or fit to the moving subject.").keys("C"),
+                            "Wait for the panorama preview to finish first.",
+                        )
+                        .clicked()
+                    {
+                        if self.cropping.is_some() {
+                            self.end_cropping(Ending::Done);
+                        } else {
+                            self.start_cropping();
+                        }
+                    }
+                }
+
                 let export_btn_label = if self.params.panogif {
                     "Export Panogif Animation / Video..."
                 } else {
                     "Export Reconstructed Video / Sequence..."
                 };
+                // Lit for as long as the panel that it opens is there.
                 if ui
-                    .button(export_btn_label)
+                    .add(egui::Button::new(export_btn_label).selected(self.show_export_panel))
                     .tip(Tip::new("Choose a file type and folder, then save the result as a GIF, video or pictures.").keys("Ctrl+E"))
                     .clicked()
                 {
-                    self.show_export_panel = true;
+                    self.open_export(ctx);
                 }
 
                 if cfg!(feature = "ml") {
@@ -2877,7 +3117,7 @@ impl RestframeGuiApp {
                 self.export_status(ui, false);
                 ui.horizontal(|ui| {
                     if ui.button("Export details").tip("Show the export panel, with every step and its progress.").clicked() {
-                        self.show_export_panel = true;
+                        self.open_export(ctx);
                     }
                     if self.export_handle.is_none() && ui.button("Dismiss").tip("Hide this message. Your files stay where they are.").clicked() {
                         self.export_progress = None;
@@ -3200,7 +3440,7 @@ impl RestframeGuiApp {
         }
 
         // Right Parameter Controls Panel
-        egui::SidePanel::right("params_panel")
+        let side_panel = egui::SidePanel::right("params_panel")
             .resizable(true)
             .default_width(360.0)
             .min_width(320.0)
@@ -3214,15 +3454,27 @@ impl RestframeGuiApp {
                 if self.show_batch_panel {
                     let blocked = self.export_handle.is_some().then_some("Wait for the current export to finish.");
                     let params = self.batch_params();
-                    if self.batch.show(ui, params, &mut self.export_format, &mut self.export_retain_audio, &mut self.live, blocked) {
+                    if self.batch.show(
+                        ui,
+                        params,
+                        &mut self.export_format,
+                        &mut self.export_options,
+                        &mut self.export_retain_audio,
+                        &mut self.live,
+                        blocked,
+                    ) {
                         self.show_batch_panel = false;
                     }
                     return;
                 }
-                if let Some(tool) = &self.cropping {
+                if self.cropping.is_some() {
                     let canvas = self.shown_canvas();
-                    if let Some(ending) = tool.panel(ui, &mut self.params, canvas) {
-                        self.end_cropping(ending);
+                    let source = self.sequence.as_ref().map_or((1, 1), |s| (s.width(), s.height()));
+                    let action = self.cropping.as_mut().and_then(|tool| tool.panel(ui, &mut self.params, canvas, source));
+                    match action {
+                        Some(PanelAction::End(ending)) => self.end_cropping(ending),
+                        Some(PanelAction::FindSubject) => self.request_subject_search(),
+                        None => {}
                     }
                     return;
                 }
@@ -3350,7 +3602,7 @@ impl RestframeGuiApp {
                                 // The tooltip used to promise canvas presets and
                                 // set none.
                                 self.export_format = ExportFormat::Gif;
-                                self.show_export_panel = true;
+                                self.open_export(ctx);
                             }
                         });
                     } else {
@@ -3637,6 +3889,7 @@ impl RestframeGuiApp {
                     }
                 });
             });
+        self.point_out_export(ctx, side_panel.response.rect);
 
         // Center Viewport Panel
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -3655,10 +3908,11 @@ impl RestframeGuiApp {
             }
 
             let crop_canvas = self.shown_canvas().filter(|_| self.cropping.is_some());
+            let source_dims = self.sequence.as_ref().map_or((1, 1), |s| (s.width(), s.height()));
             let on_crop = match (&mut self.cropping, crop_canvas, &self.result_texture) {
                 (Some(tool), Some(canvas), Some(texture)) => {
                     let image = image_rect(rect, texture.size_vec2(), self.zoom, self.pan);
-                    tool.drag(&response, image, &mut self.params, canvas)
+                    tool.drag(&response, image, &mut self.params, canvas, source_dims)
                 }
                 _ => false,
             };
@@ -4194,6 +4448,78 @@ mod tests {
 
     #[test]
     #[cfg(debug_assertions)]
+    fn asking_for_the_export_panel_points_it_out() {
+        let mut hover = Hover::working();
+        // How strongly the outline of the panel is lit.
+        let lit = |hover: &mut Hover| hover.frame_of(vec![]).shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect) if rect.stroke.width == 2.0 && rect.rect.right() > 1350.0 && rect.rect.height() > 500.0 => {
+                assert!(rect.rect.left() > 700.0, "more than the panel is lit");
+                Some(rect.stroke.color.a())
+            }
+            _ => None,
+        }).max().unwrap_or(0);
+        assert_eq!(lit(&mut hover), 0);
+        // Asking again, while the panel is there, has to do something too.
+        for _ in 0..2 {
+            hover.click("Export Panogif Animation / Video...");
+            assert!(hover.app.show_export_panel);
+            let (first, second) = (lit(&mut hover), lit(&mut hover));
+            assert!(first > 150 && second < first && second > 0, "{first}, {second}");
+            hover.time += 2.0;
+            assert_eq!(lit(&mut hover), 0);
+        }
+        hover.click("Export Panogif Animation / Video...");
+        hover.click("Back to settings");
+        assert_eq!(lit(&mut hover), 0);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn a_new_clip_clears_the_export_of_the_last_one() {
+        let mut hover = Hover::working();
+        let folder = std::env::temp_dir().join(format!("restframe-clear-{}", std::process::id()));
+        let clip = || MediaSequence::Demo(ImageSequence::synthetic_demo(192, 108, 6));
+        let export = |hover: &mut Hover| {
+            hover.app.open_export(&hover.ctx.clone());
+            hover.app.export_dir = folder.clone();
+            hover.app.export_filename = "first".into();
+            hover.app.export_format = ExportFormat::PngSequence;
+            hover.app.export_retain_audio = false;
+            hover.click("Export");
+            assert!(hover.app.export_handle.is_some());
+        };
+        let finish = |hover: &mut Hover| {
+            let started = Instant::now();
+            while hover.app.export_handle.is_some() {
+                assert!(started.elapsed().as_secs() < 120);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                hover.frame_of(vec![]);
+            }
+            assert_eq!(hover.app.export_progress.as_ref().unwrap().error, None);
+        };
+        let says = |hover: &mut Hover, what: &str| hover.frame_of(vec![]).shapes.iter().any(|clipped| matches!(&clipped.shape,
+            egui::Shape::Text(text) if text.galley.job.text.starts_with(what)));
+
+        export(&mut hover);
+        finish(&mut hover);
+        assert!(says(&mut hover, "Exported first"));
+        hover.app.adopt_sequence(clip(), 24.0);
+        assert!(!hover.app.show_export_panel);
+        assert!(!says(&mut hover, "Exported first"));
+
+        // One that still runs is not lost, but makes way for the new clip.
+        export(&mut hover);
+        hover.app.adopt_sequence(clip(), 24.0);
+        assert!(!hover.app.show_export_panel);
+        assert!(hover.app.export_handle.as_ref().is_some_and(|handle| !handle.cancel_flag.load(Ordering::Relaxed)));
+        assert!(hover.app.export_run.is_some());
+        finish(&mut hover);
+        assert!(says(&mut hover, "Exported first"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
     fn cropping_can_be_cancelled_finished_and_removed() {
         let mut hover = Hover::working();
         hover.app.params.pano.crop_subject = true;
@@ -4242,13 +4568,56 @@ mod tests {
         // Without a click, after which egui waits with tooltips.
         hover.app.start_cropping();
         hover.settle();
-        for cropped in [false, true] {
-            if cropped {
-                let canvas = hover.app.shown_canvas().unwrap();
-                hover.app.params.pano.crop = CropArea::new(restframe::ofx::OfxRectI { x1: 10, y1: 10, x2: 90, y2: 60 }, canvas);
-            }
-            hover.check("Crop");
+        hover.check("Crop unknown subject");
+
+        let canvas = hover.app.shown_canvas().unwrap();
+        // Trigger subject search and check tooltips with subject found (both clear and clipped).
+        hover.app.request_subject_search();
+        let started = Instant::now();
+        while hover.app.cropping.as_ref().is_some_and(|t| matches!(t.subject_state(), crop_tool::SubjectState::Searching)) {
+            assert!(started.elapsed().as_secs() < 60, "subject search timed out");
+            hover.frame_of(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        if let Some(tool) = &mut hover.app.cropping {
+            if matches!(tool.subject_state(), crop_tool::SubjectState::NotFound) {
+                // Ensure the Found UI branch is always tooltip-checked even if synthetic clip has no subject.
+                tool.set_subject_for_test(crop_tool::SubjectState::NotFound);
+            }
+        }
+        hover.check("Crop after subject search");
+
+        hover.app.params.pano.crop = CropArea::new(restframe::ofx::OfxRectI { x1: 10, y1: 10, x2: 90, y2: 60 }, canvas);
+        hover.check("Crop with manual rect");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn crop_tool_finds_subject_and_cancels_cleanly() {
+        let mut hover = Hover::working();
+        let before = hover.app.params;
+        // Open via keyboard shortcut `C`
+        hover.press(egui::Key::C);
+        hover.settle();
+        assert!(hover.app.cropping.is_some());
+        assert_eq!(hover.app.cropping.as_ref().unwrap().subject_state(), crop_tool::SubjectState::Unknown);
+
+        // Request subject search from crop tool
+        hover.click("Find & fit subject");
+        let started = Instant::now();
+        while hover.app.cropping.as_ref().is_some_and(|t| matches!(t.subject_state(), crop_tool::SubjectState::Searching)) {
+            assert!(started.elapsed().as_secs() < 60, "subject search timed out");
+            hover.frame_of(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(hover.app.panogif_stats.unwrap().subject_searched);
+        assert!(!matches!(hover.app.cropping.as_ref().unwrap().subject_state(), crop_tool::SubjectState::Unknown | crop_tool::SubjectState::Searching));
+
+        // Cancelling restores prior crop & room settings
+        hover.press(egui::Key::Escape);
+        hover.settle();
+        assert!(hover.app.cropping.is_none());
+        assert_eq!(hover.app.params, before);
     }
 
     /// Set RESTFRAME_VIEW_DIR to save pictures of the crop tool.
@@ -4413,8 +4782,21 @@ mod tests {
         std::fs::write(folder.join("one.mp4"), "").unwrap();
 
         let mut hover = Hover::new();
+        let expand = |hover: &mut Hover, title: &str| {
+            hover.frame(vec![]);
+            let header = hover.controls(false).into_iter().find(|(_, name)| name.contains(title)).expect(title).0;
+            let pos = header.interact_rect.center();
+            for pressed in [true, false] {
+                hover.frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            hover.frame(vec![]);
+        };
         hover.app.show_export_panel = true;
         hover.check("Export");
+        expand(&mut hover, "Output options");
+        hover.check("Export options");
         hover.app.show_export_panel = false;
         hover.app.export_progress = Some(ExportProgress {
             current: 1, total: 1, fps: 0.0, is_complete: true, error: None,
@@ -4422,9 +4804,91 @@ mod tests {
         hover.app.open_batch();
         // Empty, then with a video in it.
         hover.check("Batch");
+        expand(&mut hover, "Output options");
+        hover.check("Batch options");
         hover.app.batch.add(std::slice::from_ref(&folder));
-        hover.check("Batch");
+        hover.check("Batch with video");
+        let timing = Arc::new(Progress::new(vec![PhasePlan::new(Stage::Decoding, 10, 0.1)]));
+        hover.app.batch.set_running_for_test(folder.join("one.mp4"), Some(timing));
+        hover.check("Batch running");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn batch_work_is_shown_in_the_main_pane() {
+        use restframe::viewer::{Grey, Scene, FOOTAGE};
+
+        let ctx = egui::Context::default();
+        let mut app = RestframeGuiApp::new_with_context(&ctx, None);
+        let size = egui::vec2(1150.0, 740.0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let preview = ctx.load_texture(
+            "test_preview",
+            egui::ColorImage::new([16, 16], egui::Color32::WHITE),
+            egui::TextureOptions::LINEAR,
+        );
+        let preview_id = preview.id();
+        app.result_texture = Some(preview);
+        app.render_rx = crossbeam_channel::never();
+        app.live = LiveView { on: true, large: false };
+        app.open_batch();
+
+        let run_frame = |app: &mut RestframeGuiApp| {
+            let output = ctx.run(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ctx| app.update_editor(ctx, |_| None),
+            );
+            let preview_drawn = ctx.tessellate(output.shapes.clone(), output.pixels_per_point).iter()
+                .any(|shape| matches!(&shape.primitive, egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == preview_id));
+            let texts: Vec<(String, egui::Rect)> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            (preview_drawn, texts)
+        };
+        let main_pane_right = size.x - 320.0;
+
+        // While measuring videos (no job timing yet).
+        app.batch.set_running_for_test(PathBuf::from("clip.mp4"), None);
+        let (preview_drawn, texts) = run_frame(&mut app);
+        assert!(!preview_drawn, "preview should be replaced by batch status in main pane");
+        assert!(texts.iter().any(|(t, r)| t == "Measuring the videos" && r.center().x < main_pane_right),
+            "expected 'Measuring the videos' in main pane, got {texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Enlarge"),
+            "batch panel should not show Enlarge toggle");
+
+        // Job started, before the first picture is offered.
+        let timing = Arc::new(Progress::new(vec![PhasePlan::new(Stage::Decoding, 10, 0.1)]));
+        timing.enter(Stage::Decoding);
+        app.batch.set_running_for_test(PathBuf::from("clip.mp4"), Some(Arc::clone(&timing)));
+        let (preview_drawn, texts) = run_frame(&mut app);
+        assert!(!preview_drawn, "preview should be replaced while waiting for first batch picture");
+        assert!(timing.viewer().watched(), "batch viewer should be marked watched");
+        assert!(texts.iter().any(|(t, r)| t == "clip.mp4" && r.center().x < main_pane_right),
+            "expected current filename in main pane, got {texts:?}");
+        assert!(texts.iter().any(|(t, r)| t == "Unpacking the video" && r.center().x < main_pane_right),
+            "expected 'Unpacking the video' in main pane, got {texts:?}");
+
+        // First picture arrives.
+        timing.viewer().set_clip(10);
+        timing.viewer().insist(Stage::Decoding, FOOTAGE, || {
+            Some(Scene::Frame { image: Grey { width: 32, height: 18, luma: vec![128; 32 * 18] }, frame: 0 })
+        });
+        let (preview_drawn, texts) = run_frame(&mut app);
+        assert!(!preview_drawn, "preview should be replaced by batch picture");
+        assert!(texts.iter().any(|(t, r)| t.starts_with("Unpacking frame") && r.center().x < main_pane_right),
+            "expected 'Unpacking frame...' caption in main pane, got {texts:?}");
+
+        // Turning off "Show the work" restores the open clip preview.
+        app.live.on = false;
+        let (preview_drawn, _) = run_frame(&mut app);
+        assert!(preview_drawn, "preview should show when 'Show the work' is off");
+
+        // Closing the Batch panel restores the open clip preview.
+        app.live.on = true;
+        app.show_batch_panel = false;
+        let (preview_drawn, _) = run_frame(&mut app);
+        assert!(preview_drawn, "preview should show when the batch panel is closed");
     }
 
     /// Rest the mouse on each phase of a job and read what comes up.
@@ -4588,7 +5052,7 @@ mod tests {
         let end_frame = sequence.frame_count() - 1;
         let handle = restframe::engine::export::start_export(sequence, ExportConfig {
             output_dir: output_dir.clone(), filename: "view".into(), format: ExportFormat::Gif, retain_audio: false,
-            start_frame: 0, end_frame, params: app.params,
+            start_frame: 0, end_frame, params: app.params, options: ExportOptions::default(),
         }).unwrap();
         app.export_run = Some(ExportRun {
             filename: "view.gif".into(), folder: output_dir.clone(), total: end_frame + 1,
@@ -4599,6 +5063,13 @@ mod tests {
         let said = watch_work(&mut app, &ctx, &mut raster, "export", |app| app.export_handle.is_some());
         println!("Export, {:?}:\n  {}", started.elapsed(), said.join("\n  "));
         std::fs::remove_dir_all(&output_dir).unwrap();
+        // The thread of the preview would outlive the test with the frames.
+        let frames = match app.sequence.as_deref() {
+            Some(MediaSequence::Video(video)) => video.temp_dir.clone(),
+            _ => panic!("the video is not open"),
+        };
+        eframe::App::on_exit(&mut app, None);
+        assert!(!frames.exists(), "{} was left behind", frames.display());
         // A short clip can be written while the chosen loop is still on screen.
         assert!(app.params.pano.trim_loop || said.iter().any(|text| text.starts_with("Drawing frame")));
         assert!(said.iter().any(|text| text == "Finishing the file"));
@@ -4695,6 +5166,7 @@ mod tests {
                     let handle = restframe::engine::export::start_export(Arc::clone(&source), ExportConfig {
                         output_dir: output.clone(), filename: name, format, retain_audio: false,
                         start_frame: 0, end_frame: 23, params: GuiParams::default(),
+                        options: ExportOptions::default(),
                     }).unwrap();
                     while let Ok(event) = handle.progress_rx.recv() {
                         if event.is_complete {

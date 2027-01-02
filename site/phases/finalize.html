@@ -63,7 +63,7 @@
     <section id="how" aria-labelledby="how-title">
       <h2 id="how-title">How it works</h2>
       <p>A video file mostly stores what changed since the last frame. That suits a panogif very well, because most of the picture stands still.</p>
-      <p><strong>A GIF is different, and slow.</strong> It can hold only 256 colors at a time. To choose them well, FFmpeg first has to look at the whole clip, so hardly any of the work can start before the last frame is drawn. In <a href="#formats">our measurements</a>, this phase took more than half of the time of a GIF export, and about 1% for MP4.</p>
+      <p><strong>A GIF is different.</strong> It can hold only 256 colors at a time. Restframe chooses them from a few frames spread over the whole clip before it draws the first one. Then it compresses many frames at once, so little is left to do in this phase.</p>
     </section>
 
     <section id="settings" aria-labelledby="settings-title">
@@ -107,7 +107,6 @@
     <section id="trouble" aria-labelledby="trouble-title">
       <h2 id="trouble-title">If something goes wrong</h2>
       <ul>
-        <li><strong>It seems to be stuck on a large GIF.</strong> That is usually the color step. Crop the picture, export fewer frames or choose MP4.</li>
         <li><strong>The GIF is too large to send.</strong> A smaller <a href="subject.html">crop</a>, a shorter <a href="loop.html">loop</a> and the <a href="render.html#live-frame">subject cutout</a> all help, because they leave less that changes.</li>
       </ul>
     </section>

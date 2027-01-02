@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use restframe::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
-use restframe::engine::export::ExportFormat;
+use restframe::engine::export::{ExportFormat, ExportOptions};
 use restframe::engine::options::{Choice, CANVASES, SOLVERS};
 use restframe::engine::pipeline::GuiParams;
 use restframe::engine::timeline::Timeline;
@@ -39,6 +39,7 @@ fn main() {
         retain_audio: true,
         overwrite: true,
         params,
+        options: ExportOptions::default(),
     };
     let inputs: Vec<PathBuf> = args[4..].iter().map(PathBuf::from).collect();
     let jobs = batch::plan(&inputs, &settings);

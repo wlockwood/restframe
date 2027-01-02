@@ -16,7 +16,8 @@ use restframe::engine::batch::{self, BatchEvent, BatchSettings, Outcome};
 use restframe::engine::downloads::{self, Download};
 use restframe::engine::timeline::Timeline;
 use restframe::engine::export::{
-    save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat, ExportProgress,
+    save_image_to_disk, start_export_cancellable, ExportConfig, ExportFormat, ExportOptions,
+    ExportProgress, ExportQuality, ExportSpeed, FrameRateCap, MaxResolution,
 };
 use restframe::engine::pipeline::{render_consensus_panorama, FrameSource, GuiParams, PipelineScratch};
 use restframe::engine::sequence::{ImageSequence, MediaSequence};
@@ -47,6 +48,7 @@ struct CliArgs {
     output_name: Option<String>,
     output_file: Option<PathBuf>,
     format: Option<ExportFormat>,
+    export_options: ExportOptions,
 
     mode: CliMode,
     pano: PanoOptions,
@@ -80,6 +82,7 @@ impl Default for CliArgs {
             output_name: None,
             output_file: None,
             format: None,
+            export_options: ExportOptions::default(),
 
             mode: CliMode::PanoGif,
             pano: PanoOptions::default(),
@@ -124,7 +127,11 @@ fn print_help() {
     println!("    --output-dir <DIR>       Destination output directory (default: current dir)");
     println!("    --output-name <NAME>     Base output filename (without extension)");
     println!("    --format <FORMAT>        Export format (default: gif, or png with --mode panorama)");
-    println!("                             Choices: gif, mp4, mp4-h265, mov-prores, tiff, png, jpeg");
+    println!("                             Choices: gif, webp, mp4, mp4-h265, mp4-av1, mov-prores, tiff, png, jpeg");
+    println!("    --quality <LEVEL>        Output quality: compact, balanced (default), high");
+    println!("    --encode-speed <MODE>    Encoder speed vs size: fast, balanced (default), small");
+    println!("    --max-size <PIXELS>      Cap longest edge: original (default), 3840, 1920, 1280, 720");
+    println!("    --max-fps <FPS>          Cap output frame rate: original (default), 30, 24, 15, 12");
     println!();
     println!("PROCESSING OPTIONS:");
     println!("    --mode <MODE>            Processing mode (default: panogif)");
@@ -273,7 +280,7 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                 if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                     let known = ExportFormat::from_str_loose(ext);
                     args.format = Some(known.ok_or_else(|| {
-                        format!("--output-file cannot end in .{ext}. Use .gif, .mp4, .mov, .png, .tif or .jpg")
+                        format!("--output-file cannot end in .{ext}. Use .gif, .webp, .mp4, .mov, .png, .tif or .jpg")
                     })?);
                 }
                 args.output_file = Some(p);
@@ -299,6 +306,30 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                 }
                 args.format = Some(ExportFormat::from_str_loose(&raw_args[i])
                     .ok_or_else(|| format!("Unknown format '{}'", raw_args[i]))?);
+            }
+            "--quality" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--quality requires compact, balanced, or high")?;
+                args.export_options.quality = ExportQuality::from_str_loose(value)
+                    .ok_or_else(|| format!("Invalid --quality value '{value}'. Choose from compact, balanced, high"))?;
+            }
+            "--encode-speed" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--encode-speed requires fast, balanced, or small")?;
+                args.export_options.speed = ExportSpeed::from_str_loose(value)
+                    .ok_or_else(|| format!("Invalid --encode-speed value '{value}'. Choose from fast, balanced, small"))?;
+            }
+            "--max-size" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--max-size requires original, 3840, 1920, 1280, or 720")?;
+                args.export_options.max_edge = MaxResolution::from_str_loose(value)
+                    .ok_or_else(|| format!("Invalid --max-size value '{value}'. Choose from original, 3840, 1920, 1280, 720"))?;
+            }
+            "--max-fps" => {
+                i += 1;
+                let value = raw_args.get(i).ok_or("--max-fps requires original, 30, 24, 15, or 12")?;
+                args.export_options.fps_cap = FrameRateCap::from_str_loose(value)
+                    .ok_or_else(|| format!("Invalid --max-fps value '{value}'. Choose from original, 30, 24, 15, 12"))?;
             }
             "--mode" => {
                 i += 1;
@@ -786,6 +817,7 @@ fn run_batch(args: &CliArgs, cancel: &Arc<AtomicBool>) -> i32 {
         retain_audio: true,
         overwrite: args.overwrite,
         params: gui_params(args),
+        options: args.export_options,
     };
     let jobs = batch::plan(&inputs, &settings);
     let count = jobs.len();
@@ -1010,6 +1042,7 @@ fn run() -> i32 {
                 start_frame,
                 end_frame,
                 params: gui_params,
+                options: args.export_options,
             };
 
             let handle = match start_export_cancellable(sequence, export_cfg, cancel_flag) {
@@ -1102,5 +1135,19 @@ mod tests {
         assert_eq!(args.format, Some(ExportFormat::TiffSequence));
         assert_eq!(read("--dir in --fps 12.5").unwrap().fps, Some(12.5));
         assert!(read("--dir in --start-frame 5 --end-frame 5").is_ok());
+    }
+
+    #[test]
+    fn parses_new_formats_and_output_options() {
+        let args = read("--dir in --format av1 --quality compact --encode-speed fast --max-size 1280 --max-fps 15").unwrap();
+        assert_eq!(args.format, Some(ExportFormat::Mp4Av1));
+        assert_eq!(args.export_options.quality, ExportQuality::Compact);
+        assert_eq!(args.export_options.speed, ExportSpeed::Fast);
+        assert_eq!(args.export_options.max_edge, MaxResolution::Px1280);
+        assert_eq!(args.export_options.fps_cap, FrameRateCap::Fps15);
+        assert_eq!(read("--dir in --output-file loop.webp").unwrap().format, Some(ExportFormat::Webp));
+        assert!(read("--dir in --quality bogus").is_err());
+        assert!(read("--dir in --max-size 999").is_err());
+        assert!(read("--dir in --max-fps 17").is_err());
     }
 }

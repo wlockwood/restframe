@@ -15,7 +15,7 @@ use crossbeam_channel::RecvTimeoutError;
 use rayon::prelude::*;
 
 use super::export::{
-    rename_with_retry, start_export_timed, ExportConfig, ExportFormat,
+    rename_with_retry, start_export_timed, ExportConfig, ExportFormat, ExportOptions,
 };
 use super::leftovers::{Unfinished, PARTIAL_MARK};
 use super::pipeline::GuiParams;
@@ -45,6 +45,7 @@ pub struct BatchSettings {
     pub retain_audio: bool,
     pub overwrite: bool,
     pub params: GuiParams,
+    pub options: ExportOptions,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -308,6 +309,7 @@ fn process(
         start_frame: 0,
         end_frame: total - 1,
         params,
+        options: settings.options,
     };
     let handle = start_export_timed(
         Arc::new(MediaSequence::Video(video)), config, Arc::clone(cancel), Arc::clone(timing), None,
@@ -470,6 +472,7 @@ mod tests {
             retain_audio: true,
             overwrite: false,
             params: GuiParams::default(),
+            options: ExportOptions::default(),
         }
     }
 
