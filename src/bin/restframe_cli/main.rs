@@ -66,6 +66,7 @@ struct CliArgs {
     progress_json: bool,
     cancel_file: Option<PathBuf>,
     benchmark: bool,
+    ml_check: bool,
 }
 
 impl Default for CliArgs {
@@ -101,6 +102,7 @@ impl Default for CliArgs {
             progress_json: false,
             cancel_file: None,
             benchmark: false,
+            ml_check: false,
         }
     }
 }
@@ -365,10 +367,7 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
                 }
             }
             #[cfg(feature = "ml")]
-            "--ml-check" => {
-                restframe::solver::ml::check();
-                std::process::exit(0);
-            }
+            "--ml-check" => args.ml_check = true,
             "--benchmark" => args.benchmark = true,
             #[cfg(feature = "ml")]
             "--ml-download" | "--ml-download-superpoint" => {
@@ -510,7 +509,7 @@ fn read_args(raw_args: &[String]) -> Result<CliArgs, String> {
         println!("The AI models are installed.");
         std::process::exit(0);
     }
-    if args.benchmark {
+    if args.benchmark || args.ml_check {
         return Ok(args);
     }
     if args.mode == CliMode::PanoGif && may_download && source_exists(&args) {
@@ -948,6 +947,13 @@ fn run() -> i32 {
         }
     };
 
+    // Before Ctrl+C is handled, because this cannot be cancelled in between.
+    #[cfg(feature = "ml")]
+    if args.ml_check {
+        restframe::solver::ml::check();
+        return 0;
+    }
+
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let ctrl_c = Arc::clone(&cancel_flag);
     let handler = ctrlc::set_handler(move || {
@@ -1156,6 +1162,16 @@ mod tests {
         let with_dir = read("--benchmark --ml-models-dir models").unwrap();
         assert!(with_dir.benchmark);
         assert_eq!(with_dir.models_dir, Some(PathBuf::from("models")));
+    }
+
+    #[test]
+    #[cfg(feature = "ml")]
+    fn checking_the_models_waits_for_their_folder() {
+        for line in ["--ml-check --ml-models-dir models", "--ml-models-dir models --ml-check"] {
+            let args = read(line).unwrap();
+            assert!(args.ml_check);
+            assert_eq!(args.models_dir, Some(PathBuf::from("models")));
+        }
     }
 
     #[test]
