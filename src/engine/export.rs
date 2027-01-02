@@ -640,14 +640,62 @@ impl Drop for TemporaryFile {
 
 /// Where the sound of a source can be read from, if it has any. The demo clip
 /// only has it in memory, so it is written out for as long as the guard lives.
-fn audio_file(sequence: &MediaSequence) -> Option<(PathBuf, Option<TemporaryFile>)> {
-    let audio = sequence.audio_info()?;
+fn audio_file(sequence: &MediaSequence) -> Result<Option<(PathBuf, Option<TemporaryFile>)>, String> {
+    let Some(audio) = sequence.audio_info() else { return Ok(None) };
     if let Some(path) = &audio.wav_path {
-        return Some((path.clone(), None));
+        return Ok(Some((path.clone(), None)));
     }
+    let Some(bytes) = &audio.wav_bytes else { return Ok(None) };
     let file = TemporaryFile(leftovers::temp_path(leftovers::AUDIO, ".wav"));
-    fs::write(&file.0, audio.wav_bytes.as_ref()?.as_ref()).ok()?;
-    Some((file.0.clone(), Some(file)))
+    fs::write(&file.0, bytes.as_ref()).map_err(|e| format!("Could not unpack the sound ({e})"))?;
+    Ok(Some((file.0.clone(), Some(file))))
+}
+
+/// Copy a WAV file, or only `cut`, which is where to start and how much to
+/// take in seconds.
+fn save_sound(from: &Path, to: &Path, cut: Option<(f64, f64)>) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let Some((start, length)) = cut else { return fs::copy(from, to).map(|_| ()) };
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "the sound is not a WAV file");
+    let mut input = BufReader::new(fs::File::open(from)?);
+    let mut riff = [0; 12];
+    input.read_exact(&mut riff)?;
+    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
+        return Err(bad());
+    }
+    let mut format = Vec::new();
+    let held = loop {
+        let mut chunk = [0; 8];
+        input.read_exact(&mut chunk)?;
+        let size = u32::from_le_bytes(chunk[4..].try_into().unwrap());
+        match &chunk[..4] {
+            b"data" => break u64::from(size),
+            b"fmt " => {
+                input.by_ref().take(u64::from(size)).read_to_end(&mut format)?;
+                input.seek_relative(i64::from(size & 1))?;
+            }
+            _ => input.seek_relative(i64::from(size) + i64::from(size & 1))?,
+        }
+    };
+    if format.len() < 16 {
+        return Err(bad());
+    }
+    let rate = u32::from_le_bytes(format[4..8].try_into().unwrap());
+    let block = u64::from(u16::from_le_bytes(format[12..14].try_into().unwrap()));
+    let bytes = |seconds: f64| (seconds * f64::from(rate)).round() as u64 * block;
+    let skip = bytes(start).min(held);
+    let taken = bytes(length).min(held - skip) as u32;
+    input.seek(SeekFrom::Current(skip as i64))?;
+    let mut output = io::BufWriter::new(fs::File::create(to)?);
+    output.write_all(b"RIFF")?;
+    output.write_all(&(20 + format.len() as u32 + taken).to_le_bytes())?;
+    output.write_all(b"WAVEfmt ")?;
+    output.write_all(&(format.len() as u32).to_le_bytes())?;
+    output.write_all(&format)?;
+    output.write_all(b"data")?;
+    output.write_all(&taken.to_le_bytes())?;
+    io::copy(&mut input.take(u64::from(taken)), &mut output)?;
+    output.flush()
 }
 
 /// An error is only worth its text if the export was not cancelled.
@@ -769,7 +817,7 @@ fn export_frames(
     }
 
     // Images get the sound in a file beside them. GIF and WebP cannot have any.
-    let audio = (config.retain_audio && config.format.supports_audio()).then(|| audio_file(sequence)).flatten();
+    let audio = (config.retain_audio && config.format.supports_audio()).then(|| audio_file(sequence)).transpose()?.flatten();
 
     // Declared before the encoder, which has to close the file first.
     let pipe_yuv420p = is_video && config.format.uses_yuv420p_pipe();
@@ -1015,7 +1063,10 @@ fn export_frames(
     if !is_video {
         if let Some((audio_path, _)) = &audio {
             let companion_audio = config.output_dir.join(format!("{}.wav", config.filename));
-            let _ = fs::copy(audio_path, companion_audio);
+            let whole = config.start_frame == 0 && config.end_frame + 1 == count;
+            let cut = (!whole).then(|| (config.start_frame as f64 / f64::from(fps), total as f64 / f64::from(fps)));
+            save_sound(audio_path, &companion_audio, cut)
+                .map_err(|e| format!("Could not save the sound as {} ({e})", companion_audio.display()))?;
         }
     }
     let mut images = (!is_video).then(|| {
@@ -1925,6 +1976,21 @@ mod tests {
         assert_eq!(pick(ExportSpeed::Small, false, (1280, 720)), Ok(Some(nvenc)));
         assert_eq!(pick(ExportSpeed::Balanced, true, (128, 128)), Ok(None));
         assert!(pick(ExportSpeed::Balanced, false, (128, 128)).is_err());
+    }
+
+    #[test]
+    fn the_sound_of_pictures_covers_the_exported_frames_or_fails() {
+        let (folder, source) = (folder("sound"), demo(48));
+        let config = ExportConfig { retain_audio: true, ..config(&folder, ExportFormat::PngSequence, 12..=23) };
+        assert_eq!(last_event(&start_export(Arc::clone(&source), config.clone()).unwrap()).error, None);
+        let whole = source.audio_info().unwrap().wav_bytes.clone().unwrap();
+        let sound = fs::read(folder.join("shot.wav")).unwrap();
+        // Half a second from half a second on, with 4 bytes for each of 48000 samples.
+        assert_eq!(sound[44..], whole[44 + 96_000..44 + 192_000]);
+        fs::remove_file(folder.join("shot.wav")).unwrap();
+        fs::create_dir(folder.join("shot.wav")).unwrap();
+        assert!(last_event(&start_export(source, config).unwrap()).error.unwrap().contains("sound"));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
