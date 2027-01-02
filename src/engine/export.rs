@@ -610,6 +610,25 @@ impl Report {
     }
 }
 
+/// The hardware encoder to use, or `None` for the software encoder. Some copies
+/// of FFmpeg have no software encoder, and then any speed needs the hardware.
+fn pick_hardware(
+    speed: ExportSpeed, software: bool, (width, height): (u32, u32), find: impl FnOnce() -> Option<Hardware>,
+) -> Result<Option<Hardware>, String> {
+    if software && speed == ExportSpeed::Small {
+        return Ok(None);
+    }
+    let found = find();
+    let fits = found.filter(|hw| hw.encoder.supports_dimensions(width, height));
+    match (found, fits) {
+        (Some(hw), None) if !software => Err(format!(
+            "Your copy of FFmpeg can only make this format with {}, which does not take {width} × {height} px. Update FFmpeg, or choose another format or size",
+            hw.encoder.name(),
+        )),
+        _ => Ok(fits),
+    }
+}
+
 /// A file that is deleted however the export ends.
 struct TemporaryFile(PathBuf);
 
@@ -817,11 +836,10 @@ fn export_frames(
         }
 
         let options = config.options;
-        let pick_hw = |codec: VideoCodec| {
-            (options.speed != ExportSpeed::Small)
-                .then(|| hardware_encoder(codec))
-                .flatten()
-                .filter(|hw| hw.encoder.supports_dimensions(pipe_w, pipe_h))
+        let software = config.format.encoder_name().is_none_or(super::ffmpeg::has_encoder);
+        let hardware = match config.format.video_codec() {
+            Some(codec) => pick_hardware(options.speed, software, (pipe_w, pipe_h), || hardware_encoder(codec))?,
+            None => None,
         };
         let push_hw_args = |cmd: &mut Command, hw: Hardware, q: ExportQuality, s: ExportSpeed| {
             let fast = s == ExportSpeed::Fast;
@@ -880,7 +898,7 @@ fn export_frames(
                 if !vf_parts.is_empty() {
                     cmd.arg("-vf").arg(vf_parts.join(","));
                 }
-                if let Some(hw) = pick_hw(VideoCodec::H264) {
+                if let Some(hw) = hardware {
                     push_hw_args(&mut cmd, hw, options.quality, options.speed);
                 } else {
                     let crf = match options.quality {
@@ -906,7 +924,7 @@ fn export_frames(
                 if !vf_parts.is_empty() {
                     cmd.arg("-vf").arg(vf_parts.join(","));
                 }
-                if let Some(hw) = pick_hw(VideoCodec::H265) {
+                if let Some(hw) = hardware {
                     push_hw_args(&mut cmd, hw, options.quality, options.speed);
                 } else {
                     let crf = match options.quality {
@@ -936,7 +954,7 @@ fn export_frames(
                 if !vf_parts.is_empty() {
                     cmd.arg("-vf").arg(vf_parts.join(","));
                 }
-                if let Some(hw) = pick_hw(VideoCodec::Av1) {
+                if let Some(hw) = hardware {
                     push_hw_args(&mut cmd, hw, options.quality, options.speed);
                 } else {
                     let crf = match options.quality {
@@ -1897,6 +1915,16 @@ mod tests {
             assert_eq!(last_event(&start_export(Arc::clone(&source), okay).unwrap()).error, None);
         }
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn hardware_stands_in_for_a_missing_software_encoder() {
+        let nvenc = Hardware { encoder: HardwareEncoder::H264Nvenc, extra: &[] };
+        let pick = |speed, software, size| pick_hardware(speed, software, size, || Some(nvenc));
+        assert_eq!(pick(ExportSpeed::Small, true, (1280, 720)), Ok(None));
+        assert_eq!(pick(ExportSpeed::Small, false, (1280, 720)), Ok(Some(nvenc)));
+        assert_eq!(pick(ExportSpeed::Balanced, true, (128, 128)), Ok(None));
+        assert!(pick(ExportSpeed::Balanced, false, (128, 128)).is_err());
     }
 
     #[test]
