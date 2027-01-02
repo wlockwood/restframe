@@ -126,7 +126,7 @@ impl FramePicker {
         Self { step: (f64::from(source_fps) / f64::from(out_fps)).max(1.0), taken: 0 }
     }
 
-    fn source_of(&self, number: usize) -> usize {
+    pub(super) fn source_of(&self, number: usize) -> usize {
         (number as f64 * self.step).round() as usize
     }
 

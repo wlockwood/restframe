@@ -263,6 +263,7 @@ Switch to **Border Fill (experimental)** for rotation, zoom, temporal search, wi
 - **Video Files**: Open MP4, MOV, MKV, AVI, WebM with automatic audio stream extraction and asynchronous background decoding.
 - **Image Sequences**: Open folders of numbered PNG, JPEG, TIFF, or OpenEXR frames with an in-RAM LRU cache. Photos are turned upright as the EXIF tag of the first one says. The exported ones must all be the same size.
 - **Built-in Demo**: Launches with a synthetic animated moving sequence when no footage is loaded.
+- **Export preview**. Open **Export** to adjust quality, encoding speed, maximum size and frame rate under **Output options**. **Preview export** loops the first 30 output frames of the selected range or trimmed loop, without sound. Changing a setting prepares a fresh sample. Press Space to pause and use the arrow keys to inspect frames. Turn off the preview to return to the editor view. The sample uses the selected encoder and scales playback to at most 1024 pixels on the longer side. Compression can vary slightly in a longer video.
 - **Batch Sequence & Video Exporter**: An export never replaces a file it is made from. It stops with an error instead.
   - **Animated GIF (`.gif`)**: One palette for the whole clip, chosen from a sample of its frames. Frames are compressed in parallel, and pixels that hardly change are not stored again. At most 50 fps, because browsers slow down faster GIFs.
   - **Animated WebP (`.webp`)**: Full color and see-through areas, in smaller files than GIF.

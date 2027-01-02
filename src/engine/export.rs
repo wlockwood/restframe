@@ -368,7 +368,7 @@ impl ExportOptions {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExportConfig {
     pub output_dir: PathBuf,
     pub filename: String,
@@ -583,6 +583,7 @@ fn run_export(
     setup: Option<Arc<SharedSetup>>,
 ) -> bool {
     let mut report = Report {
+        sample: false,
         sender: progress_tx,
         started: Instant::now(),
         written: 0,
@@ -600,6 +601,7 @@ fn run_export(
 
 /// What the window or the command line hears about an export.
 struct Report {
+    sample: bool,
     sender: Sender<ExportProgress>,
     started: Instant,
     written: usize,
@@ -630,6 +632,42 @@ fn pick_hardware(
             hw.encoder.name(),
         )),
         _ => Ok(fits),
+    }
+}
+
+/// Encode a silent sample in isolation. Keep the directory alive through decoding.
+#[cfg(feature = "gui")]
+pub fn export_sample(
+    sequence: &Arc<MediaSequence>,
+    mut config: ExportConfig,
+    setup: Arc<SharedSetup>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(tempfile::TempDir, f32), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    config.output_dir = dir.path().to_owned();
+    config.filename = "sample".into();
+    config.retain_audio = false;
+    if config.start_frame > config.end_frame {
+        return Err("Empty sample range".into());
+    }
+    let timing = Arc::new(Progress::new(export_plan(sequence, &config)));
+    let counter = config.format.is_video().then(|| Arc::new(AtomicUsize::new(0)));
+    let fps = config.output_fps(sequence.fps());
+    let mut report = Report {
+        sample: true, sender: crossbeam_channel::unbounded().0,
+        started: Instant::now(), written: 0, total: 0,
+    };
+    export_frames(sequence, config, cancel, &mut report, &timing, counter, Some(setup))?;
+    Ok((dir, fps))
+}
+
+impl ExportConfig {
+    fn output_fps(&self, fps: f32) -> f32 {
+        match self.format {
+            ExportFormat::Gif => self.options.fps_cap.effective(fps).min(gif::MAX_FPS),
+            _ if self.format.is_video() => self.options.fps_cap.effective(fps),
+            _ => fps,
+        }
     }
 }
 
@@ -803,16 +841,20 @@ fn export_frames(
         || (sequence.width(),sequence.height()), |fb| (fb.width,fb.height));
     let fps = sequence.fps();
 
-    let total = report.total;
+    let full_total = report.total;
     let (out_w, out_h) = config.options.scaled_dimensions(width, height, is_video);
     let scaled = (out_w, out_h) != (width, height);
     let is_animation = matches!(config.format, ExportFormat::Gif | ExportFormat::Webp);
-    let out_fps = match config.format {
-        ExportFormat::Gif => config.options.fps_cap.effective(fps).min(gif::MAX_FPS),
-        _ if is_video => config.options.fps_cap.effective(fps),
-        _ => fps,
-    };
+    let out_fps = config.output_fps(fps);
     let cap_fps = is_video && out_fps < fps - 0.05;
+    // Limit after loop selection and count output frames, including decimation.
+    let mut picker = FramePicker::new(fps, out_fps);
+    if report.sample {
+        let span = if cap_fps { picker.source_of(29).saturating_add(1) } else { 30 };
+        report.total = full_total.min(span);
+        config.end_frame = config.start_frame + report.total - 1;
+    }
+    let total = report.total;
 
     if is_video && !config.format.is_available() {
         let encoder = config.format.encoder_name().unwrap_or("required encoder");
@@ -1110,15 +1152,15 @@ fn export_frames(
     let mut yuv_master = Vec::new();
     let mut has_yuv_master = false;
     let mut last_packed_serial: Option<u64> = None;
-    let mut picker = FramePicker::new(fps, out_fps);
     let mut animation = match (&partial, &encoded_frames) {
         (Some(partial), Some(counter)) if is_animation => {
             let (path, size, counter) = (partial.file.path(), (out_w, out_h), Arc::clone(counter));
             Some(if config.format == ExportFormat::Gif {
                 let mut palette = PaletteBuilder::new(config.options.quality);
-                let samples = gif::SAMPLES.min(total);
+                // Use the same global palette even for a short sample.
+                let samples = gif::SAMPLES.min(full_total);
                 for sample in 1..=samples {
-                    let index = config.start_frame + sample * total / samples - 1;
+                    let index = config.start_frame + sample * full_total / samples - 1;
                     let frame = render_frame_ref(index, sequence.as_ref(), &config.params, &mut scratch, Some(cancel_flag))
                         .ok_or_else(|| format!("Failed to render frame {index}"))?;
                     palette.add(&frame);
@@ -2355,6 +2397,7 @@ mod tests {
         assert_eq!(last_event(&handle).error, None);
         for phase in handle.timing.snapshot().unwrap().phases {
             assert_eq!(phase.skipped, phase.stage.setup(), "{:?}", phase.stage);
+            assert_eq!(phase.reused, phase.stage.setup(), "{:?}", phase.stage);
         }
         let mut alone = PipelineScratch::default();
         for index in 0..12 {
