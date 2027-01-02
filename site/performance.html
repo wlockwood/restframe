@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Performance · Restframe</title>
+  <meta name="description" content="The choices that make Restframe faster or keep it within memory, what each one gets you, and what it costs.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Performance · Restframe">
+  <meta property="og:description" content="The choices that make Restframe faster or keep it within memory, what each one gets you, and what it costs.">
+  <meta property="og:site_name" content="Restframe">
+  <!-- The deploy workflow replaces __SITE_URL__ with the address of the site. -->
+  <link rel="canonical" href="__SITE_URL__/performance.html">
+  <meta property="og:url" content="__SITE_URL__/performance.html">
+  <meta property="og:image" content="__SITE_URL__/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Restframe: hold the world still, let the frame move">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f5f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0d14" media="(prefers-color-scheme: dark)">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="./">
+        <!-- The mark from assets/restframe-logo.svg, with heavier lines for this size.
+             The still frame uses the text color so it shows in light and dark themes. -->
+        <svg viewBox="2 8 144 92" width="50" height="32" fill="none" aria-hidden="true">
+          <path d="M12 14v12M6 20h12M136 14v12M130 20h12M12 82v12M6 88h12M136 82v12M130 88h12" stroke="currentColor" stroke-width="3" stroke-linecap="round" opacity="0.6"/>
+          <rect x="22" y="28" width="104" height="52" stroke="currentColor" stroke-width="5.5"/>
+          <rect x="22" y="28" width="104" height="52" stroke="#6366f1" stroke-width="5.5" transform="rotate(-7.5 74 54)"/>
+        </svg>
+        Restframe
+      </a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="./">Overview</a></li>
+          <li><a href="how-it-works.html">How it works</a></li>
+          <li><a href="performance.html" aria-current="page">Performance</a></li>
+          <li><a href="start.html">Getting started</a></li>
+          <li data-repo hidden><a>Source code</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <section class="first" aria-labelledby="title">
+      <h1 id="title">Performance choices</h1>
+      <p class="lede">Restframe handles every frame of a shot, often several times. These are the choices that keep that quick and within memory, and what each one costs.</p>
+      <p>This page is about making panogifs. The timings quoted come from single test computers, so take them as examples rather than promises. Choices without a figure have no published measurement.</p>
+    </section>
+
+    <section id="yours" aria-labelledby="yours-title">
+      <h2 id="yours-title">If you want it faster</h2>
+      <dl class="sheet">
+        <div><dt>Lower the input frame rate</dt><dd><a href="phases/decode.html#frame-rate"><code>--fps</code></a> speeds up everything after unpacking. Bigger jumps between frames make the camera harder to follow.</dd></div>
+        <div><dt>Limit the output frame rate</dt><dd><a href="phases/finalize.html#output">Frame rate</a> saves drawing and encoding, but not tracking.</dd></div>
+        <div><dt>Limit the output size</dt><dd><a href="phases/finalize.html#output">Max size</a> saves encoding time. The panorama is still built and drawn at full size.</dd></div>
+        <div><dt>Choose MP4</dt><dd>GIF and WebP take more work than video, and hardware encoders help only with video.</dd></div>
+        <div><dt>Skip the AI</dt><dd>On a computer without a usable graphics processor, choose the KLT <a href="phases/track.html#solver">solver</a> and the Medoid <a href="phases/panorama.html#canvas">canvas</a>. Difficult footage may then track worse, and people are harder to keep out of the background.</dd></div>
+        <div><dt>Measure your computer</dt><dd><code>restframe-cli --benchmark</code> times the CPU, graphics processor, memory and disk in about 30 seconds.</dd></div>
+      </dl>
+    </section>
+
+    <section id="decode" aria-labelledby="decode-title">
+      <h2 id="decode-title">Reading the video</h2>
+      <div class="setting" id="unpack">
+        <h3>Unpack every frame to disk first</h3>
+        <p>FFmpeg writes each frame to your temporary folder as its own picture, in a lightly compressed form that is quick to write and read.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Any frame can be opened right away. Later phases jump around the shot, which a compressed video is bad at.</dd></div>
+          <div><dt>You give up</dt><dd>Disk space. A long or 4K clip can need tens of gigabytes. The <a href="phases/decode.html#temporary-folder">temporary folder</a> can be moved to a bigger drive.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="gray">
+        <h3>Track on a small gray copy</h3>
+        <p>FFmpeg makes a second, gray copy of each frame while unpacking. It is halved as often as its longer side stays at least 480 pixels, so a 1920 × 1080 video is tracked at 480 × 270.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Much less to read and compare in every tracking step. Portrait and landscape video cost the same.</dd></div>
+          <div><dt>You give up</dt><dd>Fine detail. Very small or faint features are lost, and the camera position is measured less finely than the full picture would allow.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="read-ahead">
+        <h3>Keep frames in memory and read ahead</h3>
+        <p>Restframe keeps recently used frames, up to about 1.5 GB of full-size ones and 512 MB of gray ones. While exporting, it reads the next frames in the background.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Fewer reads from disk, and drawing rarely has to wait for one.</dd></div>
+          <div><dt>You give up</dt><dd>Memory. A clip too long to fit is read from disk more than once.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="camera" aria-labelledby="camera-title">
+      <h2 id="camera-title">Following the camera</h2>
+      <div class="setting" id="keyframes">
+        <h3>Run the AI on a few frames only</h3>
+        <p>With AI matching, the slow AI step runs on about one frame in eight, and more often where tracking struggles. A fast point tracker follows the frames in between.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Most of the accuracy of AI matching at a fraction of the time.</dd></div>
+          <div><dt>You give up</dt><dd>Frames in between rely on the simpler tracker, which blur, flashes and repeating patterns can mislead.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="revisits">
+        <h3>Look for revisits in a short list</h3>
+        <p>Comparing every frame with every other one takes far too long. Restframe compares a selection of key frames with their neighbors, and with up to three earlier ones that look alike in a tiny thumbnail.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Skipping close key frames and reusing their AI results halved this phase, from 48 to 24 seconds, on a 442-frame clip on a CPU.</dd></div>
+          <div><dt>You give up</dt><dd>A return to an earlier view can be missed, above all if the light has changed. The background may then appear twice, slightly offset.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="ai-devices">
+        <h3>Use the graphics card for AI, and check that it helps</h3>
+        <p>The AI models run on a graphics processor where one works, and on the CPU otherwise. Some graphics processors, mostly in tablets, are slower than the CPU. Restframe times a slow one against the CPU and keeps the faster, separately for each model.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>In one test, a 150-frame 720 × 1280 export with SuperPoint took 5.5 seconds with an RTX 4070 Ti using CUDA and 15.5 seconds on a Ryzen 9 9950X.</dd></div>
+          <div><dt>You give up</dt><dd>A few extra runs for the comparison, and results that differ in speed from computer to computer. CUDA needs <a href="start.html#ml">files you install yourself</a>.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="ai-cores">
+        <h3>Do not use every CPU core for AI</h3>
+        <p>On the CPU, the models use three quarters of the physical cores, at least 2 and at most 12. You can set the number in Settings.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Room for the rest of the work and for your other programs. More threads are not always faster.</dd></div>
+          <div><dt>You give up</dt><dd>The rule was tuned on one 16-core computer. Yours may be quicker with another number.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="panorama" aria-labelledby="panorama-title">
+      <h2 id="panorama-title">Building the panorama</h2>
+      <div class="setting" id="samples">
+        <h3>Judge the background from a sample of frames</h3>
+        <p>To decide what color the background is, Restframe compares up to 31 frames spread over the shot, and adds more for parts that only a few of them show. The memory for these samples has a fixed limit, so large frames can mean fewer of them.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Memory and time that do not keep growing with the length of the clip.</dd></div>
+          <div><dt>You give up</dt><dd>Something that stays put through many of the samples can be left in the background.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="canvas-limit">
+        <h3>Limit the size of the panorama</h3>
+        <p>The panorama is kept in memory, and is limited to 2 GB.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>A very wide pan cannot use up all the memory of your computer.</dd></div>
+          <div><dt>You give up</dt><dd>A panorama over the limit is shrunk, so it has less detail than your video. The app shows when this happens.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="thumbnails">
+        <h3>Find the loop on thumbnails</h3>
+        <p><a href="phases/loop.html">Trim for loop</a> compares small copies of the finished frames.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Every possible start can be compared with every possible end.</dd></div>
+          <div><dt>You give up</dt><dd>A mismatch in very fine detail may not count against a loop.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="render" aria-labelledby="render-title">
+      <h2 id="render-title">Drawing and saving</h2>
+      <div class="setting" id="dirty">
+        <h3>Redraw only what changed</h3>
+        <p>From one frame to the next, most of a panogif stands still. Restframe redraws, resizes and converts only the areas around the old and new live frame and the newly revealed scenery.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Much less work per frame when the live frame is small compared with the panorama. The result is the same, pixel for pixel, as drawing everything.</dd></div>
+          <div><dt>You give up</dt><dd>Extra memory for the previous picture. The gain is small when the live frame fills most of the canvas.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="drop-first">
+        <h3>Skip frames before drawing them</h3>
+        <p>With a frame rate limit, the frames that will not be saved are never drawn.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>At half the frame rate, about half the drawing and encoding.</dd></div>
+          <div><dt>You give up</dt><dd>Less smooth motion. This is the price of the limit itself.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="hardware">
+        <h3>Use the graphics card to encode MP4</h3>
+        <p>If FFmpeg can use a hardware video encoder, Restframe does, unless you choose the <code>small</code> encoding speed.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Encoding that leaves the CPU free to draw frames, and is usually much quicker.</dd></div>
+          <div><dt>You give up</dt><dd>Larger H.264 and H.265 files than the software encoders make. Hardware also has size limits: 4096 pixels a side for H.264, and 8192 for H.265 and AV1. Larger pictures are encoded on the CPU. Set <code>RESTFRAME_NO_HW_ENCODE=1</code> to turn the hardware off.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="side-by-side">
+        <h3>Encode while drawing, several frames at once</h3>
+        <p>Frames are passed on to be encoded while the next ones are drawn. GIF, WebP and picture sequences are compressed on several cores.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Little waiting after the last frame is drawn.</dd></div>
+          <div><dt>You give up</dt><dd>More memory for the frames waiting their turn. WebP is cut into pieces of 16 frames, which makes the file 1 or 2% larger. A WebP with see-through areas cannot be cut, and is encoded on one core.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="gif-palette">
+        <h3>Choose GIF colors from 16 frames</h3>
+        <p>A GIF gets one set of colors, picked from frames spread over the clip before the first one is saved. Pixels that hardly change are not stored again.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Frames can be compressed as they are drawn, without keeping the whole clip, and the file is smaller.</dd></div>
+          <div><dt>You give up</dt><dd>A color that appears only briefly, such as a flash, may come out less true. Very slight changes are not shown.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="app" aria-labelledby="app-title">
+      <h2 id="app-title">In the app</h2>
+      <div class="setting" id="previews">
+        <h3>Make previews small</h3>
+        <p>Frames prepared for playback are at most 720 pixels on the longer side and are stored compressed, up to 384 MiB.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Smooth playback of far more frames than would fit at full size.</dd></div>
+          <div><dt>You give up</dt><dd>Playback is softer than the export, and a long clip may not fit all at once.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="reuse">
+        <h3>Let exports reuse the preview’s work</h3>
+        <p>An export uses the camera path, panorama, subject and loop that the preview has already worked out.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>The slowest phases run once, not twice.</dd></div>
+          <div><dt>You give up</dt><dd>Memory to hold them. Batches and the command line start from nothing each time.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="priority">
+        <h3>Run at a lower priority</h3>
+        <p>Restframe and the FFmpeg programs it starts ask the system to serve other programs first.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Your computer stays responsive during an export.</dd></div>
+          <div><dt>You give up</dt><dd>Exports take longer while something else is busy.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <section id="build" aria-labelledby="build-title">
+      <h2 id="build-title">How the program is built</h2>
+      <div class="setting" id="release">
+        <h3>Optimize the program as a whole</h3>
+        <p>Release builds are compiled as one unit with full optimization. The plugin install scripts also target processors from about 2009 on (<code>x86-64-v2</code>).</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>Faster image processing.</dd></div>
+          <div><dt>You give up</dt><dd>Building from source takes longer. A plugin built by those scripts will not run on very old processors.</dd></div>
+        </dl>
+      </div>
+      <div class="setting" id="cpu-pixels">
+        <h3>Draw on the CPU</h3>
+        <p>Only the AI models and video encoding use the graphics card. The panorama and the frames are made on the CPU, on many cores.</p>
+        <dl class="sheet trade">
+          <div><dt>You get</dt><dd>One version of the drawing code, which gives the same picture on any computer.</dd></div>
+          <div><dt>You give up</dt><dd>Large panoramas draw more slowly than they could on a graphics card.</dd></div>
+        </dl>
+      </div>
+    </section>
+
+    <nav class="pager" aria-label="Related pages">
+      <a href="how-it-works.html">← How it works</a>
+      <a href="start.html">Getting started →</a>
+    </nav>
+  </main>
+
+  <footer>
+    <div class="wrap"><a href="./">Back to the overview</a> <span data-repo hidden>· <a>Source code</a></span></div>
+  </footer>
+
+  <script src="config.js"></script>
+  <script src="site.js"></script>
+</body>
+</html>

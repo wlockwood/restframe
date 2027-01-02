@@ -89,6 +89,7 @@ section.first { border-top: 0; padding-top: 0; }
 .sheet > div:last-child { border-bottom: 0; }
 .sheet dt { font: 700 0.95rem/1.6 var(--mono); }
 .sheet dd { margin: 0; }
+.trade > div { grid-template-columns: minmax(0, 8rem) minmax(0, 1fr); padding-block: 0.6rem; }
 @media (max-width: 40rem) { .sheet > div { grid-template-columns: minmax(0, 1fr); } }
 
 .experimental { border: 2px dashed var(--accent); padding: 1.25rem; }
