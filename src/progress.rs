@@ -85,7 +85,6 @@ struct Phase {
     visited: bool,
     complete: bool,
     skipped: bool,
-    reused: bool,
 }
 
 impl From<PhasePlan> for Phase {
@@ -99,7 +98,6 @@ impl From<PhasePlan> for Phase {
             visited: false,
             complete: false,
             skipped: false,
-            reused: false,
         }
     }
 }
@@ -136,7 +134,6 @@ impl Run {
             }
             phase.visited = true;
             phase.skipped = false;
-            phase.reused = false;
             phase.complete = false;
             self.active = Some((index, now));
         }
@@ -186,8 +183,6 @@ pub struct PhaseProgress {
     pub active: bool,
     pub complete: bool,
     pub skipped: bool,
-    /// This step was skipped because its result was already available.
-    pub reused: bool,
 }
 
 pub struct ProgressSnapshot {
@@ -259,7 +254,6 @@ impl Progress {
         for phase in &mut run.phases {
             if stages.contains(&phase.plan.stage) && !phase.visited {
                 phase.skipped = true;
-                phase.reused = true;
             }
         }
     }
@@ -384,7 +378,6 @@ impl Progress {
                     remaining: estimate(phase, elapsed, complete, finished, speed_adjustment),
                     active: active_for.is_some(),
                     complete,
-                    reused: phase.reused,
                     skipped: phase.skipped || (finished && run.success && !phase.visited),
                 }
             })
@@ -606,7 +599,7 @@ mod tests {
         progress.set(Stage::Panorama, 5, 20);
         progress.reuse(&[Stage::Tracking, Stage::Panorama]);
         let run = progress.snapshot().unwrap();
-        assert!(run.phases[0].skipped && run.phases[0].reused);
+        assert!(run.phases[0].skipped);
         assert!(!run.phases[1].skipped);
         assert_eq!(run.phases[1].done, 5);
     }
@@ -619,8 +612,7 @@ mod tests {
         ]);
         progress.enter(Stage::Rendering);
         progress.frame_ready();
-        let run = progress.snapshot().unwrap();
-        assert!(run.phases[0].skipped && !run.phases[0].reused);
+        assert!(progress.snapshot().unwrap().phases[0].skipped);
         progress.finish(false);
         progress.advance(Stage::Rendering);
         let run = progress.snapshot().unwrap();

@@ -81,8 +81,8 @@ pub(crate) fn show_output_options(
         format!("Output options · {}", options.summary())
     };
     egui::CollapsingHeader::new(title)
-        .id_salt((salt, "encoding_options"))
-        .default_open(salt == "export")
+        .id_salt((salt, "output_options"))
+        .default_open(false)
         .show(ui, |ui| {
             ui.add_space(2.0);
             egui::Grid::new((salt, "output_options_grid"))

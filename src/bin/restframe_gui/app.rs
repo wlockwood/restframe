@@ -198,66 +198,16 @@ pub(crate) fn time_text(time: std::time::Duration) -> String {
     }
 }
 
-// The worker alternates between these two stages for every frame.
-fn export_stage_label(active: Option<Stage>) -> &'static str {
-    match active {
-        Some(Stage::Rendering | Stage::Writing) => "Render and write frames",
-        Some(stage) => stage.label(),
-        None => "Preparing",
-    }
-}
-
-fn export_metrics(
-    ui: &mut egui::Ui,
-    total: usize,
-    written: usize,
-    encoded_and_rendered: Option<(usize, usize)>,
-    elapsed: std::time::Duration,
-    estimate: Option<(f64, std::time::Duration)>,
-) {
-    ui.horizontal_wrapped(|ui| {
-        // Wrap whole metrics and reserve the digits they'll need at the end.
-        let mut metric = |text: String| {
-            ui.add(egui::Label::new(egui::RichText::new(text).monospace()).extend());
-        };
-        let width = total.to_string().len();
-        if let Some((encoded, rendered)) = encoded_and_rendered {
-            metric(format!("{:width$}/{total} encoded", encoded.min(total)));
-            metric(format!("{:width$}/{total} rendered", rendered.min(total)));
-        } else {
-            metric(format!("{written:width$}/{total} frames written"));
-        }
-        let elapsed = time_text(elapsed);
-        if let Some((position, remaining)) = estimate {
-            metric(format!("{:3.0}%", (position * 100.0).floor()));
-            metric(format!("{elapsed:>7} elapsed"));
-            metric(format!("ETA {:<7}", time_text(remaining)));
-        } else {
-            metric(format!("{elapsed} elapsed"));
-        }
-    });
-}
-
 pub(crate) fn show_phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot) {
-    phase_rows(ui, title, run, None);
-}
-
-fn phase_rows(ui: &mut egui::Ui, title: &str, run: &ProgressSnapshot, reuse_tip: Option<&str>) {
     egui::CollapsingHeader::new(title)
         .default_open(true)
         .show(ui, |ui| {
             for phase in &run.phases {
-                let row = ui.scope(|ui| {
+                ui.scope(|ui| {
                     // Selectable text would keep the tooltip from showing.
                     ui.style_mut().interaction.selectable_labels = false;
                     show_phase_row(ui, phase, run.finished);
-                }).response;
-                let description = crate::tips::stage_text(phase.stage);
-                if let Some(reason) = reuse_tip.filter(|_| phase.reused) {
-                    row.tip(format!("{reason}\n\n{description}"));
-                } else {
-                    row.tip(description);
-                }
+                }).response.tip(crate::tips::stage_text(phase.stage));
             }
         })
         .header_response
@@ -1116,7 +1066,6 @@ pub struct RestframeGuiApp {
 
     // Export UI state
     show_export_panel: bool,
-    sample: crate::export_preview::Preview,
     /// When the export panel was last asked for, on egui's clock.
     export_called_at: Option<f64>,
     export_dir: PathBuf,
@@ -1280,7 +1229,6 @@ impl RestframeGuiApp {
             decode_wait: None,
             current_cancel_token: Arc::new(AtomicBool::new(false)),
             show_export_panel: false,
-            sample: crate::export_preview::Preview::new(),
             export_called_at: None,
             batch: BatchPanel::new(export_dir.clone()),
             show_batch_panel: false,
@@ -1566,25 +1514,6 @@ impl RestframeGuiApp {
                     &mut self.export_options,
                 );
 
-                let config = ExportConfig {
-                    output_dir: Default::default(),
-                    filename: String::new(),
-                    format: self.export_format,
-                    retain_audio: false,
-                    start_frame: if trimming { 0 } else { self.export_start },
-                    end_frame: if trimming { last } else { self.export_end },
-                    params: self.params,
-                    options: self.export_options,
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut self.sample.enabled, "Preview export")
-                        .tip("Loop the first 30 encoded frames without sound. The preview scales to 1024 px after encoding. Turn off to see the editor again.");
-                    if self.sample.enabled && !self.batch.is_running() {
-                        self.sample.update(ui.ctx(), seq, &self.setup, config.clone());
-                        ui.small(self.sample.status());
-                    }
-                });
-
                 let (est_frames, frames_estimated) = if trimming {
                     match self.loop_trim {
                         Some(found) => (found.frames(), false),
@@ -1648,8 +1577,12 @@ impl RestframeGuiApp {
                         let config = ExportConfig {
                             output_dir: self.export_dir.clone(),
                             filename: self.export_filename.clone(),
+                            format: self.export_format,
                             retain_audio: self.export_retain_audio,
-                            ..config
+                            start_frame: if trimming { 0 } else { self.export_start },
+                            end_frame: if trimming { last } else { self.export_end },
+                            params: self.params,
+                            options: self.export_options,
                         };
                         let folder = config.output_dir.clone();
                         let filename = if config.format.is_video() {
@@ -1715,35 +1648,41 @@ impl RestframeGuiApp {
         let complete = status.is_some_and(|status| status.is_complete && status.error.is_none());
         let running = self.export_handle.is_some();
         let cancelling = self.export_handle.as_ref().is_some_and(|handle| handle.cancel_flag.load(Ordering::Relaxed));
-        let title = if complete {
-            format!("Exported {}", job.filename)
-        } else if cancelling {
-            format!("Cancelling {}", job.filename)
-        } else if running {
-            let active = run.phases.iter().find(|phase| phase.active).map(|phase| phase.stage);
-            format!("Exporting {} · {}", job.filename, export_stage_label(active))
-        } else {
-            format!("Stopped exporting {}", job.filename)
-        };
-        ui.label(egui::RichText::new(title).strong());
-        if let Some(handle) = &self.export_handle {
-            let encoded = handle.encoded_frames().map(|count| {
-                let rendered = run.phases.iter().find(|phase| phase.stage == Stage::Rendering)
-                    .map_or(written, |phase| phase.done);
-                (count, rendered)
-            });
-            let estimate = (!cancelling).then_some((view.position, view.remaining));
-            export_metrics(ui, total, written, encoded, run.elapsed, estimate);
-        } else {
-            ui.monospace(format!("{} elapsed", time_text(run.elapsed)));
-        }
+        let active = run.phases.iter().find(|phase| phase.active);
+        ui.horizontal_wrapped(|ui| {
+            let title = if complete {
+                format!("Exported {}", job.filename)
+            } else if cancelling {
+                format!("Cancelling {}", job.filename)
+            } else if running {
+                format!("Exporting {} · {}", job.filename, active.map_or("Preparing", |phase| phase.stage.label()))
+            } else {
+                format!("Stopped exporting {}", job.filename)
+            };
+            ui.label(egui::RichText::new(title).strong());
+            if running {
+                let frames = if let Some(encoded) = self.export_handle.as_ref().and_then(ExportHandle::encoded_frames) {
+                    let rendered = run.phases.iter().find(|phase| phase.stage == Stage::Rendering)
+                        .map_or(written, |phase| phase.done);
+                    format!("{}/{total} encoded · {}/{total} rendered", encoded.min(total), rendered.min(total))
+                } else {
+                    format!("{written}/{total} frames written")
+                };
+                ui.label(frames);
+            }
+            let elapsed = time_text(run.elapsed);
+            let time = if running && !cancelling {
+                format!("{:.0}% · {elapsed} elapsed · ETA {}", (view.position * 100.0).floor(), time_text(view.remaining))
+            } else {
+                format!("{elapsed} elapsed")
+            };
+            ui.label(egui::RichText::new(time).monospace());
+        });
         if running || complete {
             job.progress.show_bar(ui, &view);
         }
         if show_phases {
-            phase_rows(ui, "Export phases", &run, Some(
-                "This step was already calculated for the preview. The export will reuse the result.",
-            ));
+            show_phase_rows(ui, "Export phases", &run);
         }
     }
 
@@ -2324,7 +2263,6 @@ impl RestframeGuiApp {
     /// The three loaders each carried their own copy of this, which is how the
     /// failure paths came to differ from one another.
     fn adopt_sequence(&mut self, seq: MediaSequence, fps: f32) {
-        self.sample.clear();
         let count = seq.frame_count();
         self.playback_fps = fps;
         self.params.rotation_degrees = self.source_rotation();
@@ -2449,7 +2387,6 @@ impl RestframeGuiApp {
     /// Show the export panel, and point it out: it is on the far side of the
     /// window from the toolbar. Asking again points it out again.
     fn open_export(&mut self, ctx: &egui::Context) {
-        self.set_playing(false);
         self.show_export_panel = true;
         self.export_called_at = Some(ctx.input(|i| i.time));
     }
@@ -2892,8 +2829,7 @@ impl RestframeGuiApp {
         // Input is read into plain values first and acted on afterwards, so
         // nothing reaches back into `ctx` while its input lock is held.
         if !ctx.wants_keyboard_input() {
-            let sample = self.sample.position();
-            let (current, total) = sample.unwrap_or_else(|| (self.current_frame, self.sequence.as_ref().map_or(0, |s| s.frame_count())));
+            let total = self.sequence.as_ref().map_or(0, |s| s.frame_count());
             let last = total.saturating_sub(1);
             let mut seek: Option<usize> = None;
             let mut toggle_play = false;
@@ -2920,10 +2856,10 @@ impl RestframeGuiApp {
                 toggle_crop = !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::C);
 
                 if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::Comma) {
-                    seek = Some(current.saturating_sub(step));
+                    seek = Some(self.current_frame.saturating_sub(step));
                 }
                 if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Period) {
-                    seek = Some((current + step).min(last));
+                    seek = Some((self.current_frame + step).min(last));
                 }
                 if i.key_pressed(Key::Home) {
                     seek = Some(0);
@@ -2967,9 +2903,7 @@ impl RestframeGuiApp {
             if accept && !self.show_settings {
                 self.end_cropping(Ending::Done);
             }
-            if toggle_play && sample.is_some() {
-                self.sample.toggle();
-            } else if toggle_play {
+            if toggle_play {
                 let now_playing = !self.is_playing;
                 self.set_playing(now_playing);
             }
@@ -2978,11 +2912,7 @@ impl RestframeGuiApp {
                 self.audio_player.set_muted(muted);
             }
             if let Some(frame) = seek {
-                if sample.is_some() {
-                    self.sample.seek(frame);
-                } else {
-                    self.seek_to(frame);
-                }
+                self.seek_to(frame);
             }
             if let Some(mode) = pick_view {
                 if !self.params.panogif && self.view_mode != mode {
@@ -3214,10 +3144,6 @@ impl RestframeGuiApp {
         // Bottom Timeline & Playback Panel
         egui::TopBottomPanel::bottom("bottom_panel").show(ctx, |ui| {
             ui.add_space(6.0);
-            if self.sample.position().is_some() {
-                self.sample.timeline(ui);
-                return;
-            }
             let seq_info = self.sequence.as_ref().map(|s| {
                 (s.frame_count(), s.audio_info().map(|a| a.codec.clone()))
             });
@@ -3964,14 +3890,6 @@ impl RestframeGuiApp {
                 });
             });
         self.point_out_export(ctx, side_panel.response.rect);
-        if self.sample.position().is_some() && self.is_playing {
-            self.set_playing(false);
-        }
-        if !self.show_export_panel || !self.sample.enabled || self.export_handle.is_some()
-            || self.batch.is_running() || self.sequence.is_none()
-        {
-            self.sample.clear();
-        }
 
         // Center Viewport Panel
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -4031,12 +3949,6 @@ impl RestframeGuiApp {
                 }
             }
 
-            if let Some(tex) = self.sample.frame(ctx) {
-                let bounds = image_rect(rect, tex.size_vec2(), self.zoom, self.pan);
-                self.fit_basis = Some((bounds.width() / self.zoom, tex.size_vec2().x));
-                painter.image(tex.id(), bounds, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-                return;
-            }
             if let Some(tex) = &self.result_texture {
                 let img_w = tex.size_vec2().x;
                 let img_h = tex.size_vec2().y;
@@ -4243,78 +4155,6 @@ impl RestframeGuiApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn export_metrics_stay_put_between_frames() {
-        use std::time::Duration;
-        assert_eq!(export_stage_label(Some(Stage::Rendering)), export_stage_label(Some(Stage::Writing)));
-        for width in [556.0, 340.0] {
-            let positions = |frame: usize, seconds: u64| {
-                let ctx = egui::Context::default();
-                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 100.0)));
-                let output = ctx.run(egui::RawInput { screen_rect, ..Default::default() }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        let estimate = (frame as f64 / 681.0, Duration::from_secs(100 - seconds));
-                        export_metrics(ui, 681, frame, Some((frame, frame + 3)), Duration::from_secs(seconds), Some(estimate));
-                    });
-                });
-                output.shapes.iter().filter_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) => Some(text.pos),
-                    _ => None,
-                }).collect::<Vec<_>>()
-            };
-            let early = positions(9, 5);
-            assert_eq!(early.len(), 5);
-            assert_eq!(early, positions(124, 61));
-        }
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    fn export_preview_updates_with_the_controls() {
-        use restframe::engine::export::ExportQuality;
-        let ctx = egui::Context::default();
-        let mut hover = Hover { app: RestframeGuiApp::new_with_context(&ctx, None), ctx, time: 0.0 };
-        hover.app.params.panogif = false;
-        hover.app.adopt_sequence(MediaSequence::Demo(ImageSequence::synthetic_demo(192, 108, 10)), 24.0);
-        hover.app.open_export(&hover.ctx);
-        hover.app.export_format = ExportFormat::JpegSequence;
-        let mut raster = crate::raster::Raster::default();
-        for (quality, end) in [(ExportQuality::Compact, 9), (ExportQuality::High, 3)] {
-            hover.app.export_options.quality = quality;
-            hover.app.export_end = end;
-            let started = Instant::now();
-            let first = hover.frame_of(vec![]);
-            raster.update(&first.textures_delta);
-            assert!(hover.app.sample.frame(&hover.ctx).is_none());
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                let output = hover.frame_of(vec![]);
-                raster.update(&output.textures_delta);
-                let status = hover.app.sample.status();
-                assert!(started.elapsed().as_secs() < 60 && !status.contains("unavailable"), "{status}");
-                if hover.app.sample.frame(&hover.ctx).is_none() { continue; }
-                assert!(status.starts_with(&format!("{} frames", end + 1)), "{status}");
-                let output = hover.frame_of(vec![]);
-                raster.update(&output.textures_delta);
-                for field in ["Quality", "Speed", "Max size", "Frame rate"] {
-                    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == field)), "{field}");
-                }
-                if let Some(folder) = std::env::var_os("RESTFRAME_VIEW_DIR") {
-                    let shapes = hover.ctx.tessellate(output.shapes, output.pixels_per_point);
-                    raster.draw(&shapes, (1360, 1100)).save(PathBuf::from(folder).join(format!("preview-{end}.png"))).unwrap();
-                }
-                hover.press(egui::Key::End);
-                assert_eq!(hover.app.sample.position(), Some((end, end + 1)));
-                hover.press(egui::Key::ArrowLeft);
-                assert_eq!(hover.app.sample.position(), Some((end - 1, end + 1)));
-                break;
-            }
-        }
-        hover.app.show_export_panel = false;
-        hover.frame_of(vec![]);
-        assert!(hover.app.sample.frame(&hover.ctx).is_none());
-    }
 
     #[test]
     fn opening_export_and_drag_hover_keep_the_editor_visible() {
@@ -5112,36 +4952,6 @@ mod tests {
                 assert!(found.iter().any(|text| text == expected), "{place}: the {spot} of {stage:?} shows {found:?}");
             }
         }
-    }
-
-    #[test]
-    #[cfg(debug_assertions)]
-    fn skipped_export_tooltip_explains_preview_reuse() {
-        let mut hover = Hover::new();
-        let progress = Arc::new(Progress::new(vec![
-            PhasePlan::new(Stage::Tracking, 100, 0.01),
-            PhasePlan::new(Stage::Rendering, 100, 0.01),
-        ]));
-        progress.reuse(&[Stage::Tracking]);
-        progress.set(Stage::Rendering, 5, 100);
-        hover.app.show_export_panel = true;
-        hover.app.export_progress = Some(ExportProgress {
-            current: 5, total: 100, fps: 0.0, is_complete: false, error: None,
-        });
-        hover.app.export_run = Some(ExportRun {
-            filename: "clip.mp4".into(), folder: PathBuf::new(), total: 100, progress: TrackedJob::new(&progress),
-        });
-        hover.frame(vec![]);
-        let skipped = hover.frame(vec![]).shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.job.text == "Skipped" => Some(text.visual_bounding_rect().center()),
-            _ => None,
-        }).expect("skipped tracking step");
-        hover.frame(vec![egui::Event::PointerMoved(skipped)]);
-        hover.frame(vec![]);
-        assert!(hover.frame(vec![]).shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.job.text.contains("preview. The export will reuse")
-                && text.galley.job.text.contains(crate::tips::stage_text(Stage::Tracking))
-        )));
     }
 
     #[test]

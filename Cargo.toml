@@ -67,10 +67,6 @@ features = ["accesskit", "default_fonts", "glow", "persistence"]
 version = "0.29"
 optional = true
 
-[dependencies.tempfile]
-version = "3"
-optional = true
-
 [dependencies.image]
 version = "0.25.4"
 optional = true
@@ -124,7 +120,7 @@ default = ["ml"]
 ml = ["cli", "dep:ort", "dep:libloading", "dep:sha2", "dep:flate2"]
 glam-interop = ["dep:glam"]
 cli = ["dep:image", "dep:gif", "dep:crossbeam-channel", "dep:ctrlc", "dep:num_cpus"]
-gui = ["cli", "dep:tempfile", "image/gif", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]
+gui = ["cli", "dep:eframe", "dep:egui", "dep:rfd", "dep:rodio", "dep:serde"]
 
 [[bin]]
 name = "restframe-cli"
