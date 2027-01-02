@@ -78,6 +78,15 @@ function RestframeRun.unusedPath(folder, baseName, format)
     return path
 end
 
+--- Quote an argument for the shell that `LrTasks.execute` uses. A Unix shell
+-- would take `$` and backticks between double quotes for commands.
+local function quote(text)
+    if WIN_ENV then
+        return '"' .. text .. '"'
+    end
+    return "'" .. text:gsub("'", "'\\''") .. "'"
+end
+
 --- Listing the pictures in a file keeps the command short enough for Windows.
 function RestframeRun.manifest(tempDir, files)
     local path = LrPathUtils.child(tempDir, "manifest.txt")
@@ -86,7 +95,7 @@ function RestframeRun.manifest(tempDir, files)
         file:write(name .. "\n")
     end
     file:close()
-    return string.format('--manifest "%s"', path)
+    return "--manifest " .. quote(path)
 end
 
 --- Run the engine and wait for it. Must be called from a task.
@@ -99,21 +108,21 @@ function RestframeRun.execute(input, outputPath, settings, tempDir, progress)
     local cancelFile = LrPathUtils.child(tempDir, "cancel.token")
     local logFile = LrPathUtils.child(tempDir, "errors.txt")
     local parts = {
-        string.format('"%s"', RestframeInit.findExecutable()),
+        quote(RestframeInit.findExecutable()),
         input,
-        string.format('--output-file "%s"', outputPath),
+        "--output-file " .. quote(outputPath),
         "--format " .. settings.format,
         "--mode " .. settings.mode,
         "--motion-mode " .. settings.motion_mode,
         "--bg-mode " .. settings.bg_mode,
         settings.exposure_equalize and "--exposure-equalize" or "--no-exposure-equalize",
         settings.show_live and "--show-live" or "--no-show-live",
-        string.format('--cancel-file "%s"', cancelFile),
+        "--cancel-file " .. quote(cancelFile),
     }
     if settings.mode ~= "panorama" and (settings.fps or 0) > 0 then
         parts[#parts + 1] = string.format("--fps %.2f", settings.fps)
     end
-    parts[#parts + 1] = string.format('2> "%s"', logFile)
+    parts[#parts + 1] = "2> " .. quote(logFile)
     local command = table.concat(parts, " ")
     if WIN_ENV then
         -- cmd.exe takes away the first and the last quote of what it is given.
@@ -273,7 +282,7 @@ function RestframeRun.fromSelection(title, suffix, defaults)
         end)
 
         local firstPath = photos[1]:getRawMetadata('path')
-        local input = string.format('--video "%s"', firstPath)
+        local input = "--video " .. quote(firstPath)
         local skipped = 0
         if not isVideo then
             progress:setCaption("Rendering photos with Develop settings...")
