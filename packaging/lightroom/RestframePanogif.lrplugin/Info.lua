@@ -8,7 +8,7 @@ return {
     LrSdkMinimumVersion = 6.0,
     LrToolkitIdentifier = 'com.restframe.panogif',
     LrPluginName = 'Restframe PanoGIF & Panorama',
-    LrPluginInfoUrl = 'https://github.com/restframe/restframe',
+    LrPluginInfoUrl = 'https://github.com/wlockwood/restframe',
 
     -- Library Menu: File > Plugin Extras / Library > Plugin Extras
     LrLibraryMenuItems = {
